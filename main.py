@@ -8,10 +8,10 @@ import sqlite3
 import sys
 
 from agent import Agent, Intent, Reply
-from data import DEMO_DATE, DemoData, month
+from data import DemoData
 from gateway import Gateway
 from profiles import Profile
-from query_scope import comparison_key
+from query_scope import is_month
 
 HELP = """/sales 对象 YYYY-MM [地区=华东] [指标=净销量] [对比=同比|环比|YYYY-MM] [分析=原因]
 /sales 不调用模型；对象可用 SKU、商品、品类或个人别名。含空格请加引号。
@@ -22,7 +22,7 @@ HELP = """/sales 对象 YYYY-MM [地区=华东] [指标=净销量] [对比=同�
 
 def parse_sales(text: str) -> Intent:
     tokens = shlex.split(text)
-    if len(tokens) < 2 or not tokens[0] or month(tokens[1]) != tokens[1]:
+    if len(tokens) < 2 or not tokens[0] or not is_month(tokens[1]):
         raise ValueError("用法：/sales 对象 YYYY-MM [地区=华东] [指标=净销量] [对比=同比] [分析=原因]")
     subject, period, *options = tokens
     fields = {}
@@ -36,10 +36,16 @@ def parse_sales(text: str) -> Intent:
     kind = fields.pop("kind", "实绩")
     if kind not in ("实绩", "原因"):
         raise ValueError("分析只能选择实绩或原因。未执行查询。")
-    comparison = fields.setdefault("comparison", "不比较")
-    if comparison_key(comparison)[0] == "date" and month(comparison) != comparison:
+    comparison = fields.pop("comparison", "不比较")
+    # These are fixed command arguments, not accepted phrasings of natural-language questions.
+    comparison = {"同比": "yoy", "环比": "mom", "不比较": "none"}.get(comparison, comparison)
+    if comparison not in ("yoy", "mom", "none") and not is_month(comparison):
         raise ValueError("对比应为同比、环比、指定月份或不比较。未执行查询。")
-    return Intent("why" if kind == "原因" else "actuals", product=subject, period=period, **fields)
+    region = fields.get("region")
+    metric = fields.get("metric")
+    return Intent("why" if kind == "原因" else "actuals", product=subject, period=period,
+                  region="all" if region == "全部" else region, comparison=comparison,
+                  metrics=(metric,) if metric else None)
 
 
 def catalog(data: DemoData) -> str:
@@ -106,14 +112,14 @@ def main() -> None:
     parser.add_argument("--offline", action="store_true", help="禁用模型，忽略 BASE_AGENT_MODEL")
     parser.add_argument("--profile", help="选择本地档案，保存个人别名、已解析条件和待重试问题")
     args = parser.parse_args()
-    model = Gateway(args.model) if args.model and not args.offline else None
     try:
         data = DemoData()
     except (OSError, ValueError, csv.Error, sqlite3.Error) as exc:
         parser.exit(1, f"无法加载演示数据：{exc}\n")
     try:
+        model = Gateway(args.model, catalog=data.intent_catalog()) if args.model and not args.offline else None
         agent = Agent(model, data)
-        print(f"合成营业数据｜演示日期 {DEMO_DATE}｜{'自然语言 + 离线命令' if model else '离线命令'}｜/help 查看用法")
+        print(f"合成营业数据｜{'自然语言 + 离线命令' if model else '离线命令'}｜/help 查看用法")
         if args.profile:
             try:
                 profile = Profile(Path(__file__).resolve().with_name(".demo-state"), args.profile, agent)

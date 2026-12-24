@@ -4,33 +4,13 @@ from dataclasses import dataclass
 from hashlib import sha256
 from decimal import Decimal, ROUND_HALF_UP
 from pathlib import Path
-import re
 import sqlite3
 
+from query_scope import is_month
+
 DEFAULT_DATA = Path(__file__).resolve().with_name("data")
-DEMO_DATE = "2026-07-01"
 SOURCE = "合成营业数据 sales_demo@v1"
 METRIC_VERSION = "metrics@v1"
-
-
-def month(text: str) -> str | None:
-    if text in ("本月", "这个月"):
-        return DEMO_DATE[:7]
-    if text in ("上月", "上个月"):
-        return comparison_month("环比", DEMO_DATE[:7])
-    match = re.fullmatch(r"(\d{4})(?:-|年)(\d{1,2})月?", text)
-    if match and 1 <= int(match[2]) <= 12:
-        return f"{match[1]}-{int(match[2]):02d}"
-    return None
-
-
-def comparison_month(text: str, current: str) -> str | None:
-    year, number = map(int, current.split("-"))
-    if text in ("同比", "去年同期", "去年同月"):
-        return f"{year - 1:04}-{number:02}"
-    if text in ("环比", "上月", "上个月"):
-        return f"{year - (number == 1):04}-{number - 1 or 12:02}"
-    return month(text)
 
 
 @dataclass(frozen=True)
@@ -107,7 +87,7 @@ class DemoData:
             self.products: dict[str, Product] = {}
             for where, (sku, name, aliases, launch) in catalog_rows(
                     root / "products.csv", ["sku", "name", "aliases", "launch_month"], ("aliases",)):
-                if month(launch) != launch:
+                if not is_month(launch):
                     raise ValueError(f"{where}: 上市月份应为 YYYY-MM")
                 self.products[sku] = Product(name, tuple(a.strip() for a in aliases.split("|") if a.strip()), launch)
             self.regions = tuple(region for _, (region,) in catalog_rows(root / "regions.csv", ["region"]))
@@ -193,6 +173,18 @@ class DemoData:
         if self.frameworks.keys() != {"definition", "actuals", "why"}:
             raise ValueError(f"{frameworks}: 缺少或含有未知的分析框架")
 
+    def intent_catalog(self) -> dict:
+        """Public demo metadata for interpretation; no sales rows or personal aliases."""
+        return {
+            "monthly_files": sorted(self.periods),
+            "subjects": {label: sorted(targets) for label, targets in self.subjects.items()},
+            "sku_launch_months": {sku: product.launch_month for sku, product in self.products.items()},
+            "regions": self.regions,
+            "metrics": {label: metric.name for label, metric in self.metric_names.items()},
+            "definitions": {label: definition for label, (definition, _) in self.definitions.items()},
+            "events": self.event_names,
+        }
+
     def revision(self) -> str:
         digest = sha256()
         for path in sorted(self.root.rglob("*.csv")):
@@ -202,7 +194,7 @@ class DemoData:
 
     def _load_month(self, file: Path, stores: dict[str, str]) -> None:
         period = file.stem
-        if month(period) != period or not re.fullmatch(r"[0-9]{4}-[0-9]{2}", period):
+        if not is_month(period):
             raise ValueError(f"{file}: 月度销售文件名应为 YYYY-MM.csv")
         for where, (sku, store, listed, raw_units, raw_cents) in csv_rows(
                 file, ["sku", "store_id", "listed", "units", "cents"]):

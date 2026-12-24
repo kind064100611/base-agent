@@ -1,10 +1,9 @@
 """Interpret requests, then resolve, calculate and render entirely in Python."""
 from dataclasses import asdict, dataclass, replace
-import re
 from typing import Callable, Protocol
 
-from data import METRIC_VERSION, SOURCE, DemoData, Metric, Sales, comparison_month, delta, month
-from query_scope import ALL_REGIONS, NO_COMPARISON, YEAR_ON_YEAR, MONTH_ON_MONTH, mentions, preflight, scope_problem
+from data import METRIC_VERSION, SOURCE, DemoData, Metric, Sales, delta
+from query_scope import baseline, is_comparison, is_month
 
 
 class ModelError(Exception):
@@ -13,16 +12,20 @@ class ModelError(Exception):
         self.retryable = retryable
 
 
+class IntentError(ModelError):
+    """The model responded, but its query fields cannot be safely resolved."""
+
+
 @dataclass(frozen=True)
 class Intent:
     kind: str
-    follow_up: bool = False
+    inherit: tuple[str, ...] = ()
     product: str | None = None
     period: str | None = None
     region: str | None = None
     comparison: str | None = None
     term: str | None = None
-    metric: str | None = None
+    metrics: tuple[str, ...] | None = None
     unsupported: str | None = None
 
     @classmethod
@@ -30,13 +33,30 @@ class Intent:
         try:
             intent = cls(**value)
         except TypeError as exc:
-            raise ModelError("提问条件不符合约定，请重试。", True) from exc
-        if (intent.kind not in ("definition", "actuals", "why", "unsupported")
-                or type(intent.follow_up) is not bool
-                or any(v is not None and (not isinstance(v, str) or not v.strip() or (question is not None and v not in question))
-                       for k, v in asdict(intent).items() if k not in ("kind", "follow_up"))):
-            raise ModelError("模型返回了无法从你原话确认的条件，请重试或换个问法。", True)
-        return intent
+            raise IntentError("没能确认查询条件，请再说一下要查什么。") from exc
+        if (intent.kind not in ("definition", "actuals", "why", "unsupported", "clarify")
+                or any(v is not None and (not isinstance(v, str) or not v.strip())
+                       for k, v in asdict(intent).items() if k not in ("kind", "inherit", "metrics"))):
+            raise IntentError("没能确认查询条件，请再说一下要查什么。")
+        fields = ()
+        if intent.kind in ("actuals", "why") and not intent.unsupported and intent.inherit is not None:
+            if (not isinstance(intent.inherit, (list, tuple))
+                    or any(field not in ("product", "period", "region", "comparison", "metrics")
+                           for field in intent.inherit)):
+                raise IntentError("没能确认要沿用哪些条件，请明确这次要查的商品、月份或地区。")
+            # Repeated or filled slots carry no new meaning; an explicit value always wins.
+            fields = tuple(dict.fromkeys(field for field in intent.inherit if getattr(intent, field) is None))
+        metrics = intent.metrics
+        if metrics is not None and (not isinstance(metrics, (list, tuple)) or not metrics
+                                    or any(not isinstance(label, str) or not label.strip() for label in metrics)):
+            raise IntentError("没能确认要看哪些指标，请说明是净销量、净销售额，还是两者都看。")
+        if ((intent.period is not None and not is_month(intent.period))
+                or (intent.comparison is not None and not is_comparison(intent.comparison))):
+            raise IntentError("没能确认本期月份或比较基准，请再指定一下。")
+        if question is not None and any(value is not None and value not in question
+                                        for value in (intent.product, intent.term, intent.unsupported)):
+            raise IntentError("没能从原话确认要查的对象或条件，请再具体一点。")
+        return replace(intent, inherit=fields, metrics=tuple(metrics) if metrics is not None else None)
 
 
 @dataclass(frozen=True)
@@ -82,8 +102,16 @@ def build_report(data: DemoData, intent: Intent, aliases: dict[str, str]) -> Rep
     def note(text: str, status: str = "needs_input") -> Report:
         return Report(status, (), (text,), "")
 
+    if intent.kind == "clarify":
+        return note("查询条件还不明确。请确认商品或品类、月份、地区和比较基准，或用 /sales 明确指定。")
+    event = data.event_names.get((intent.product or "").casefold())
+    if event and intent.kind != "definition":
+        definition, source = data.definitions[event]
+        return Report("insufficient_data", (f"{event}：{definition}",),
+                      ("当前只有 SKU × 门店 × 自然月的销售数据，无法报告该活动的销售表现。",), f"来源：{source}。")
     if intent.kind == "unsupported" or intent.unsupported:
-        return note("这个条件或任务暂不支持。请用商品名称、SKU 或品类，并选择一个完整自然月（YYYY-MM）及已登记地区。", "unsupported")
+        detail = f"条件 {intent.unsupported!r}" if intent.unsupported else "这个任务"
+        return note(f"{detail}暂不支持。请用商品名称、SKU 或品类，并选择一个完整自然月（YYYY-MM）及已登记地区。", "unsupported")
     if intent.kind == "definition":
         term = intent.term or ""
         if not term:
@@ -93,9 +121,10 @@ def build_report(data: DemoData, intent: Intent, aliases: dict[str, str]) -> Rep
         definition, path = data.definitions[term]
         version = "业务术语库" if path == "data/business_terms.csv" else METRIC_VERSION
         return Report("complete", (f"{term}：{definition}",), (), f"来源：{path}（{version}）。")
-    if intent.metric and intent.metric not in data.metric_names:
-        return note("此指标暂无定义或可用数据，只支持净销量和净销售额。", "unsupported")
-    metrics = (data.metric_names[intent.metric],) if intent.metric else tuple(data.metrics.values())
+    if intent.metrics is not None and any(label not in data.metric_names for label in intent.metrics):
+        return note(f"此指标暂无定义或可用数据，只支持{'、'.join(data.metrics)}。", "unsupported")
+    metrics = (tuple(dict.fromkeys(data.metric_names[label] for label in intent.metrics))
+               if intent.metrics is not None else tuple(data.metrics.values()))
     if not intent.product:
         return note("要查哪款商品或品类？请提供商品名称或 SKU，也可提供品类名。")
     alias = aliases.get(intent.product.casefold())
@@ -103,19 +132,24 @@ def build_report(data: DemoData, intent: Intent, aliases: dict[str, str]) -> Rep
     if len(candidates) != 1:
         return note("找到多个同名商品或品类，请选择：" + "、".join(sorted(candidates)) + "。" if candidates else
                     "没找到这款商品或品类，请核对名称或提供 SKU。")
-    if intent.region not in (None, *ALL_REGIONS, *data.regions):
+    if intent.region not in (None, "all", *data.regions):
         return note(f"这个地区不在 Demo 范围内，请选择{'、'.join(data.regions)}或全部区域。")
-    current_period = month(intent.period or "")
-    if not current_period:
+    current_period = intent.period
+    if not current_period or not is_month(current_period):
         return note("要看哪个完整自然月？请用 YYYY-MM，例如 2026-06。")
     target = next(iter(candidates))
     category = target in data.categories
     region = intent.region if intent.region in data.regions else None
     subject = f"{target}（品类）" if category else f"{data.products[target].name}（{target}）"
     title = f"{subject}｜{region or '全部演示区域'}｜{current_period}"
-    base_period = comparison_month(intent.comparison, current_period) if intent.comparison not in (None, *NO_COMPARISON) else None
-    baseline = "不比较" if intent.comparison in NO_COMPARISON else base_period or "待确认"
-    contract = f"查询条件：{'、'.join(m.name for m in metrics)}｜比较基准：{baseline}"
+    base_period = None
+    if intent.comparison not in (None, "none"):
+        if is_comparison(intent.comparison):
+            base_period = baseline(intent.comparison, current_period)
+        if not base_period or not is_month(base_period) or base_period >= current_period:
+            return note("请确认早于本期的比较月份，例如去年同期、上月或 YYYY-MM。")
+    basis = "不比较" if intent.comparison == "none" else base_period or "待确认"
+    contract = f"查询条件：{'、'.join(m.name for m in metrics)}｜比较基准：{basis}"
 
     def source_for(*periods: str) -> str:
         files = "、".join(f"data/sales/{period}.csv" for period in dict.fromkeys(periods) if period in data.periods)
@@ -134,11 +168,10 @@ def build_report(data: DemoData, intent: Intent, aliases: dict[str, str]) -> Rep
     facts = [title, contract, fmt_sales(current, metrics) + "。"]
     if not intent.comparison:
         return Report("needs_input", tuple(facts), ("需要和去年同期、上月，还是某个指定月份比较？不比较也可以。",), source)
-    if intent.comparison in NO_COMPARISON:
+    if intent.comparison == "none":
         notes = ("未做比较，无法判断增减或解释变化。",) if intent.kind == "why" else ()
         return Report("partial" if notes else "complete", tuple(facts), notes, source)
-    if not base_period or base_period >= current_period:
-        return Report("needs_input", tuple(facts), ("请确认早于本期的比较月份，例如去年同期、上月或 YYYY-MM。",), source)
+    assert base_period is not None  # An explicit comparison was validated before either query.
     base = sales(base_period)
     source = source_for(current_period, base_period)
     extra, problem = comparison_facts(current, base, metrics, category)
@@ -167,8 +200,7 @@ class Agent:
     def alias_problem(self, key: str) -> bool:
         return (not key or len(key) > 40 or not all(ch.isalnum() or ch in " _-" for ch in key)
                 or key in self.data.subjects or key in self.data.definitions
-                or key in (*self.data.regions, *ALL_REGIONS, *YEAR_ON_YEAR, *MONTH_ON_MONTH, *NO_COMPARISON)
-                or bool(month(key)) or preflight(key, self.data) is not None)
+                or key in self.data.regions or is_month(key))
 
     def set_alias(self, name: str, target: str) -> str:
         key = name.strip().casefold()
@@ -202,16 +234,13 @@ class Agent:
         canonical = self.aliases.get(intent.product.casefold()) if intent.product else None
         if canonical:
             intent = replace(intent, product=canonical)
-        self.previous = intent if report.status != "unsupported" else None
+        usable = report.status in ("complete", "partial") or (report.status == "needs_input" and bool(report.facts))
+        self.previous = intent if usable else None
         self.pending = None
         self.on_change()
         return Reply(report.status, report.render().strip())
 
     def ask(self, question: str) -> Reply:
-        local = preflight(question, self.data)
-        if local:
-            self.reset()
-            return Reply(*local)
         if self.model is None:
             return Reply("model_unavailable", "未设置模型。可用 /sales 离线查数，或用 /define 查询术语。")
         self.pending = question
@@ -226,28 +255,14 @@ class Agent:
             return Reply("model_unavailable", "当前未设置模型；可另用 /sales 离线查数。")
         try:
             intent = self.model.interpret(question, asdict(old) if old else None)
+        except IntentError as exc:
+            return Reply("needs_input", str(exc))
         except ModelError as exc:
             hint = "可用 /retry 重试。" if exc.retryable else "处理好模型服务后，可用 /retry 继续。"
             return Reply("model_unavailable", f"{exc} {hint} 也可用 /sales 离线查数。")
-        explicit_metrics = set()
-        if intent.kind in ("actuals", "why") and not intent.unsupported:
-            subjects = mentions(question, (*self.data.subjects, *self.aliases))
-            if not intent.product and len(subjects) == 1 and subjects[0] in self.aliases:
-                intent = replace(intent, product=subjects[0])
-            labels = mentions(question, self.data.metric_names)
-            explicit_metrics = {self.data.metric_names[label] for label in labels}
-            if not intent.metric and len(explicit_metrics) == 1:
-                intent = replace(intent, metric=labels[0])
-            problem = scope_problem(question, intent, self.data, self.aliases)
-            if problem:
+        if intent.inherit and not intent.unsupported:
+            if old is None or old.kind not in ("actuals", "why"):
                 self.reset()
-                return Reply("needs_input", problem)
-        if intent.follow_up and old and intent.kind != "unsupported":
-            fields = {k: v for k, v in asdict(intent).items() if v is not None and k not in ("kind", "follow_up")}
-            if intent.kind == old.kind or {intent.kind, old.kind} <= {"actuals", "why"}:
-                if (intent.product and intent.product != old.product) or (intent.period and intent.period != old.period):
-                    fields.setdefault("comparison", None)
-                if len(explicit_metrics) > 1:
-                    fields.setdefault("metric", None)
-                intent = Intent(**{**asdict(old), **fields, "kind": intent.kind, "unsupported": intent.unsupported})
+                return Reply("needs_input", "没有可沿用的销售查询。请指定商品或品类及月份。")
+            intent = replace(intent, inherit=(), **{field: getattr(old, field) for field in intent.inherit})
         return self.submit(intent)
