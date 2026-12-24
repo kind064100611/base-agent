@@ -1,0 +1,30 @@
+{"question":"净销量是什么意思？","intent":{"kind":"definition","term":"净销量"},"status":"complete","contains":["减退货件数","metrics@v1"]}
+{"question":"给我解释净销售额","intent":{"kind":"definition","term":"净销售额"},"status":"complete","contains":["扣除退款","人民币"]}
+{"question":"同比怎么算？","intent":{"kind":"definition","term":"同比"},"status":"complete","contains":["去年同一期间","基期为零"]}
+{"question":"环比是怎么定义的？","intent":{"kind":"definition","term":"环比"},"status":"complete","contains":["上一个期间"]}
+{"question":"这里说的销售额是什么口径？","intent":{"kind":"definition","term":"销售额"},"status":"complete","contains":["本 Demo 用净销售额口径"]}
+{"question":"你们的销量扣退货吗？","intent":{"kind":"definition","term":"销量"},"status":"complete","contains":["减退货件数"]}
+{"question":"毛利率是什么意思？","intent":{"kind":"definition","term":"毛利率"},"status":"insufficient_data","contains":["无法确认"]}
+{"question":"请解释净销量是什么，不要查具体商品","intent":{"kind":"definition","term":"净销量"},"status":"complete","contains":["单位为件"]}
+{"question":"这个指标什么意思？","intent":{"kind":"definition"},"status":"needs_input","contains":["想了解哪个指标"]}
+{"question":"我们怎么算铺货率？","intent":{"kind":"definition","term":"铺货率"},"status":"insufficient_data","contains":["没找到这个定义"]}
+{"question":"某个新品卖得怎么样？","intent":{"kind":"actuals"},"status":"needs_input","contains":["请提供商品名称或 SKU"]}
+{"question":"晨光拿铁卖得怎么样？","intent":{"kind":"actuals","product":"晨光拿铁"},"status":"needs_input","contains":["哪个完整自然月"]}
+{"question":"晨光拿铁上月卖得怎么样？","intent":{"kind":"actuals","product":"晨光拿铁","period":"上月"},"status":"needs_input","contains":["净销量 16 件","160.00 元","去年同期、上月"]}
+{"question":"晨光 2026-06 和去年同期比","intent":{"kind":"actuals","product":"晨光","period":"2026-06","comparison":"去年同期"},"status":"complete","contains":["2025-06","增长6 件","+60.00%"]}
+{"question":"华东 A01 2026年6月环比怎么样？","intent":{"kind":"actuals","product":"A01","period":"2026年6月","comparison":"环比","region":"华东"},"status":"complete","contains":["净销量 12 件","净销量持平"]}
+{"question":"春日特饮 2026-06 净销量多少？","intent":{"kind":"actuals","product":"春日特饮","period":"2026-06","metric":"净销量"},"status":"needs_input","contains":["同名商品","S01、S02"]}
+{"question":"春日经典 2026-05 只看实绩","intent":{"kind":"actuals","product":"春日经典","period":"2026-05","comparison":"只看实绩"},"status":"complete","contains":["净销量 0 件"]}
+{"question":"薄荷冷萃 2026-06 在华南的销量","intent":{"kind":"actuals","product":"薄荷冷萃","period":"2026-06","region":"华南"},"status":"insufficient_data","contains":["未铺货"],"excludes":["净销量 0 件"]}
+{"question":"晨光拿铁 2026-04 销量","intent":{"kind":"actuals","product":"晨光拿铁","period":"2026-04"},"status":"insufficient_data","contains":["缺少销售分区"],"excludes":["净销量 0 件"]}
+{"question":"薄荷冷萃 2026-06 和去年同期比","intent":{"kind":"actuals","product":"薄荷冷萃","period":"2026-06","comparison":"去年同期"},"status":"partial","contains":["净销量 7 件","尚未上市"],"excludes":["增长7 件"]}
+{"question":"为什么晨光拿铁 2026-06 环比下降？","intent":{"kind":"why","product":"晨光拿铁","period":"2026-06","comparison":"环比"},"status":"partial","contains":["下降2 件","-11.11%","华南","无法确认变化原因"]}
+{"question":"晨光拿铁 2026-06 为什么同比增长？","intent":{"kind":"why","product":"晨光拿铁","period":"2026-06","comparison":"同比"},"status":"partial","contains":["华东：净销量差额 +5","华南：净销量差额 +1","无法确认变化原因"]}
+{"question":"晨光拿铁上个月为什么卖得差？","intent":{"kind":"why","product":"晨光拿铁","period":"上个月"},"status":"needs_input","contains":["需要和去年同期、上月"],"excludes":["下降"]}
+{"question":"春日经典 2026-06 为什么比 2026-05 涨？","intent":{"kind":"why","product":"春日经典","period":"2026-06","comparison":"2026-05"},"status":"partial","contains":["增长6 件","基期为 0，不计算百分比"]}
+{"question":"春日无糖 2026-06 环比涨了是为什么？","intent":{"kind":"why","product":"春日无糖","period":"2026-06","comparison":"环比"},"status":"partial","contains":["两期可售门店范围不同"],"excludes":["增长"]}
+{"question":"有没有证据解释薄荷冷萃 2026-06 为什么同比下滑？","intent":{"kind":"why","product":"薄荷冷萃","period":"2026-06","comparison":"同比"},"status":"partial","contains":["尚未上市"],"excludes":["下滑"]}
+{"question":"分析华东晨光 2026-06 为什么环比没增长","intent":{"kind":"why","product":"晨光","period":"2026-06","region":"华东","comparison":"环比"},"status":"partial","contains":["净销量持平","无法确认变化原因"],"excludes":["华南："]}
+{"question":"晨光拿铁 2026-06 和 2026-04 比为什么少了？","intent":{"kind":"why","product":"晨光拿铁","period":"2026-06","comparison":"2026-04"},"status":"partial","contains":["缺少销售分区"],"excludes":["下降"]}
+{"question":"为什么晨光拿铁 2026-06 外卖渠道同比下降？","intent":{"kind":"why","product":"晨光拿铁","period":"2026-06","comparison":"同比","unsupported":"外卖渠道"},"status":"unsupported","contains":["暂不支持"],"excludes":["净销量 16"]}
+{"question":"为什么晨光拿铁 2026-06 的净利润同比下降？","intent":{"kind":"why","product":"晨光拿铁","period":"2026-06","comparison":"同比","metric":"净利润"},"status":"unsupported","contains":["此指标暂无定义或可用数据"],"excludes":["净销量 16"]}
