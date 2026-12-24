@@ -1,20 +1,20 @@
 """Interactive synthetic sales demo, with an inference-free structured query path."""
 import argparse
 import csv
+from datetime import date
 import os
-from pathlib import Path
 import shlex
 import sqlite3
-import sys
 
 from agent import Agent, Intent, Reply
+from campaign import CampaignPlan
 from data import DemoData
 from gateway import Gateway
-from profiles import Profile
 from query_scope import is_month
 
 HELP = """/sales 对象 YYYY-MM [地区=华东] [指标=净销量] [对比=同比|环比|YYYY-MM] [分析=原因]
 /sales 不调用模型；对象可用 SKU、商品、品类或个人别名。含空格请加引号。
+/campaign 活动 [YYYY]    活动外卖实绩，默认今年，先展示计划再自动执行，不调用模型
 /define 术语或指标    /catalog 商品品类    /knowledge 知识资产
 /alias 别名 SKU或品类    /unalias 别名    /aliases 查看词典
 /retry 重试自然语言问题    /reset 清空会话（保留词典）    /quit 退出"""
@@ -78,6 +78,12 @@ def command(agent: Agent, text: str) -> Reply | None:
     args = rest[0] if rest else ""
     if name == "/sales":
         return agent.submit(parse_sales(args))
+    if name == "/campaign":
+        parts = shlex.split(args)
+        if not 1 <= len(parts) <= 2 or not parts[0] or (len(parts) == 2 and not is_month(f"{parts[1]}-01")):
+            raise ValueError("用法：/campaign 活动 [YYYY]，例如 /campaign 秋奶")
+        year = int(parts[1]) if len(parts) == 2 else date.today().year
+        return agent.submit_campaign(CampaignPlan(parts[0], year))
     if name == "/define":
         return agent.submit(Intent("definition", term=args or None))
     if name == "/alias":
@@ -110,7 +116,6 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="本地门店销售问数 Demo（合成数据）")
     parser.add_argument("--model", default=os.environ.get("BASE_AGENT_MODEL"), help="本机代理返回的模型 ID；不设置可离线使用命令")
     parser.add_argument("--offline", action="store_true", help="禁用模型，忽略 BASE_AGENT_MODEL")
-    parser.add_argument("--profile", help="选择本地档案，保存个人别名、已解析条件和待重试问题")
     args = parser.parse_args()
     try:
         data = DemoData()
@@ -119,24 +124,8 @@ def main() -> None:
     try:
         model = Gateway(args.model, catalog=data.intent_catalog()) if args.model and not args.offline else None
         agent = Agent(model, data)
+        agent.on_plan = lambda plan: print(plan.render(), flush=True)
         print(f"合成营业数据｜{'自然语言 + 离线命令' if model else '离线命令'}｜/help 查看用法")
-        if args.profile:
-            try:
-                profile = Profile(Path(__file__).resolve().with_name(".demo-state"), args.profile, agent)
-                notes = profile.load()
-            except (OSError, ValueError) as exc:
-                parser.exit(1, f"无法载入本地档案：{exc}。可不加 --profile 启动。\n")
-
-            def save() -> None:
-                try:
-                    profile.save()
-                except OSError as exc:
-                    print(f"本地档案未保存，变更仅在本次会话有效：{exc}", file=sys.stderr)
-
-            agent.on_change = save
-            print("已启用本地档案。只记录显式添加的别名、当前条件和未完成的问题。")
-            for note in notes:
-                print(note)
         while True:
             try:
                 question = input("\n你：").strip()

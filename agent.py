@@ -1,7 +1,10 @@
 """Interpret requests, then resolve, calculate and render entirely in Python."""
+import csv
 from dataclasses import asdict, dataclass, replace
+from pathlib import Path
 from typing import Callable, Protocol
 
+from campaign import CampaignPlan
 from data import METRIC_VERSION, SOURCE, DemoData, Metric, Sales, delta
 from query_scope import baseline, is_comparison, is_month
 
@@ -77,7 +80,7 @@ class Reply:
 
 
 class Model(Protocol):
-    def interpret(self, question: str, previous: dict | None) -> Intent: ...
+    def interpret(self, question: str, previous: dict | None) -> Intent | CampaignPlan: ...
 
 
 SALES_MESSAGES = {"not_launched": "该查询对象尚未上市", "not_listed": "所选范围未铺货",
@@ -98,17 +101,78 @@ def comparison_facts(current: Sales, base: Sales, metrics: tuple[Metric, ...], c
     return [f"基期 {base.period}：{fmt_sales(base, metrics)}。", f"与 {base.period} 相比，{changes}。"], None
 
 
+def campaign_report(data: DemoData, plan: CampaignPlan, show_plan: Callable[[CampaignPlan], None]) -> Report:
+    def stop(status: str, text: str) -> Report:
+        return Report(status, (), (text,), "")
+
+    def get_window(year: int):
+        window = data.campaign_window(event, year)
+        if window is None:
+            raise ValueError(f"活动日历未登记 {year} 年「{event}」的日期范围。")
+        return window
+
+    def failure(exc: Exception) -> str:
+        if isinstance(exc, FileNotFoundError):
+            return f"缺少 data/{Path(exc.filename).relative_to(data.root)}，无法报告该期完整外卖实绩。"
+        return f"活动外卖数据无法验证：{exc}"
+
+    event = data.event_names.get(plan.event.casefold())
+    if event is None:
+        return stop("needs_input", "请指定已登记的活动，例如秋奶。")
+    if plan.metrics is not None and any(label not in data.metric_names for label in plan.metrics):
+        return stop("unsupported", f"此指标暂无定义或可用数据，只支持{'、'.join(data.metrics)}。")
+    metrics = (tuple(dict.fromkeys(data.metric_names[label] for label in plan.metrics))
+               if plan.metrics is not None else tuple(data.metrics.values()))
+    show_plan(replace(plan, event=event, metrics=tuple(metric.name for metric in metrics)))
+    try:
+        window = get_window(plan.year)
+        catalogue = data.delivery_products()
+        skus = catalogue
+        if plan.products is not None:
+            selected = []
+            for label in plan.products:
+                matches = data.subject_matches(label)
+                if len(matches) != 1:
+                    return stop("needs_input", f"无法确定外卖商品「{label}」，请提供唯一的商品名或 SKU。")
+                sku = next(iter(matches))
+                if sku not in catalogue:
+                    return stop("unsupported", f"「{label}」不在外卖商品目录中，未执行查询。")
+                selected.append(sku)
+            skus = tuple(dict.fromkeys(selected))
+        sales, files = data.delivery_sales(*window, skus)
+    except (OSError, ValueError, csv.Error) as exc:
+        return stop("insufficient_data", failure(exc))
+
+    facts = [f"{event}｜外卖｜{sales.period}（含首尾）", fmt_sales(sales, metrics) + "。",
+             f"外卖商品：{'、'.join(skus)}（每日未记录的目录内商品按零计）。"]
+    notes = ()
+    if plan.comparison_year is not None:
+        try:
+            base_window = get_window(plan.comparison_year)
+            base, base_files = data.delivery_sales(*base_window, skus)
+        except (OSError, ValueError, csv.Error) as exc:
+            notes = (f"无法完成所请求的对比：{failure(exc)}",)
+        else:
+            files += base_files
+            facts.append(f"基期 {base.period}（含首尾）：{fmt_sales(base, metrics)}。")
+            change = "；".join(delta(metric.value(sales), metric.value(base), metric) for metric in metrics)
+            facts.append(f"两期活动窗口比较：{change}。")
+    return Report("partial" if notes else "complete", tuple(facts), notes,
+                  f"来源：合成演示数据（data/business_terms.csv、data/campaign_windows.csv、"
+                  f"data/products.csv、data/delivery_products.csv、{'、'.join(files)}）；"
+                  f"指标口径：{METRIC_VERSION}（data/metrics.csv）。")
+
+
 def build_report(data: DemoData, intent: Intent, aliases: dict[str, str]) -> Report:
     def note(text: str, status: str = "needs_input") -> Report:
         return Report(status, (), (text,), "")
-
     if intent.kind == "clarify":
         return note("查询条件还不明确。请确认商品或品类、月份、地区和比较基准，或用 /sales 明确指定。")
     event = data.event_names.get((intent.product or "").casefold())
-    if event and intent.kind != "definition":
+    if event and intent.kind not in ("definition", "unsupported") and not intent.unsupported:
         definition, source = data.definitions[event]
         return Report("insufficient_data", (f"{event}：{definition}",),
-                      ("当前只有 SKU × 门店 × 自然月的销售数据，无法报告该活动的销售表现。",), f"来源：{source}。")
+                      ("活动日级查询只支持外卖实绩；月报无法替代该活动的销售数据。",), f"来源：{source}。")
     if intent.kind == "unsupported" or intent.unsupported:
         detail = f"条件 {intent.unsupported!r}" if intent.unsupported else "这个任务"
         return note(f"{detail}暂不支持。请用商品名称、SKU 或品类，并选择一个完整自然月（YYYY-MM）及已登记地区。", "unsupported")
@@ -195,11 +259,11 @@ class Agent:
         self.previous: Intent | None = None
         self.pending: str | None = None
         self.aliases: dict[str, str] = {}
-        self.on_change: Callable[[], None] = lambda: None
+        self.on_plan: Callable[[CampaignPlan], None] = lambda plan: None
 
     def alias_problem(self, key: str) -> bool:
         return (not key or len(key) > 40 or not all(ch.isalnum() or ch in " _-" for ch in key)
-                or key in self.data.subjects or key in self.data.definitions
+                or key in self.data.subjects or key in self.data.definitions or key in self.data.event_names
                 or key in self.data.regions or is_month(key))
 
     def set_alias(self, name: str, target: str) -> str:
@@ -214,19 +278,16 @@ class Agent:
         canonical = next(iter(choices))
         self.aliases[key] = canonical
         self.pending = None
-        self.on_change()
         return canonical
 
     def remove_alias(self, name: str) -> bool:
         if self.aliases.pop(name.strip().casefold(), None) is None:
             return False
         self.pending = None
-        self.on_change()
         return True
 
     def reset(self) -> None:
         self.previous = self.pending = None
-        self.on_change()
 
     def submit(self, intent: Intent) -> Reply:
         report = build_report(self.data, intent, self.aliases)
@@ -237,14 +298,17 @@ class Agent:
         usable = report.status in ("complete", "partial") or (report.status == "needs_input" and bool(report.facts))
         self.previous = intent if usable else None
         self.pending = None
-        self.on_change()
+        return Reply(report.status, report.render().strip())
+
+    def submit_campaign(self, plan: CampaignPlan) -> Reply:
+        report = campaign_report(self.data, plan, self.on_plan)
+        self.reset()
         return Reply(report.status, report.render().strip())
 
     def ask(self, question: str) -> Reply:
         if self.model is None:
-            return Reply("model_unavailable", "未设置模型。可用 /sales 离线查数，或用 /define 查询术语。")
+            return Reply("model_unavailable", "未设置模型。可用 /sales 或 /campaign 离线查数，或用 /define 查询术语。")
         self.pending = question
-        self.on_change()
         return self.retry()
 
     def retry(self) -> Reply:
@@ -260,6 +324,8 @@ class Agent:
         except ModelError as exc:
             hint = "可用 /retry 重试。" if exc.retryable else "处理好模型服务后，可用 /retry 继续。"
             return Reply("model_unavailable", f"{exc} {hint} 也可用 /sales 离线查数。")
+        if isinstance(intent, CampaignPlan):
+            return self.submit_campaign(intent)
         if intent.inherit and not intent.unsupported:
             if old is None or old.kind not in ("actuals", "why"):
                 self.reset()

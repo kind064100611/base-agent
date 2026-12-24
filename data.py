@@ -1,7 +1,7 @@
 """Deterministic, synthetic sales facts. No production connectors."""
 import csv
 from dataclasses import dataclass
-from hashlib import sha256
+from datetime import date, timedelta
 from decimal import Decimal, ROUND_HALF_UP
 from pathlib import Path
 import sqlite3
@@ -162,7 +162,10 @@ class DemoData:
                         raise ValueError(f"{where}: 术语名称或别名重复")
                     self.definitions[label] = (definition, "data/business_terms.csv")
                     if kind == "event":
-                        self.event_names[label.casefold()] = term
+                        key = label.casefold()
+                        if key in self.event_names and self.event_names[key] != term:
+                            raise ValueError(f"{where}: 活动别名 {label!r} 与另一活动冲突（不区分大小写）")
+                        self.event_names[key] = term
 
         self.tables = {asset: (grain, keys, coverage, limits) for _, (asset, grain, keys, coverage, limits) in
                        catalog_rows(root / "table_guide.csv", ["asset", "grain", "keys", "coverage", "limits"])} if (root / "table_guide.csv").exists() else {}
@@ -185,12 +188,53 @@ class DemoData:
             "events": self.event_names,
         }
 
-    def revision(self) -> str:
-        digest = sha256()
-        for path in sorted(self.root.rglob("*.csv")):
-            digest.update(str(path.relative_to(self.root)).encode() + b"\0")
-            digest.update(sha256(path.read_bytes()).digest())
-        return digest.hexdigest()
+    def campaign_window(self, event: str, year: int) -> tuple[date, date] | None:
+        path = self.root / "campaign_windows.csv"
+        matches = [(where, start, end) for where, (name, season, start, end) in
+                   csv_rows(path, ["event", "year", "start_date", "end_date"])
+                   if (name, season) == (event, f"{year:04d}")]
+        if not matches:
+            return None
+        if len(matches) != 1:
+            raise ValueError("活动日历中同一活动场次重复。")
+        where, start, end = matches[0]
+        try:
+            first, last = date.fromisoformat(start), date.fromisoformat(end)
+        except ValueError as exc:
+            raise ValueError(f"{where}: 活动日期无效") from exc
+        if (first.isoformat(), last.isoformat()) != (start, end) or first > last:
+            raise ValueError(f"{where}: 活动窗口应为两个有序的 YYYY-MM-DD 日期")
+        return first, last
+
+    def delivery_products(self) -> tuple[str, ...]:
+        path = self.root / "delivery_products.csv"
+        skus = []
+        for where, (sku,) in catalog_rows(path, ["sku"]):
+            if sku not in self.products:
+                raise ValueError(f"{where}: 外卖商品不在商品目录中")
+            skus.append(sku)
+        return tuple(skus)
+
+    def delivery_sales(self, start: date, end: date, skus: tuple[str, ...]) -> tuple[Sales, tuple[str, ...]]:
+        """The daily files are sparse: a missing SKU in a present partition contributes zero."""
+        scope, paths, units, cents = set(skus), [], 0, 0
+        for offset in range((end - start).days + 1):
+            day = start + timedelta(days=offset)
+            path = self.root / "delivery_sales" / f"{day}.csv"
+            seen = set()
+            for where, (sku, raw_units, raw_cents) in csv_rows(path, ["sku", "units", "cents"]):
+                if sku not in self.products or sku in seen:
+                    raise ValueError(f"{where}: SKU 未登记或当日记录重复")
+                seen.add(sku)
+                try:
+                    day_units, day_cents = int(raw_units), int(raw_cents)
+                except ValueError as exc:
+                    raise ValueError(f"{where}: 销量和金额（分）必须是整数") from exc
+                if sku in scope:
+                    units += day_units
+                    cents += day_cents
+            paths.append(f"data/delivery_sales/{day}.csv")
+        return Sales("ok", f"{start} 至 {end}", units, cents), tuple(paths)
 
     def _load_month(self, file: Path, stores: dict[str, str]) -> None:
         period = file.stem

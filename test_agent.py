@@ -15,10 +15,10 @@ from unittest.mock import Mock, call, patch
 import anthropic
 
 from agent import Agent, Intent, ModelError
+from campaign import COMPARE, PRODUCTS, SALES, WINDOW, CampaignPlan
 from data import DEFAULT_DATA, DemoData
 from gateway import Gateway
 from main import command, main
-from profiles import Profile
 
 CASES = [json.loads(line) for line in Path(__file__).with_name("golden.jsonl").read_text(encoding="utf-8").splitlines()]
 
@@ -66,7 +66,7 @@ class DemoCLITest(unittest.TestCase):
         def interpret(question, _):
             self.assertTrue(output.getvalue().endswith("正在处理，可按 Ctrl+C 中断。\n"))
             if question == "今年秋奶卖得怎么样？":
-                return Intent("actuals", product="秋奶", unsupported="今年")
+                return Intent("actuals", product="秋奶")
             self.assertEqual(question, "净销量是什么意思？")
             return Intent("definition", term="净销量")
 
@@ -83,6 +83,175 @@ class DemoCLITest(unittest.TestCase):
         self.assertIn("日级销售", text)
         self.assertIn("[complete]\n净销量：", text)
         self.assertEqual(model.interpret.call_count, 2)
+
+
+class CampaignDeliveryTests(unittest.TestCase):
+    @staticmethod
+    def tool_message(*calls):
+        return SimpleNamespace(stop_reason="tool_use", content=[
+            SimpleNamespace(type="tool_use", name=name, input=params) for name, params in calls
+        ])
+
+    def test_natural_language_displays_plan_before_running_without_confirmation(self):
+        data = DemoData()
+        self.addCleanup(data.db.close)
+        question = "秋奶活动期间，外卖卖了多少？"
+        client = Mock()
+        send = client.with_options.return_value.messages.create
+        send.return_value = self.tool_message((SALES, {}), (WINDOW, {"event": "秋奶"}), (PRODUCTS, {}))
+        gateway = Gateway("test-model", client, catalog=data.intent_catalog(), today=lambda: date(2026, 12, 24))
+        output = StringIO()
+        read_window = data.campaign_window
+
+        def checked_window(event, year):
+            self.assertIn("执行计划（自动执行）", output.getvalue())
+            self.assertIn(f"3. [{SALES}] 读取活动期间的外卖日销售 CSV", output.getvalue())
+            self.assertNotIn("42 件", output.getvalue())
+            return read_window(event, year)
+
+        with (patch("sys.argv", ["main.py", "--model", "test-model"]),
+              patch("main.Gateway", return_value=gateway), patch("main.DemoData", return_value=data),
+              patch.object(data, "campaign_window", side_effect=checked_window) as window,
+              patch.object(data, "sales_for") as monthly,
+              patch("builtins.input", side_effect=[question, "/quit"]), redirect_stdout(output)):
+            main()
+        window.assert_called_once_with("立秋第一杯奶茶", 2026)
+        monthly.assert_not_called()
+        self.assertEqual(json.loads(send.call_args.kwargs["messages"][0]["content"])["question"], question)
+        self.assertIn("[complete]\n立秋第一杯奶茶｜外卖｜2026-08-07 至 2026-08-09", output.getvalue())
+        self.assertIn("净销量 42 件；净销售额 1,060.00 元", output.getvalue())
+        self.assertIn("data/delivery_sales/2026-08-09.csv", output.getvalue())
+
+    def test_partial_model_plan_is_completed_before_any_asset_lookup(self):
+        data = DemoData()
+        self.addCleanup(data.db.close)
+        client = Mock()
+        send = client.with_options.return_value.messages.create
+        agent = Agent(Gateway("test-model", client, today=lambda: date(2026, 12, 24)), data)
+        agent.on_plan = Mock()
+        first = self.tool_message((WINDOW, {"event": "秋奶"}))
+        second = self.tool_message((PRODUCTS, {"products": ["芋泥奶茶"]}), (SALES, {"metrics": ["净销量"]}))
+        with patch.object(data, "campaign_window", wraps=data.campaign_window) as window:
+            def next_plan(**request):
+                window.assert_not_called()
+                agent.on_plan.assert_not_called()
+                if send.call_count == 1:
+                    return first
+                self.assertEqual({tool["name"] for tool in request["tools"]}, {PRODUCTS, SALES, COMPARE})
+                payload = json.loads(request["messages"][0]["content"])
+                self.assertEqual(payload["planned_tools"], {WINDOW: {"event": "秋奶"}})
+                return second
+
+            send.side_effect = next_plan
+            reply = agent.ask("秋奶活动期间，外卖的芋泥奶茶净销量多少？")
+            window.assert_called_once()
+        agent.on_plan.assert_called_once()
+        self.assertEqual(send.call_count, 2)
+        self.assertEqual(reply.status, "complete", reply.text)
+        self.assertIn("净销量 13 件", reply.text)
+        self.assertNotIn("净销售额", reply.text)
+
+    def test_summary_uses_registered_window_and_delivery_catalog(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory) / "data"
+            copytree(DEFAULT_DATA, root)
+            data = DemoData(root)
+            self.addCleanup(data.db.close)
+            agent = Agent(None, data)
+            campaign = "/campaign 秋奶 2026"
+            self.assertIn("净销量 42 件", command(agent, campaign).text)
+            window = root / "campaign_windows.csv"
+            window.write_text("event,year,start_date,end_date\n立秋第一杯奶茶,2026,2026-08-07,2026-08-08\n",
+                              encoding="utf-8")
+            self.assertIn("净销量 35 件；净销售额 892.00 元", command(agent, campaign).text)
+            (root / "delivery_products.csv").write_text("sku\nMT02\n", encoding="utf-8")
+            self.assertIn("净销量 13 件；净销售额 364.00 元", command(agent, campaign).text)
+            absent = command(agent, "/campaign 秋奶 2027")
+            self.assertEqual(absent.status, "insufficient_data")
+            self.assertNotIn("净销量", absent.text)
+
+    def test_present_empty_day_counts_as_zero_but_missing_file_blocks_total(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory) / "data"
+            copytree(DEFAULT_DATA, root)
+            data = DemoData(root)
+            self.addCleanup(data.db.close)
+            agent = Agent(None, data)
+            daily = root / "delivery_sales" / "2026-08-09.csv"
+            daily.write_text("sku,units,cents\n", encoding="utf-8")
+            self.assertIn("净销量 35 件", command(agent, "/campaign 秋奶 2026").text)
+            daily.unlink()
+            blocked = command(agent, "/campaign 秋奶 2026")
+            self.assertEqual(blocked.status, "insufficient_data")
+            self.assertIn("缺少 data/delivery_sales/2026-08-09.csv", blocked.text)
+            self.assertNotIn("净销量", blocked.text)
+
+    def test_invalid_tools_or_year_conflict_do_not_run(self):
+        data = DemoData()
+        self.addCleanup(data.db.close)
+        client = Mock()
+        send = client.with_options.return_value.messages.create
+        agent = Agent(Gateway("test-model", client, today=lambda: date(2026, 12, 24)), data)
+        agent.on_plan = Mock()
+        window = (WINDOW, {"event": "秋奶"})
+        products, sales = (PRODUCTS, {}), (SALES, {})
+        cases = ((window, products), (window, products, sales, sales),
+                 (window, products, sales, ("query_demo_data", {"kind": "actuals"})),
+                 (window, (PRODUCTS, {"products": []}), sales),
+                 ((WINDOW, {"event": "秋奶", "year_ref": "今年"}), products, sales))
+        with patch.object(data, "campaign_window") as calendar:
+            for calls in cases:
+                with self.subTest(calls=calls):
+                    send.return_value = self.tool_message(*calls)
+                    result = agent.ask("2025 年秋奶活动期间，外卖卖了多少？")
+                    self.assertEqual(result.status, "needs_input", result.text)
+            agent.on_plan.assert_not_called()
+            calendar.assert_not_called()
+        send.return_value = self.tool_message(window, products, sales)
+        missing = agent.ask("2025 年秋奶活动期间，外卖卖了多少？")
+        self.assertEqual(missing.status, "insufficient_data")
+        self.assertIn("未登记 2025 年", missing.text)
+        self.assertNotIn("42 件", missing.text)
+
+    def test_requested_product_and_comparison_are_separate_tool_steps(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory) / "data"
+            copytree(DEFAULT_DATA, root)
+            calendar = root / "campaign_windows.csv"
+            with calendar.open("a", encoding="utf-8") as handle:
+                handle.write("立秋第一杯奶茶,2025,2025-08-07,2025-08-07\n")
+            (root / "delivery_sales" / "2025-08-07.csv").write_text("sku,units,cents\nMT01,99,9900\nMT02,10,28000\n",
+                                                                   encoding="utf-8")
+            data = DemoData(root)
+            self.addCleanup(data.db.close)
+            agent = Agent(None, data)
+            agent.on_plan = Mock()
+            question = "今年秋奶外卖的芋泥奶茶净销量多少，和去年比？"
+            plan = CampaignPlan.parse({WINDOW: {"event": "秋奶", "year_ref": "今年"},
+                                       PRODUCTS: {"products": ["芋泥奶茶"]}, SALES: {"metrics": ["净销量"]},
+                                       COMPARE: {"year_ref": "去年"}}, question, 2026)
+            with patch.object(data, "delivery_sales", wraps=data.delivery_sales) as daily:
+                result = agent.submit_campaign(plan)
+            self.assertEqual(result.status, "complete", result.text)
+            self.assertIn("净销量 13 件", result.text)
+            self.assertIn("基期 2025-08-07 至 2025-08-07（含首尾）：净销量 10 件", result.text)
+            self.assertNotIn("净销售额", result.text)
+            self.assertEqual([args.args[-1] for args in daily.call_args_list], [("MT02",), ("MT02",)])
+            self.assertIn(f"4. [{COMPARE}] 查 2025 年", agent.on_plan.call_args.args[0].render())
+
+    def test_case_insensitive_event_alias_rejects_two_different_targets(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory) / "data"
+            copytree(DEFAULT_DATA, root)
+            asset = root / "business_terms.csv"
+            original = asset.read_text(encoding="utf-8").replace("秋奶|", "秋奶|AUTUMN|", 1)
+            asset.write_text(original, encoding="utf-8")
+            data = DemoData(root)
+            self.addCleanup(data.db.close)
+            self.assertEqual(command(Agent(None, data), "/campaign autumn 2026").status, "complete")
+            asset.write_text(original + "另一场活动,autumn,event,另一场活动。\n", encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "不区分大小写"):
+                DemoData(root)
 
 
 class MonthlyDataTests(unittest.TestCase):
@@ -169,72 +338,6 @@ class CatalogAndOfflineTests(unittest.TestCase):
         self.assertEqual(report.status, "partial", report.text)
         self.assertIn("两期在售 SKU × 门店范围不同", report.text)
         self.assertNotIn("相比", report.text)
-
-
-class ProfileTests(unittest.TestCase):
-    def test_profile_persists_pending_query_and_scoped_aliases_without_overwriting_the_catalog(self):
-        data = DemoData()
-        self.addCleanup(data.db.close)
-        with TemporaryDirectory() as directory:
-            path = Path(directory)
-            model = Mock()
-            agent = Agent(model, data)
-            profile = Profile(path, "first", agent)
-            agent.on_change = profile.save
-            agent.set_alias("早餐", "A01")
-            with self.assertRaises(ValueError):
-                agent.set_alias("晨光", "B01")
-            report = command(agent, "/sales 早餐 2026-06")
-            self.assertIn("晨光拿铁（A01）", report.text)
-            self.assertEqual(agent.previous.product, "A01")
-            model.interpret.side_effect = ModelError("连接中断", True)
-            self.assertEqual(agent.ask("和去年同期比").status, "model_unavailable")
-            self.assertIsNone(Agent(None, data).previous)
-
-            restored_model = Mock()
-            restored_model.interpret.return_value = Intent("actuals", inherit=("product", "period"), comparison="yoy")
-            restored = Agent(restored_model, data)
-            same = Profile(path, "first", restored)
-            self.assertTrue(same.load())
-            restored.on_change = same.save
-            self.assertEqual(restored.aliases, {"早餐": "A01"})
-            self.assertIn("+60.00%", restored.retry().text)
-            self.assertIsNone(restored.pending)
-            self.assertTrue(restored.remove_alias("早餐"))
-            restored.reset()
-
-            other = Agent(None, data)
-            Profile(path, "second", other).load()
-            self.assertEqual(other.aliases, {})
-            same.load()
-            self.assertEqual(restored.aliases, {})
-            self.assertIsNone(restored.previous)
-
-    def test_changed_assets_invalidate_context_and_revalidate_retained_aliases(self):
-        with TemporaryDirectory() as directory:
-            path = Path(directory)
-            root = path / "data"
-            copytree(DEFAULT_DATA, root)
-            data = DemoData(root)
-            self.addCleanup(data.db.close)
-            agent = Agent(None, data)
-            agent.set_alias("早餐", "A01")
-            # Simulate an alias from an older catalog and a pending model request.
-            agent.aliases["旧对象"] = "RETIRED"
-            agent.pending = "晨光拿铁 2026-06"
-            agent.previous = Intent("actuals", product="A01", period="2026-05")
-            Profile(path, "demo", agent).save()
-            asset = root / "definitions.csv"
-            asset.write_text(asset.read_text(encoding="utf-8") + "新品,新上市商品。\n", encoding="utf-8")
-            changed = DemoData(root)
-            self.addCleanup(changed.db.close)
-            restored = Agent(None, changed)
-            notes = Profile(path, "demo", restored).load()
-            self.assertTrue(any("未恢复旧会话" in note for note in notes))
-            self.assertTrue(any("旧对象" in note for note in notes))
-            self.assertIsNone(restored.pending)
-            self.assertIsNone(restored.previous)
-            self.assertEqual(restored.aliases, {"早餐": "A01"})
 
 
 class SessionTests(unittest.TestCase):
@@ -509,7 +612,7 @@ class MessagesProtocolTest(unittest.TestCase):
         self.assertEqual([(path, auth, key) for path, _, auth, key in requests],
                          [("/v1/messages", "Bearer test-only", "test-only")])
         body = requests[0][1]
-        self.assertEqual([tool["name"] for tool in body["tools"]], ["query_demo_data"])
+        self.assertEqual([tool["name"] for tool in body["tools"]], ["query_demo_data", WINDOW, PRODUCTS, SALES, COMPARE])
         self.assertFalse(body["tools"][0]["input_schema"]["additionalProperties"])
         content = body["messages"][0]["content"]
         payload = json.loads(content)
