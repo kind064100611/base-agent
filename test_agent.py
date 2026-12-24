@@ -4,18 +4,20 @@ from io import StringIO
 import json
 import os
 from pathlib import Path
+from shutil import copytree
 from tempfile import TemporaryDirectory
 from threading import Thread
 from types import SimpleNamespace
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
 
 import anthropic
 
 from agent import Agent, Intent, ModelError
-from data import DemoData
+from data import DEFAULT_DATA, DemoData
 from gateway import Gateway
-from main import main
+from main import command, main
+from profiles import Profile
 
 CASES = [json.loads(line) for line in Path(__file__).with_name("golden.jsonl").read_text(encoding="utf-8").splitlines()]
 
@@ -40,7 +42,6 @@ class GoldenTests(unittest.TestCase):
             with self.subTest(question=case["question"]):
                 model = Mock()
                 model.interpret.side_effect = lambda q, _: Intent.parse(case["intent"], q)
-                model.choose_focus.return_value = None
                 check_case(self, model, case)
 
     @unittest.skipUnless(os.environ.get("BASE_AGENT_LIVE_EVAL") == "1", "requires explicit opt-in to model usage")
@@ -52,7 +53,7 @@ class GoldenTests(unittest.TestCase):
 
 
 class DemoCLITest(unittest.TestCase):
-    def test_unsupported_question_shows_progress_and_allows_next_question(self):
+    def test_event_question_shows_progress_and_allows_next_question(self):
         data = DemoData()
         self.addCleanup(data.db.close)
         output = StringIO()
@@ -60,8 +61,7 @@ class DemoCLITest(unittest.TestCase):
 
         def interpret(question, _):
             self.assertTrue(output.getvalue().endswith("正在处理，可按 Ctrl+C 中断。\n"))
-            if question == "今年秋奶卖得怎么样？":
-                return Intent("unsupported", unsupported="今年")
+            self.assertEqual(question, "净销量是什么意思？")
             return Intent("definition", term="净销量")
 
         model.interpret.side_effect = interpret
@@ -73,9 +73,10 @@ class DemoCLITest(unittest.TestCase):
             main()
 
         text = output.getvalue()
-        self.assertIn("[unsupported]", text)
-        self.assertIn("选择一个完整自然月（YYYY-MM）", text)
+        self.assertIn("[insufficient_data]\n立秋第一杯奶茶：", text)
+        self.assertIn("日级销售", text)
         self.assertIn("[complete]\n净销量：", text)
+        model.interpret.assert_called_once()
 
 
 class MonthlyDataTests(unittest.TestCase):
@@ -115,10 +116,124 @@ class MonthlyDataTests(unittest.TestCase):
                 DemoData(root)
 
 
+class CatalogAndOfflineTests(unittest.TestCase):
+    def setUp(self):
+        self.data = DemoData()
+        self.addCleanup(self.data.db.close)
+        self.agent = Agent(None, self.data)
+
+    def test_sixty_months_and_all_catalog_products_are_classified(self):
+        expected = {f"{year:04}-{month:02}" for year in range(2021, 2027) for month in range(1, 13)
+                    if "2021-07" <= f"{year:04}-{month:02}" <= "2026-06"}
+        self.assertEqual(self.data.periods, expected)
+        self.assertEqual(set(self.data.products), {sku for members in self.data.categories.values() for sku in members})
+        self.assertEqual(len(self.data.categories), 5)
+        for period in ("2021-07", "2026-06"):
+            scan = command(self.agent, f"/sales 奶茶 {period}")
+            self.assertEqual(scan.status, "complete", scan.text)
+            self.assertIn(f"data/sales/{period}.csv", scan.text)
+
+    def test_offline_metric_lookup_uses_catalog_and_rejects_extra_conditions(self):
+        report = command(self.agent, "/sales A01 2026-06 地区=华东 指标=销售额 对比=环比")
+        self.assertIn("净销售额 120.00 元", report.text)
+        self.assertIn("比较基准：2026-05", report.text)
+        self.assertNotIn("净销量", report.text)
+        self.assertIn("data/metrics.csv", command(self.agent, "/define 销售额").text)
+        self.assertIn("不是 SKU", command(self.agent, "/define 秋奶").text)
+        for extra in ("外卖", "地区=华东 地区=华南", "原因=促销"):
+            with self.subTest(extra=extra), self.assertRaisesRegex(ValueError, "未执行查询"):
+                command(self.agent, f"/sales 奶茶 2026-06 {extra}")
+
+    def test_category_sum_excludes_prelaunch_and_unlisted_but_never_missing(self):
+        early = self.data.sales_for(self.data.categories["奶茶"], "2021-07", None)
+        self.assertEqual(early, self.data.sales("MT01", "2021-07", None))
+        baking = self.data.categories["烘焙"]
+        total = self.data.sales_for(baking, "2026-06", None)
+        self.assertEqual(total.units, sum(self.data.sales(sku, "2026-06", None).units for sku in baking))
+        self.assertNotIn(("BK03", "S1"), total.footprint)
+        self.data.db.execute("DELETE FROM sales WHERE sku='BK03' AND store_id='S1' AND period IN ('2026-05', '2026-06')")
+        for period in ("2026-05", "2026-06"):
+            self.assertEqual(self.data.sales_for(baking, period, None).missing, ("BK03/S1",))
+        report = command(self.agent, "/sales 烘焙 2026-06 对比=环比")
+        self.assertEqual(report.status, "insufficient_data")
+        self.assertNotIn("增长", report.text)
+
+    def test_category_comparison_requires_same_active_sku_store_pairs(self):
+        report = command(self.agent, "/sales 咖啡 2026-06 对比=环比")
+        self.assertEqual(report.status, "partial", report.text)
+        self.assertIn("两期在售 SKU × 门店范围不同", report.text)
+        self.assertNotIn("相比", report.text)
+
+
+class ProfileTests(unittest.TestCase):
+    def test_profile_persists_pending_query_and_scoped_aliases_without_overwriting_the_catalog(self):
+        data = DemoData()
+        self.addCleanup(data.db.close)
+        with TemporaryDirectory() as directory:
+            path = Path(directory)
+            model = Mock()
+            agent = Agent(model, data)
+            profile = Profile(path, "first", agent)
+            agent.on_change = profile.save
+            agent.set_alias("早餐", "A01")
+            with self.assertRaises(ValueError):
+                agent.set_alias("晨光", "B01")
+            report = command(agent, "/sales 早餐 2026-06")
+            self.assertIn("晨光拿铁（A01）", report.text)
+            self.assertEqual(agent.previous.product, "A01")
+            model.interpret.side_effect = ModelError("连接中断", True)
+            self.assertEqual(agent.ask("和去年同期比").status, "model_unavailable")
+            self.assertIsNone(Agent(None, data).previous)
+
+            restored_model = Mock()
+            restored_model.interpret.return_value = Intent("actuals", True, comparison="去年同期")
+            restored = Agent(restored_model, data)
+            same = Profile(path, "first", restored)
+            self.assertTrue(same.load())
+            restored.on_change = same.save
+            self.assertEqual(restored.aliases, {"早餐": "A01"})
+            self.assertIn("+60.00%", restored.retry().text)
+            self.assertIsNone(restored.pending)
+            self.assertTrue(restored.remove_alias("早餐"))
+            restored.reset()
+
+            other = Agent(None, data)
+            Profile(path, "second", other).load()
+            self.assertEqual(other.aliases, {})
+            same.load()
+            self.assertEqual(restored.aliases, {})
+            self.assertIsNone(restored.previous)
+
+    def test_changed_assets_invalidate_context_and_revalidate_retained_aliases(self):
+        with TemporaryDirectory() as directory:
+            path = Path(directory)
+            root = path / "data"
+            copytree(DEFAULT_DATA, root)
+            data = DemoData(root)
+            self.addCleanup(data.db.close)
+            agent = Agent(None, data)
+            agent.set_alias("早餐", "A01")
+            # Simulate an alias from an older catalog and a pending model request.
+            agent.aliases["旧对象"] = "RETIRED"
+            agent.pending = "晨光拿铁 2026-06"
+            agent.previous = Intent("actuals", product="A01", period="2026-05")
+            Profile(path, "demo", agent).save()
+            asset = root / "definitions.csv"
+            asset.write_text(asset.read_text(encoding="utf-8") + "新品,新上市商品。\n", encoding="utf-8")
+            changed = DemoData(root)
+            self.addCleanup(changed.db.close)
+            restored = Agent(None, changed)
+            notes = Profile(path, "demo", restored).load()
+            self.assertTrue(any("未恢复旧会话" in note for note in notes))
+            self.assertTrue(any("旧对象" in note for note in notes))
+            self.assertIsNone(restored.pending)
+            self.assertIsNone(restored.previous)
+            self.assertEqual(restored.aliases, {"早餐": "A01"})
+
+
 class SessionTests(unittest.TestCase):
     def setUp(self):
         self.model = Mock()
-        self.model.choose_focus.return_value = None
         self.data = DemoData()
         self.addCleanup(self.data.db.close)
         self.agent = Agent(self.model, self.data)
@@ -142,17 +257,15 @@ class SessionTests(unittest.TestCase):
         self.assertEqual(self.agent.ask("A01 2026-06 环比情况").status, "complete")
         self.assertEqual(self.agent.ask("换成 2026-05").status, "needs_input")
 
-    def test_retry_generation_reuses_verified_snapshot(self):
+    def test_why_uses_one_interpretation_and_delivers_verified_report(self):
         self.data.sales = Mock(wraps=self.data.sales)
         self.model.interpret.return_value = Intent("why", product="A01", period="2026-06", comparison="环比")
-        self.model.choose_focus.side_effect = [ModelError("连接中断", True), 2]
-        failed = self.agent.ask("A01 2026-06 环比为什么变化？")
-        self.assertEqual(failed.status, "model_unavailable")
-        self.assertIn("分析未完成", failed.text)
-        self.assertIn("合成营业数据", failed.text)
-        self.assertEqual(self.agent.retry().status, "partial")
+        report = self.agent.ask("A01 2026-06 环比为什么变化？")
+        self.assertEqual(report.status, "partial")
+        self.assertIn("下降2 件", report.text)
+        self.assertIn("无法确认变化原因", report.text)
         self.assertEqual(self.data.sales.call_count, 2)
-        self.assertEqual(self.model.interpret.call_count, 1)
+        self.assertEqual(self.model.mock_calls, [call.interpret("A01 2026-06 环比为什么变化？", None)])
         self.assertEqual(self.agent.retry().status, "needs_input")
 
     def test_retry_interpretation_has_not_queried(self):
@@ -163,12 +276,41 @@ class SessionTests(unittest.TestCase):
         self.assertEqual(self.agent.retry().status, "needs_input")
         self.data.sales.assert_called_once()
 
-    def test_invalid_focus_never_publishes_model_text(self):
-        self.model.interpret.return_value = Intent("actuals", product="A01", period="2026-06", comparison="环比")
-        self.model.choose_focus.return_value = "供应商涨价导致下跌"
-        result = self.agent.ask("A01 2026-06 环比")
-        self.assertEqual(result.status, "model_unavailable")
-        self.assertNotIn("供应商涨价", result.text)
+    def test_unsupported_qualifiers_are_blocked_before_the_model(self):
+        self.data.sales = Mock(wraps=self.data.sales)
+        for question in ("A01 2026-06 只看外卖", "A01 2026-06 排除华南", "A01 2026-06 E1",
+                         "A01 2026-06-03 销量", "A01 今年销量", "A01 2026-06 华北销量", "A01 2026-06 订单数"):
+            with self.subTest(question=question):
+                self.assertEqual(self.agent.ask(question).status, "unsupported")
+        self.model.interpret.assert_not_called()
+        self.data.sales.assert_not_called()
+
+    def test_recognized_scope_omissions_or_wrong_baseline_do_not_query(self):
+        self.data.sales = Mock(wraps=self.data.sales)
+        for question, intent in (
+            ("A01 2026-06 只看华东", Intent("actuals", product="A01", period="2026-06")),
+            ("A01 2026-06 比 2026-05", Intent("actuals", product="A01", period="2026-06")),
+            ("A01 2026-06 比 2026-05", Intent("actuals", product="A01", period="2026-05", comparison="2026-06")),
+            ("A01 2026-06 和 B01", Intent("actuals", product="A01", period="2026-06")),
+        ):
+            with self.subTest(question=question, intent=intent):
+                self.model.interpret.return_value = intent
+                self.assertEqual(self.agent.ask(question).status, "needs_input")
+        self.data.sales.assert_not_called()
+
+    def test_explicit_metrics_replace_an_inherited_single_metric(self):
+        self.model.interpret.side_effect = [Intent("actuals", product="A01", period="2026-06", metric="销量"),
+                                            Intent("actuals", follow_up=True)]
+        first = self.agent.ask("A01 2026-06 销量")
+        self.assertNotIn("净销售额", first.text)
+        follow_up = self.agent.ask("销量和销售额都看")
+        self.assertIn("净销量 16 件；净销售额 160.00 元", follow_up.text)
+
+    def test_personal_alias_resolves_locally_when_model_leaves_the_subject_blank(self):
+        self.agent.set_alias("早餐", "A01")
+        self.model.interpret.return_value = Intent("actuals", period="2026-06")
+        self.assertIn("晨光拿铁（A01）", self.agent.ask("早餐 2026-06 卖得怎么样？").text)
+        self.assertEqual(self.agent.previous.product, "A01")
 
     def test_intent_cannot_inject_a_product_not_in_query(self):
         with self.assertRaises(ModelError):
@@ -218,20 +360,18 @@ class GatewayTests(unittest.TestCase):
         self.assertEqual(self.delays, [1, 2])
 
     def test_incomplete_response_is_not_a_decision(self):
-        for message in (self.message(stop="max_tokens"), self.message('{"kind":')):
+        for message in (self.message(stop="max_tokens"), self.message('{"kind":'),
+                        SimpleNamespace(stop_reason="end_turn", content=None), self.message(content=None)):
             self.send.return_value = message
             with self.assertRaises(ModelError):
                 self.gateway.interpret("新品卖得怎么样？", None)
-        self.assertEqual(self.send.call_count, 2)
+        self.assertEqual(self.send.call_count, 4)
 
 
 class MessagesProtocolTest(unittest.TestCase):
     def test_sdk_and_agent_exchange_messages_over_loopback(self):
         requests = []
-        answers = iter([
-            '{"kind":"actuals","product":"A01","period":"2026-06","comparison":"环比"}',
-            '{"focus":3}',
-        ])
+        answer = '{"kind":"actuals","product":"A01","period":"2026-06","comparison":"环比"}'
 
         class Handler(BaseHTTPRequestHandler):
             def do_POST(self):
@@ -239,7 +379,7 @@ class MessagesProtocolTest(unittest.TestCase):
                 requests.append((self.path, body, self.headers.get("Authorization"), self.headers.get("X-Api-Key")))
                 wire = json.dumps({
                     "id": "msg_test", "type": "message", "role": "assistant", "model": body["model"],
-                    "content": [{"type": "text", "text": next(answers)}], "stop_reason": "end_turn",
+                    "content": [{"type": "text", "text": answer}], "stop_reason": "end_turn",
                     "stop_sequence": None, "usage": {"input_tokens": 1, "output_tokens": 1},
                 }).encode()
                 self.send_response(200)
@@ -267,8 +407,10 @@ class MessagesProtocolTest(unittest.TestCase):
                 server.shutdown()
                 thread.join()
         self.assertEqual([(path, auth, key) for path, _, auth, key in requests],
-                         [("/v1/messages", "Bearer test-only", "test-only")] * 2)
-        self.assertIn("重点：与 2026-05 相比", reply.text)
+                         [("/v1/messages", "Bearer test-only", "test-only")])
+        payload = json.loads(requests[0][1]["messages"][0]["content"])
+        self.assertEqual(payload, {"question": "A01 2026-06 环比怎么样？", "previous": None})
+        self.assertIn("与 2026-05 相比", reply.text)
         self.assertIn("净销量 16 件", reply.text)
         self.assertEqual(reply.status, "complete")
 

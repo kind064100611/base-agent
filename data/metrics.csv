@@ -1,0 +1,3 @@
+metric_id,name,aliases,measure,unit,definition
+net_units,净销量,销量,units,件,已成交件数减退货件数，不含取消订单；单位为件。
+net_sales,净销售额,销售额,cents,元,成交后实付商品金额扣除退款，不含取消订单；单位为人民币元。

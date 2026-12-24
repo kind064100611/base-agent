@@ -1,0 +1,4 @@
+asset,grain,keys,coverage,limits
+sales,SKU × 门店 × 自然月,sku + store_id + period,已登记门店与已上市 SKU；按月份文件加载,缺记录不同于未铺货和已铺货零销量；不含日级、渠道或活动数据。
+stores,门店,store_id,每家演示门店所属地区,关联 sales.store_id；不是授权范围。
+products,SKU,sku,名称、公共别名及上市月份,名称可重名；品类成员由 categories.csv 管理；上市前不计入覆盖。
