@@ -591,7 +591,6 @@ class GatewayTests(unittest.TestCase):
         prompts = [request.kwargs["system"] for request in self.send.call_args_list]
         self.assertIn("今年是 2026 年，当前月份是 2026-12", prompts[0])
         self.assertIn("今年是 2027 年，当前月份是 2027-01", prompts[1])
-        self.assertIn("「6 月」「六月」都转为 2027-06", prompts[1])
 
     def test_connection_drop_is_retried_only_up_to_budget(self):
         self.send.side_effect = anthropic.APIConnectionError(request=None)
@@ -784,7 +783,6 @@ class MessagesProtocolTest(unittest.TestCase):
         self.assertNotIn("个人测试别名", content)
         self.assertNotIn("sales", payload["catalog"])
         self.assertIn("今年是 2026 年，当前月份是 2026-12", requests[0][1]["system"])
-        self.assertIn("「今年 6 月」「6 月」「六月」都转为 2026-06", requests[0][1]["system"])
         self.assertIn("与 2026-05 相比", reply.text)
         self.assertIn("净销量 16 件", reply.text)
         self.assertNotIn("净销售额", reply.text)
