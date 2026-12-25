@@ -4,7 +4,7 @@ from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from typing import Callable, Protocol
 
-from campaign import CampaignPlan
+from campaign import COMPARE, PRODUCTS, SALES, WINDOW, CampaignPlan
 from data import METRIC_VERSION, SOURCE, DemoData, Metric, Sales, delta
 from query_scope import baseline, is_comparison, is_month
 
@@ -79,8 +79,15 @@ class Reply:
     text: str
 
 
+@dataclass(frozen=True)
+class Execution:
+    report: Report
+    observations: dict[str, dict]
+
+
 class Model(Protocol):
-    def interpret(self, question: str, previous: dict | None) -> Intent | CampaignPlan: ...
+    def run(self, question: str, previous: dict | None,
+            execute: Callable[[Intent | CampaignPlan], Execution]) -> Reply: ...
 
 
 SALES_MESSAGES = {"not_launched": "该查询对象尚未上市", "not_listed": "所选范围未铺货",
@@ -101,7 +108,9 @@ def comparison_facts(current: Sales, base: Sales, metrics: tuple[Metric, ...], c
     return [f"基期 {base.period}：{fmt_sales(base, metrics)}。", f"与 {base.period} 相比，{changes}。"], None
 
 
-def campaign_report(data: DemoData, plan: CampaignPlan, show_plan: Callable[[CampaignPlan], None]) -> Report:
+def campaign_report(data: DemoData, plan: CampaignPlan, show_plan: Callable[[CampaignPlan], None],
+                    observations: dict[str, dict] | None = None) -> Report:
+    observed = observations if observations is not None else {}
     def stop(status: str, text: str) -> Report:
         return Report(status, (), (text,), "")
 
@@ -126,6 +135,8 @@ def campaign_report(data: DemoData, plan: CampaignPlan, show_plan: Callable[[Cam
     show_plan(replace(plan, event=event, metrics=tuple(metric.name for metric in metrics)))
     try:
         window = get_window(plan.year)
+        observed[WINDOW] = {"event": event, "start_date": window[0].isoformat(), "end_date": window[1].isoformat(),
+                            "source": "data/campaign_windows.csv"}
         catalogue = data.delivery_products()
         skus = catalogue
         if plan.products is not None:
@@ -139,7 +150,9 @@ def campaign_report(data: DemoData, plan: CampaignPlan, show_plan: Callable[[Cam
                     return stop("unsupported", f"「{label}」不在外卖商品目录中，未执行查询。")
                 selected.append(sku)
             skus = tuple(dict.fromkeys(selected))
+        observed[PRODUCTS] = {"skus": skus, "source": "data/delivery_products.csv"}
         sales, files = data.delivery_sales(*window, skus)
+        observed[SALES] = {"period": sales.period, "values": fmt_sales(sales, metrics), "sources": files}
     except (OSError, ValueError, csv.Error) as exc:
         return stop("insufficient_data", failure(exc))
 
@@ -157,6 +170,8 @@ def campaign_report(data: DemoData, plan: CampaignPlan, show_plan: Callable[[Cam
             facts.append(f"基期 {base.period}（含首尾）：{fmt_sales(base, metrics)}。")
             change = "；".join(delta(metric.value(sales), metric.value(base), metric) for metric in metrics)
             facts.append(f"两期活动窗口比较：{change}。")
+            observed[COMPARE] = {"period": base.period, "values": fmt_sales(base, metrics), "change": change,
+                                 "sources": base_files}
     return Report("partial" if notes else "complete", tuple(facts), notes,
                   f"来源：合成演示数据（data/business_terms.csv、data/campaign_windows.csv、"
                   f"data/products.csv、data/delivery_products.csv、{'、'.join(files)}）；"
@@ -289,14 +304,21 @@ class Agent:
     def reset(self) -> None:
         self.previous = self.pending = None
 
-    def submit(self, intent: Intent) -> Reply:
+    def _query(self, intent: Intent, old: Intent | None) -> tuple[Report, Intent | None]:
+        if intent.inherit and not intent.unsupported:
+            if old is None or old.kind not in ("actuals", "why"):
+                return Report("needs_input", (), ("没有可沿用的销售查询。请指定商品或品类及月份。",), ""), None
+            intent = replace(intent, inherit=(), **{field: getattr(old, field) for field in intent.inherit})
         report = build_report(self.data, intent, self.aliases)
         # A personal alias is resolved once for the task; changing it later must not reinterpret history.
         canonical = self.aliases.get(intent.product.casefold()) if intent.product else None
         if canonical:
             intent = replace(intent, product=canonical)
         usable = report.status in ("complete", "partial") or (report.status == "needs_input" and bool(report.facts))
-        self.previous = intent if usable else None
+        return report, intent if usable else None
+
+    def submit(self, intent: Intent) -> Reply:
+        report, self.previous = self._query(intent, self.previous)
         self.pending = None
         return Reply(report.status, report.render().strip())
 
@@ -317,18 +339,24 @@ class Agent:
             return Reply("needs_input", "当前没有需要重试的请求。")
         if self.model is None:
             return Reply("model_unavailable", "当前未设置模型；可另用 /sales 离线查数。")
+        next_intent = old
+
+        def execute(action: Intent | CampaignPlan) -> Execution:
+            nonlocal next_intent
+            if isinstance(action, CampaignPlan):
+                observations: dict[str, dict] = {}
+                report = campaign_report(self.data, action, self.on_plan, observations)
+                next_intent = None
+                return Execution(report, observations)
+            report, next_intent = self._query(action, old)
+            return Execution(report, {"query_demo_data": asdict(report)})
+
         try:
-            intent = self.model.interpret(question, asdict(old) if old else None)
+            reply = self.model.run(question, asdict(old) if old else None, execute)
         except IntentError as exc:
             return Reply("needs_input", str(exc))
         except ModelError as exc:
             hint = "可用 /retry 重试。" if exc.retryable else "处理好模型服务后，可用 /retry 继续。"
             return Reply("model_unavailable", f"{exc} {hint} 也可用 /sales 离线查数。")
-        if isinstance(intent, CampaignPlan):
-            return self.submit_campaign(intent)
-        if intent.inherit and not intent.unsupported:
-            if old is None or old.kind not in ("actuals", "why"):
-                self.reset()
-                return Reply("needs_input", "没有可沿用的销售查询。请指定商品或品类及月份。")
-            intent = replace(intent, inherit=(), **{field: getattr(old, field) for field in intent.inherit})
-        return self.submit(intent)
+        self.previous, self.pending = next_intent, None
+        return reply
