@@ -12,7 +12,7 @@ from data import DemoData
 from gateway import Gateway
 from query_scope import is_month
 
-HELP = """/sales 对象 YYYY-MM [地区=华东] [指标=净销量] [对比=同比|环比|YYYY-MM] [分析=原因]
+HELP = """/sales 对象 YYYY-MM [地区=华东] [门店=E1] [指标=净销量] [对比=同比|环比|YYYY-MM] [分析=原因]
 /sales 不调用模型；对象可用 SKU、商品、品类或个人别名。含空格请加引号。
 /campaign 活动 [YYYY]    活动外卖实绩，默认今年，先展示计划再自动执行，不调用模型
 /define 术语或指标    /catalog 商品品类    /knowledge 知识资产
@@ -23,10 +23,10 @@ HELP = """/sales 对象 YYYY-MM [地区=华东] [指标=净销量] [对比=同�
 def parse_sales(text: str) -> Intent:
     tokens = shlex.split(text)
     if len(tokens) < 2 or not tokens[0] or not is_month(tokens[1]):
-        raise ValueError("用法：/sales 对象 YYYY-MM [地区=华东] [指标=净销量] [对比=同比] [分析=原因]")
+        raise ValueError("用法：/sales 对象 YYYY-MM [地区=华东] [门店=E1] [指标=净销量] [对比=同比] [分析=原因]")
     subject, period, *options = tokens
     fields = {}
-    options_map = {"地区": "region", "指标": "metric", "对比": "comparison", "分析": "kind"}
+    options_map = {"地区": "region", "门店": "store", "指标": "metric", "对比": "comparison", "分析": "kind"}
     for option in options:
         name, _, value = option.partition("=")
         field = options_map.get(name)
@@ -45,13 +45,14 @@ def parse_sales(text: str) -> Intent:
     metric = fields.get("metric")
     return Intent("why" if kind == "原因" else "actuals", product=subject, period=period,
                   region="all" if region == "全部" else region, comparison=comparison,
-                  metrics=(metric,) if metric else None)
+                  metrics=(metric,) if metric else None, store=fields.get("store"))
 
 
 def catalog(data: DemoData) -> str:
     lines = [f"{len(data.products)} 个 SKU｜{len(data.categories)} 个品类｜{len(data.periods)} 个自然月文件"]
     if data.periods:
         lines.append(f"月份文件：{min(data.periods)} 至 {max(data.periods)}。有文件不代表每款商品覆盖完整。")
+    lines.append("门店：" + "、".join(f"{store}（{region}）" for store, region in data.stores.items()))
     assigned = set()
     for name, members in data.categories.items():
         lines.append(f"{name}：" + "、".join(f"{data.products[sku].name}（{sku}）" for sku in members))

@@ -105,7 +105,7 @@ class DemoData:
                 if region not in self.regions:
                     raise ValueError(f"{where}: 地区未登记在 regions.csv")
                 stores[store] = region
-            self.store_ids = tuple(stores)
+            self.stores = stores
             self.db.executemany("INSERT INTO store VALUES (?, ?)", stores.items())
             for file in sorted((root / "sales").glob("*.csv")):
                 self._load_month(file, stores)
@@ -183,6 +183,7 @@ class DemoData:
             "subjects": {label: sorted(targets) for label, targets in self.subjects.items()},
             "sku_launch_months": {sku: product.launch_month for sku, product in self.products.items()},
             "regions": self.regions,
+            "stores": self.stores,
             "metrics": {label: metric.name for label, metric in self.metric_names.items()},
             "definitions": {label: definition for label, (definition, _) in self.definitions.items()},
             "events": self.event_names,
@@ -261,10 +262,13 @@ class DemoData:
     def subject_matches(self, text: str) -> set[str]:
         return self.subjects.get(text.casefold(), set())
 
-    def sales(self, sku: str, period: str, region: str | None) -> Sales:
-        return self.sales_for((sku,), period, region)
+    def store_id(self, label: str) -> str | None:
+        return next((store for store in self.stores if store.casefold() == label.casefold()), None)
 
-    def sales_for(self, skus: tuple[str, ...], period: str, region: str | None) -> Sales:
+    def sales(self, sku: str, period: str, region: str | None, *, store: str | None = None) -> Sales:
+        return self.sales_for((sku,), period, region, store=store)
+
+    def sales_for(self, skus: tuple[str, ...], period: str, region: str | None, *, store: str | None = None) -> Sales:
         launched = [sku for sku in skus if period >= self.products[sku].launch_month]
         if not launched:
             return Sales("not_launched", period)
@@ -275,13 +279,14 @@ class DemoData:
                 SELECT s.id, s.region, a.listed, a.units, a.cents
                   FROM store s LEFT JOIN sales a
                     ON a.store_id=s.id AND a.sku=? AND a.period=?
-                 WHERE (? IS NULL OR s.region=?) ORDER BY s.id
-            """, (sku, period, region, region))
-            for store, area, listed, units, cents in rows:
+                 WHERE (? IS NULL OR s.region=?) AND (? IS NULL OR s.id=?)
+                 ORDER BY s.id
+            """, (sku, period, region, region, store, store))
+            for store_id, area, listed, units, cents in rows:
                 if listed is None:
-                    missing.append(store if len(skus) == 1 else f"{sku}/{store}")
+                    missing.append(store_id if len(skus) == 1 else f"{sku}/{store_id}")
                 elif listed:
-                    active.append((sku, store, area, units, cents))
+                    active.append((sku, store_id, area, units, cents))
         if missing:
             return Sales("missing", period, missing=tuple(missing))
         if not active:

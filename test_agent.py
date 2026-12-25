@@ -355,6 +355,26 @@ class CatalogAndOfflineTests(unittest.TestCase):
             with self.subTest(extra=extra), self.assertRaisesRegex(ValueError, "未执行查询"):
                 command(self.agent, f"/sales 奶茶 2026-06 {extra}")
 
+    def test_store_filter_applies_to_both_periods_and_only_checks_selected_coverage(self):
+        result = command(self.agent, "/sales 晨光拿铁 2026-06 门店=e1 指标=净销量 对比=环比")
+        self.assertEqual(result.status, "complete", result.text)
+        self.assertIn("门店 E1（华东）｜2026-06", result.text)
+        self.assertIn("净销量 10 件", result.text)
+        self.assertIn("基期 2026-05：净销量 8 件", result.text)
+        self.assertIn("+25.00%", result.text)
+        self.data.db.execute("DELETE FROM sales WHERE sku='A01' AND store_id='E2' AND period='2026-06'")
+        self.assertEqual(command(self.agent, "/sales A01 2026-06 门店=E1").status, "complete")
+        self.assertEqual(command(self.agent, "/sales A01 2026-06 地区=华东").status, "insufficient_data")
+
+    def test_unknown_or_conflicting_store_never_widens_scope(self):
+        with patch.object(self.data, "sales_for", wraps=self.data.sales_for) as sales:
+            for option, expected in (("门店=E9", "未登记"), ("门店=E1 地区=华南", "冲突")):
+                with self.subTest(option=option):
+                    reply = command(self.agent, f"/sales A01 2026-06 {option}")
+                    self.assertEqual(reply.status, "needs_input")
+                    self.assertIn(expected, reply.text)
+            sales.assert_not_called()
+
     def test_category_sum_excludes_prelaunch_and_unlisted_but_never_missing(self):
         early = self.data.sales_for(self.data.categories["奶茶"], "2021-07", None)
         self.assertEqual(early, self.data.sales("MT01", "2021-07", None))
@@ -579,6 +599,23 @@ class GatewayTests(unittest.TestCase):
             self.gateway.run("新品卖得怎么样？", None, Mock())
         self.assertEqual(self.send.call_count, 3)
         self.assertEqual(self.delays, [1, 2])
+
+    def test_model_must_preserve_explicit_store_before_query(self):
+        data = DemoData()
+        self.addCleanup(data.db.close)
+        self.gateway.catalog = data.intent_catalog()
+        agent = Agent(self.gateway, data)
+        proposal = {"kind": "actuals", "product": "晨光拿铁", "period": "2026-06",
+                    "comparison": "none", "metrics": ["净销量"]}
+        self.send.side_effect = [self.message(proposal), self.message({**proposal, "store": "E1"}), finish("e1")]
+        with patch.object(data, "sales", wraps=data.sales) as sales:
+            result = agent.ask("2026 年六月 e1 店的晨光拿铁销量如何？")
+            sales.assert_called_once_with("A01", "2026-06", None, store="E1")
+        failed = self.send.call_args_list[1].kwargs["messages"][-1]["content"][0]
+        self.assertTrue(failed["is_error"])
+        self.assertIn("没有保留原话的单店范围", failed["content"])
+        self.assertEqual(result.status, "complete", result.text)
+        self.assertIn("净销量 10 件", result.text)
 
     def test_direct_answer_ends_without_tools(self):
         execute = Mock()

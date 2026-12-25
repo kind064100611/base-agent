@@ -2,6 +2,7 @@
 import csv
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
+import re
 from typing import Callable, Protocol
 
 from campaign import COMPARE, PRODUCTS, SALES, WINDOW, CampaignPlan
@@ -19,6 +20,13 @@ class IntentError(ModelError):
     """The model responded, but its query fields cannot be safely resolved."""
 
 
+INHERIT_FIELDS = ("product", "period", "region", "store", "comparison", "metrics")
+
+
+def mentions_store(question: str, store: str) -> bool:
+    return bool(re.search(rf"(?<![a-z0-9_-]){re.escape(store.casefold())}(?![a-z0-9_-])", question.casefold()))
+
+
 @dataclass(frozen=True)
 class Intent:
     kind: str
@@ -30,6 +38,7 @@ class Intent:
     term: str | None = None
     metrics: tuple[str, ...] | None = None
     unsupported: str | None = None
+    store: str | None = None
 
     @classmethod
     def parse(cls, value: dict, question: str | None = None) -> "Intent":
@@ -44,9 +53,8 @@ class Intent:
         fields = ()
         if intent.kind in ("actuals", "why") and not intent.unsupported and intent.inherit is not None:
             if (not isinstance(intent.inherit, (list, tuple))
-                    or any(field not in ("product", "period", "region", "comparison", "metrics")
-                           for field in intent.inherit)):
-                raise IntentError("没能确认要沿用哪些条件，请明确这次要查的商品、月份或地区。")
+                    or any(field not in INHERIT_FIELDS for field in intent.inherit)):
+                raise IntentError("没能确认要沿用哪些条件，请明确这次要查的商品、月份或范围。")
             # Repeated or filled slots carry no new meaning; an explicit value always wins.
             fields = tuple(dict.fromkeys(field for field in intent.inherit if getattr(intent, field) is None))
         metrics = intent.metrics
@@ -59,6 +67,8 @@ class Intent:
         if question is not None and any(value is not None and value not in question
                                         for value in (intent.product, intent.term, intent.unsupported)):
             raise IntentError("没能从原话确认要查的对象或条件，请再具体一点。")
+        if question is not None and intent.store is not None and not mentions_store(question, intent.store):
+            raise IntentError("没能从原话确认门店编号。请指定门店，或明确沿用上次的门店。")
         return replace(intent, inherit=fields, metrics=tuple(metrics) if metrics is not None else None)
 
 
@@ -190,7 +200,7 @@ def build_report(data: DemoData, intent: Intent, aliases: dict[str, str]) -> Rep
                       ("活动日级查询只支持外卖实绩；月报无法替代该活动的销售数据。",), f"来源：{source}。")
     if intent.kind == "unsupported" or intent.unsupported:
         detail = f"条件 {intent.unsupported!r}" if intent.unsupported else "这个任务"
-        return note(f"{detail}暂不支持。请用商品名称、SKU 或品类，并选择一个完整自然月（YYYY-MM）及已登记地区。", "unsupported")
+        return note(f"{detail}暂不支持。请用商品名称、SKU 或品类，并选择一个完整自然月（YYYY-MM）及已登记地区或门店。", "unsupported")
     if intent.kind == "definition":
         term = intent.term or ""
         if not term:
@@ -213,14 +223,20 @@ def build_report(data: DemoData, intent: Intent, aliases: dict[str, str]) -> Rep
                     "没找到这款商品或品类，请核对名称或提供 SKU。")
     if intent.region not in (None, "all", *data.regions):
         return note(f"这个地区不在 Demo 范围内，请选择{'、'.join(data.regions)}或全部区域。")
+    region = intent.region if intent.region in data.regions else None
+    store = data.store_id(intent.store) if intent.store is not None else None
+    if intent.store is not None and store is None:
+        return note(f"门店「{intent.store}」未登记，可选：{'、'.join(data.stores)}。未执行销售查询。")
+    if store is not None and region is not None and data.stores[store] != region:
+        return note(f"门店 {store} 属于{data.stores[store]}，与指定地区{region}冲突。未执行销售查询。")
     current_period = intent.period
     if not current_period or not is_month(current_period):
         return note("要看哪个完整自然月？请用 YYYY-MM，例如 2026-06。")
     target = next(iter(candidates))
     category = target in data.categories
-    region = intent.region if intent.region in data.regions else None
     subject = f"{target}（品类）" if category else f"{data.products[target].name}（{target}）"
-    title = f"{subject}｜{region or '全部演示区域'}｜{current_period}"
+    scope = f"门店 {store}（{data.stores[store]}）" if store is not None else region or "全部演示区域"
+    title = f"{subject}｜{scope}｜{current_period}"
     base_period = None
     if intent.comparison not in (None, "none"):
         if is_comparison(intent.comparison):
@@ -232,10 +248,13 @@ def build_report(data: DemoData, intent: Intent, aliases: dict[str, str]) -> Rep
 
     def source_for(*periods: str) -> str:
         files = "、".join(f"data/sales/{period}.csv" for period in dict.fromkeys(periods) if period in data.periods)
-        return f"来源：{SOURCE}（{files or '未找到对应月份文件'}）；指标口径：{METRIC_VERSION}（data/metrics.csv）。"
+        store_source = "；门店目录：data/stores.csv" if store is not None else ""
+        return (f"来源：{SOURCE}（{files or '未找到对应月份文件'}）；"
+                f"指标口径：{METRIC_VERSION}（data/metrics.csv）{store_source}。")
 
     def sales(period: str) -> Sales:
-        return data.sales_for(data.categories[target], period, region) if category else data.sales(target, period, region)
+        return (data.sales_for(data.categories[target], period, region, store=store) if category
+                else data.sales(target, period, region, store=store))
 
     source = source_for(current_period)
     if current_period not in data.periods:
