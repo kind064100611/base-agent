@@ -1,5 +1,4 @@
 """Resolve scopes and calculate verified facts for online reports and offline commands."""
-import csv
 from dataclasses import asdict, dataclass, replace
 from datetime import date
 from decimal import Decimal, ROUND_HALF_UP
@@ -17,6 +16,10 @@ class ModelError(Exception):
     def __init__(self, message: str, retryable: bool = False):
         super().__init__(message)
         self.retryable = retryable
+
+
+class ModelBudgetExceeded(ModelError):
+    """The local execution deadline forbids another model attempt."""
 
 
 class IntentError(ModelError):
@@ -145,6 +148,13 @@ class Reply:
     text: str
 
 
+def model_error_reply(exc: ModelError) -> Reply:
+    if isinstance(exc, ModelBudgetExceeded):
+        return Reply("budget_exhausted", str(exc))
+    hint = "可用 /retry 重试。" if exc.retryable else "处理好模型服务后，可用 /retry 继续。"
+    return Reply("error", f"模型调用异常，本次未完成：{exc} {hint} 也可用 /sales 离线查数。")
+
+
 ToolTrace = Callable[[int, dict[str, dict], bool], None]
 PlanPreview = Callable[[tuple[str, ...], bool], None]
 
@@ -247,7 +257,7 @@ class CampaignSales:
                 try:
                     window = campaign_window(data, self.event, self.comparison_year)
                     base, base_files = data.delivery_sales(*window, self.skus)
-                except (OSError, ValueError, csv.Error) as exc:
+                except (FileNotFoundError, ValueError) as exc:
                     notes = (f"无法完成所请求的对比：{campaign_failure(data, exc).notes[0]}",)
                 else:
                     files += base_files
@@ -278,7 +288,7 @@ def campaign_report(data: DemoData, plan: CampaignPlan, show_plan: Callable[[Cam
         window = campaign_window(data, event, plan.year)
         skus = campaign_skus(data, data.delivery_products(), plan.products)
         return campaign_sales(data, event, window, skus, metrics, plan.comparison_year).report(data, compare=True)
-    except (OSError, ValueError, csv.Error) as exc:
+    except (FileNotFoundError, ValueError) as exc:
         return campaign_failure(data, exc)
 
 
@@ -307,7 +317,7 @@ def daily_report(data: DemoData, intent: Intent, aliases: dict[str, str]) -> Rep
         if all(data.products[sku].launch_month > last.isoformat()[:7] for sku in skus):
             raise CampaignIssue("insufficient_data", "所查商品在该时段尚未上市。")
         sales, files = data.daily_sales(first, last, skus)
-    except (OSError, ValueError, csv.Error) as exc:
+    except (FileNotFoundError, ValueError) as exc:
         return campaign_failure(data, exc)
     period = str(first) if first == last else sales.period
     context = f"{event}｜" if event else ""
@@ -381,7 +391,7 @@ def window_sales_report(data: DemoData, window: dict, skus: Sequence[str], metri
     contributions = None
     try:
         current_channels, files = load(current)
-    except (OSError, ValueError, csv.Error) as exc:
+    except (FileNotFoundError, ValueError) as exc:
         return insufficient(exc)
     actuals = total(current_channels)
     sources.extend(files)
@@ -393,7 +403,7 @@ def window_sales_report(data: DemoData, window: dict, skus: Sequence[str], metri
             if launched(baseline_window[1][:7]) != current_skus:
                 raise CampaignIssue("insufficient_data", "两期没有相同且完整的上市商品范围。")
             base_channels, base_files = load(baseline_window)
-        except (OSError, ValueError, csv.Error) as exc:
+        except (FileNotFoundError, ValueError) as exc:
             if breakdown:
                 return insufficient(exc)
             notes.append(f"无法完成所请求的对比：{campaign_failure(data, exc).notes[0]}")
@@ -588,7 +598,7 @@ class Agent:
 
     def ask(self, question: str) -> Reply:
         if self.model is None:
-            return Reply("model_unavailable", "未设置模型。可用 /sales 或 /campaign 离线查数，或用 /define 查询术语。")
+            return Reply("error", "未设置模型。可用 /sales 或 /campaign 离线查数，或用 /define 查询术语。")
         self.pending = question
         return self.retry()
 
@@ -597,7 +607,7 @@ class Agent:
         if question is None:
             return Reply("needs_input", "当前没有需要重试的请求。")
         if self.model is None:
-            return Reply("model_unavailable", "当前未设置模型；可另用 /sales 离线查数。")
+            return Reply("error", "当前未设置模型；可另用 /sales 离线查数。")
         next_intent = old
 
         def execute(action: Intent) -> Report:
@@ -618,7 +628,6 @@ class Agent:
         except IntentError as exc:
             return Reply("needs_input", str(exc))
         except ModelError as exc:
-            hint = "可用 /retry 重试。" if exc.retryable else "处理好模型服务后，可用 /retry 继续。"
-            return Reply("model_unavailable", f"{exc} {hint} 也可用 /sales 离线查数。")
+            return model_error_reply(exc)
         self.previous, self.pending = next_intent, None
         return reply

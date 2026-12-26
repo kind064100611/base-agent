@@ -9,10 +9,10 @@ import shlex
 import sqlite3
 from uuid import uuid4
 
-from agent import Agent, Intent, IntentError, ModelError, Reply
+from agent import Agent, Intent, IntentError, ModelError, Reply, model_error_reply
 from campaign import CampaignPlan
 from data import DemoData
-from gateway import Gateway
+from gateway import MAX_MODEL_TOKENS, Gateway
 from query_scope import is_month
 from session import DEFAULT_SESSION_DB, SessionStore
 
@@ -128,11 +128,15 @@ def session_command(agent: Agent, model: Gateway, text: str) -> Reply:
         model.session_id = uuid4().hex[:12]
         agent.reset()
         return Reply("complete", "已建立新会话。")
-    saved = store.latest() if name == "/resume" else store.get(model.session_id)
-    if saved is None:
-        return Reply("needs_input", "没有可恢复的会话。")
-    key = saved.config["configurable"]["thread_id"]
-    payload = store.request(saved)
+    try:
+        saved = store.latest() if name == "/resume" else store.get(model.session_id)
+        if saved is None:
+            return Reply("needs_input", "没有可恢复的会话。")
+        key = saved.config["configurable"]["thread_id"]
+        payload = store.request(saved)
+        previous = Intent.parse(payload["previous"]) if payload.get("previous") else None
+    except (OSError, sqlite3.Error, ValueError, IntentError) as exc:
+        return Reply("error", f"读取会话检查点异常（{type(exc).__name__}），本次未完成。")
     if name == "/resume":
         if payload.get("model") != model.model:
             return Reply("needs_input", "最近的会话使用另一模型；请用相同模型启动后再恢复。")
@@ -141,15 +145,16 @@ def session_command(agent: Agent, model: Gateway, text: str) -> Reply:
         for question, reply in store.history(saved):
             print(f"[历史] 你：{question}")
             if reply:
-                print(reply)
-    previous = Intent.parse(payload["previous"]) if payload.get("previous") else None
+                print(f"[{reply.status}]\n{reply.text}")
     try:
         reply = model.resume(payload, lambda action: agent.query_for_resume(action, previous),
                              data=agent.data, trace_tools=agent.on_tool_round, show_model_plan=agent.on_model_plan,
                              decision=True if name == "/approve" else False if name == "/deny" else None,
                              aliases=agent.aliases)
-    except (IntentError, ModelError) as exc:
+    except IntentError as exc:
         return Reply("needs_input", str(exc))
+    except ModelError as exc:
+        return model_error_reply(exc)
     if reply.status != "awaiting_approval":
         agent.previous = store.previous(store.get(key))
     return reply
@@ -161,11 +166,15 @@ def main() -> None:
     parser.add_argument("--offline", action="store_true", help="禁用模型，忽略 BASE_AGENT_MODEL")
     parser.add_argument("--session-db", type=Path, default=DEFAULT_SESSION_DB, help="本地会话检查点数据库")
     parser.add_argument("--require-approval", action="store_true", help="在线查询经营实绩前暂停等待批准（默认自动执行）")
+    parser.add_argument("--max-model-tokens", type=int, default=MAX_MODEL_TOKENS,
+                        help="每个问题的模型 token 累计上限（默认 %(default)s）")
     args = parser.parse_args()
+    if args.max_model_tokens <= 0:
+        parser.error("--max-model-tokens 必须是正整数。")
     try:
         data = DemoData()
     except (OSError, ValueError, csv.Error, sqlite3.Error) as exc:
-        parser.exit(1, f"无法加载演示数据：{exc}\n")
+        parser.exit(1, f"[error]\n无法加载演示数据：{exc}\n")
     sessions = None
     try:
         model = Gateway(args.model, catalog=data.intent_catalog()) if args.model and not args.offline else None
@@ -173,10 +182,11 @@ def main() -> None:
             try:
                 sessions = SessionStore(args.session_db)
             except (OSError, sqlite3.Error) as exc:
-                parser.exit(1, f"无法打开会话数据库：{exc}\n")
+                parser.exit(1, f"[error]\n无法打开会话数据库：{exc}\n")
             model.sessions = sessions
             model.session_id = uuid4().hex[:12]
             model.requires_approval = args.require_approval
+            model.model_token_limit = args.max_model_tokens
             print("用 /resume 恢复最近的会话。", flush=True)
         agent = Agent(model, data)
         agent.on_plan = lambda plan: print(plan.render(), flush=True)
@@ -225,8 +235,12 @@ def main() -> None:
             except KeyboardInterrupt:
                 print("\n已中断。可用 /retry 重试未完成的自然语言问题，或用 /reset 清空。")
                 continue
-            except ValueError as exc:
+            except (IntentError, ValueError) as exc:
                 reply = Reply("needs_input", str(exc))
+            except ModelError as exc:
+                reply = model_error_reply(exc)
+            except Exception as exc:
+                reply = Reply("error", f"执行命令异常（{type(exc).__name__}），本次未完成。")
             awaiting_approval = reply.status == "awaiting_approval"
             if tool_rounds:
                 print(f"[工具汇总] {len(tool_rounds)} 轮提交工具，共 {sum(tool_rounds)} 个请求。")

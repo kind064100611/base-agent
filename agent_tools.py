@@ -236,7 +236,7 @@ class RequestTools:
         with tracing_context(enabled=False):
             try:
                 result = self.tools[name].invoke(arguments)
-            except (CampaignIssue, OSError, csv.Error) as exc:
+            except CampaignIssue as exc:
                 report = campaign_failure(self.data, exc)
                 if name == SALES:
                     self._discard_daily()
@@ -346,7 +346,7 @@ class RequestTools:
             try:
                 start, end = campaign_window(self.data, event, base_year)
                 base = [event, str(start), str(end)]
-            except (OSError, ValueError, csv.Error) as exc:
+            except ValueError as exc:
                 note = f"无法完成所请求的对比：{campaign_failure(self.data, exc).notes[0]}"
         return self._save_window({"kind": args.kind, "current": [event, str(first), str(last)], "baseline": base,
                                   "baseline_note": note, "sources": ["data/business_terms.csv", "data/campaign_windows.csv"],
@@ -375,7 +375,7 @@ class RequestTools:
             return stop("needs_input", "请明确本期财务周，例如上个财务周或已登记周编号。")
         try:
             weeks = self.data.fiscal_weeks()
-        except (OSError, ValueError, csv.Error) as exc:
+        except ValueError as exc:
             return stop("insufficient_data", f"财务日历无法核验：{public_data_error(self.data, exc)}")
 
         def preceding(anchor: date) -> str | None:

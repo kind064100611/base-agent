@@ -11,15 +11,16 @@ from typing import Callable
 
 import anthropic
 
-from agent import Intent, IntentError, ModelError, PlanPreview, Reply, Report, ToolTrace
+from agent import Intent, IntentError, ModelBudgetExceeded, ModelError, PlanPreview, Reply, Report, ToolTrace
 from agent_tools import ReportDraft, ReportReview, RequestTools
 from data import DemoData
-from react_agent import run_react
+from react_agent import MeteredReview, reported_tokens, run_react
 from session import SessionStore
 
 PROXY_URL = "http://127.0.0.1:8082"
-MAX_ROUNDS = 6
-TOOL_SCHEMA = 3
+MAX_ROUNDS = 10
+MAX_MODEL_TOKENS = 64_000
+TOOL_SCHEMA = 4
 INTENT_PROMPT = """当前年月：{current_month}。一般问题直接答，业务事实先查证，不改变用户范围。
 单次即可查证的问题直接调用工具，不提交计划。多步业务问题第一轮单独提交公开计划，即使还缺条件也先展示计划。
 理解隐含意图：询问周期内的下滑、增长或变化且未指定基期时，默认与本期的前一个可比周期比较，并说明采用的口径。只问本期实绩不默认比较。明确基期或仍有效的上下文优先，无法合理确定才澄清。
@@ -49,6 +50,7 @@ class Gateway:
         self.sessions: SessionStore | None = None
         self.session_id: str | None = None
         self.requires_approval = False
+        self.model_token_limit = MAX_MODEL_TOKENS
 
     def run(self, question: str, previous: dict | None, execute: Callable[[Intent], Report], *,
             data: DemoData, trace_tools: ToolTrace, show_model_plan: PlanPreview = lambda steps, updated: None,
@@ -87,6 +89,7 @@ class Gateway:
             tools=tools,
             trace_tools=trace_tools,
             max_rounds=MAX_ROUNDS,
+            model_token_limit=self.model_token_limit,
             checkpoint=self.sessions.checkpoint if self.sessions is not None else None,
             session_id=self.session_id,
             resume=resume,
@@ -95,7 +98,7 @@ class Gateway:
             legacy_resume=resume and payload.get("tool_schema") != TOOL_SCHEMA,
         )
 
-    def _review_report(self, question: str, today: date, draft: ReportDraft, deadline: float) -> ReportReview:
+    def _review_report(self, question: str, today: date, draft: ReportDraft, deadline: float) -> MeteredReview:
         evidence = {key: asdict(report) for key, report in draft.evidence.items()}
         for record in evidence.values():
             record.pop("continuation")
@@ -104,13 +107,14 @@ class Gateway:
                 "input_schema": ReportReview.model_json_schema()}
         message = self._request(REVIEW_PROMPT, [{"role": "user", "content": json.dumps(payload, ensure_ascii=False)}],
                                 [tool], deadline)
+        tokens = reported_tokens(message)
+        if tokens is None or message.stop_reason != "tool_use" or not isinstance(message.content, list):
+            return MeteredReview(None, tokens)
         try:
-            if message.stop_reason != "tool_use" or not isinstance(message.content, list):
-                raise ValueError("没有审核工具结果")
             calls = self._calls(message.content, {"review_report"})
-            return ReportReview.model_validate(calls["review_report"][1])
-        except (IntentError, ValueError, AttributeError) as exc:
-            raise ModelError("模型没有返回有效的报告审核结果。", True) from exc
+            return MeteredReview(ReportReview.model_validate(calls["review_report"][1]), tokens)
+        except (IntentError, ValueError, AttributeError):
+            return MeteredReview(None, tokens)
 
     def _business_text(self, text: str) -> bool:
         # Guard known business references; generic prose is not a verified business report.
@@ -144,7 +148,7 @@ class Gateway:
         for attempt in range(3):
             remaining = deadline - self.clock()
             if remaining <= 0:
-                raise ModelError("模型调用超出等待时限。", True)
+                raise ModelBudgetExceeded("已达到本段 30 秒时间预算，本轮已结束。")
             try:
                 # One retry owner; execute nothing until the whole tool call has arrived.
                 return self.client.with_options(timeout=min(12, remaining), max_retries=0).messages.create(
@@ -152,7 +156,10 @@ class Gateway:
                 )
             except anthropic.APIError as exc:
                 wait, failure = self._recovery(exc, attempt)
-                if wait is None or attempt == 2 or wait >= deadline - self.clock():
+                remaining = deadline - self.clock()
+                if wait is not None and (remaining <= 0 or (attempt < 2 and wait >= remaining)):
+                    raise ModelBudgetExceeded("本段 30 秒时间预算不足以继续模型请求，本轮已结束。") from exc
+                if wait is None or attempt == 2:
                     raise failure from exc
                 self.sleep(wait)
                 continue

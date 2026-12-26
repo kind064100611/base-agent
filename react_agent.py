@@ -12,12 +12,30 @@ from langchain_core.language_models.chat_models import BaseChatModel
 from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, SystemMessage, ToolMessage
 from langchain_core.outputs import ChatGeneration, ChatResult
 from langgraph.checkpoint.base import BaseCheckpointSaver
+from langgraph.errors import GraphBubbleUp
 from langgraph.types import Command, interrupt
 from langsmith import tracing_context
 
-from agent import IntentError, ModelError, Reply, ToolTrace, public_data_error
+from agent import IntentError, ModelBudgetExceeded, ModelError, Reply, ToolTrace, public_data_error
 from agent_tools import (FINISH, MONTHLY, PLAN, SALES, WINDOW, ReportDraft, ReportReview, RequestTools, ToolState,
                          requests_sales)
+
+
+def reported_tokens(response: object) -> int | None:
+    usage = getattr(response, "usage", None)
+    counts = (getattr(usage, "input_tokens", None), getattr(usage, "output_tokens", None),
+              getattr(usage, "cache_creation_input_tokens", None), getattr(usage, "cache_read_input_tokens", None))
+    if any(type(value) is not int or value < 0 for value in counts[:2]):
+        return None
+    if any(value is not None and (type(value) is not int or value < 0) for value in counts[2:]):
+        return None
+    return sum(value for value in counts if value is not None)
+
+
+@dataclass(frozen=True)
+class MeteredReview:
+    review: ReportReview | None
+    tokens: int | None
 
 
 class MessagesModel(BaseChatModel):
@@ -54,17 +72,26 @@ class MessagesModel(BaseChatModel):
             else:
                 raise ModelError("代理收到不支持的消息类型。")
         result = self.request_model(system, wire, kwargs.get("tool_definitions", []))
-        stop_reason, content = getattr(result, "stop_reason", None), getattr(result, "content", None)
-        if stop_reason not in ("end_turn", "tool_use") or not isinstance(content, list):
-            raise ModelError("模型未返回完整回复，本轮没有新的工具被执行。", True)
-        calls = self.decode_calls(content) if stop_reason == "tool_use" else {}
-        text = "\n".join(block.text for block in content if getattr(block, "type", None) == "text").strip()
-        # SDK response objects are not durable state. Retain their public wire representation for replay.
-        wire_content = [block.model_dump(mode="json", exclude_none=True) if hasattr(block, "model_dump")
-                        else vars(block).copy() for block in content]
-        message = AIMessage(content=text, additional_kwargs={"wire_content": wire_content},
-                            tool_calls=[{"name": name, "id": call_id, "args": args}
-                                        for name, (call_id, args) in calls.items()])
+        tokens = reported_tokens(result)
+        try:
+            stop_reason, content = getattr(result, "stop_reason", None), getattr(result, "content", None)
+            if stop_reason not in ("end_turn", "tool_use") or not isinstance(content, list):
+                raise ModelError("模型未返回完整回复，本轮没有新的工具被执行。", True)
+            calls = self.decode_calls(content) if stop_reason == "tool_use" else {}
+            text = "\n".join(block.text for block in content if getattr(block, "type", None) == "text").strip()
+            # Preserve the wire form, but keep token accounting local to graph state.
+            wire_content = [block.model_dump(mode="json", exclude_none=True) if hasattr(block, "model_dump")
+                            else vars(block).copy() for block in content]
+            message = AIMessage(content=text, additional_kwargs={"wire_content": wire_content, "reported_tokens": tokens},
+                                tool_calls=[{"name": name, "id": call_id, "args": args}
+                                            for name, (call_id, args) in calls.items()])
+        except ModelError as exc:
+            # Malformed responses still consumed tokens; save the receipt, not their tool requests.
+            text = "模型未返回可执行结果。"
+            message = AIMessage(content=text, additional_kwargs={
+                "wire_content": [{"type": "text", "text": text}], "reported_tokens": tokens,
+                "response_error": str(exc), "error_status": "error",
+            })
         return ChatResult(generations=[ChatGeneration(message=message)])
 
 
@@ -83,6 +110,8 @@ class ReActState(AgentState):
     ledger: Annotated[Ledger, latest_ledger]
     turn: int
     reviews: int
+    model_tokens: int
+    model_token_limit: int
     rejected_scope: frozenset[str]
     reply: Reply | None
     approved_calls: frozenset[str]
@@ -114,10 +143,11 @@ def run_react(
     request_model: Callable[[str, list[dict], list[dict]], object],
     decode_calls: Callable[[list], dict[str, tuple[str, dict]]],
     business_text: Callable[[str], bool],
-    review_report: Callable[[ReportDraft], ReportReview],
+    review_report: Callable[[ReportDraft], MeteredReview],
     tools: RequestTools,
     trace_tools: ToolTrace,
     max_rounds: int,
+    model_token_limit: int,
     checkpoint: BaseCheckpointSaver | None = None,
     session_id: str | None = None,
     resume: bool = False,
@@ -134,14 +164,27 @@ def run_react(
             return Reply("needs_input", "已查询的数据范围未通过报告核对，未用其他范围的数字作答。")
         return _fallback(ledger)
 
+    def stopped(state: ReActState, ledger: ToolState, status: str, reason: str) -> Reply:
+        if ledger.latest is None or ledger.latest in state["rejected_scope"]:
+            return Reply(status, reason)
+        return Reply(status, reason + "\n\n中断前已核验（不是完整报告）：\n" + ledger.evidence[ledger.latest].render())
+
+    def stop_for_tokens(state: ReActState, ledger: ToolState, used: int | None) -> Reply:
+        if used is None:
+            return stopped(state, ledger, "error", "代理未返回可用的 token 用量，本次未完成。")
+        return stopped(state, ledger, "budget_exhausted",
+                       f"已达到模型 token 上限（{used:,} / {state['model_token_limit']:,}），本轮已结束。")
+
     @before_model(state_schema=ReActState, can_jump_to=["end"])
     def budget(state: ReActState, runtime):
         if state["reply"] is not None:
             return {"jump_to": "end"}
-        if state["turn"] + state["reviews"] >= max_rounds:
-            ledger = state["ledger"].value
-            reply = (Reply("needs_input", "已达到处理轮次上限，未取得可用证据。本轮已结束，可以重新提问。")
-                     if ledger.latest is None else fallback(state, ledger))
+        if state["model_tokens"] >= state["model_token_limit"]:
+            return {"reply": stop_for_tokens(state, state["ledger"].value, state["model_tokens"]), "jump_to": "end"}
+        used_rounds = state["turn"] + state["reviews"]
+        if used_rounds >= max_rounds:
+            reply = stopped(state, state["ledger"].value, "budget_exhausted",
+                            f"已达到模型轮次上限（{used_rounds} / {max_rounds}），本轮已结束。")
             return {"reply": reply, "jump_to": "end"}
         return {"turn": state["turn"] + 1}
 
@@ -157,10 +200,15 @@ def run_react(
                 system + "\n公开执行计划已展示，不需要用户确认。本轮请调用计划的第一批查证工具。"))
         try:
             return handler(request.override(tools=offered))
-        except (ModelError, IntentError):
-            if ledger.latest is None:
-                raise
-            return ModelResponse(result=[AIMessage(content="")])
+        except ModelError as exc:
+            if ledger.latest is None and not isinstance(exc, ModelBudgetExceeded):
+                raise  # Preserve the existing checkpoint retry path when no evidence was obtained.
+            status = "budget_exhausted" if isinstance(exc, ModelBudgetExceeded) else "error"
+            text = "模型调用未完成。"
+            return ModelResponse(result=[AIMessage(content=text, additional_kwargs={
+                "wire_content": [{"type": "text", "text": text}],
+                "response_error": str(exc), "error_status": status,
+            })])
 
     # One worker per request serializes the independent lookups within their model round.
     # Each successful call publishes a new ledger snapshot to the agent state.
@@ -169,10 +217,10 @@ def run_react(
     resumed_batch: tuple[int, frozenset[str]] | None = None
     resumed_ledger: Ledger | None = None
     resumed_approval: dict | None = None
+    batch_terminated = False
     tool_lock = threading.Lock()
 
-    @after_model(state_schema=ReActState, can_jump_to=["model", "end"])
-    def preflight(state: ReActState, runtime):
+    def dispatch(state: ReActState):
         message = state["messages"][-1]
         ledger = state["ledger"].value
         if not message.tool_calls:
@@ -231,8 +279,26 @@ def run_react(
             trace_tools(state["turn"], actions, False)
         return {"approved_calls": frozenset(call["id"] for call in message.tool_calls)}
 
+    @after_model(state_schema=ReActState, can_jump_to=["model", "end"])
+    def preflight(state: ReActState, runtime):
+        message = state["messages"][-1]
+        ledger = state["ledger"].value
+        # The model message is durable before approval; replay recomputes this charge until the node commits it.
+        charged = message.additional_kwargs.get("reported_tokens", 0)
+        used = state["model_tokens"] + (charged or 0)
+        if problem := message.additional_kwargs.get("response_error"):
+            status = message.additional_kwargs["error_status"]
+            reason = f"模型调用异常，本次未完成：{problem}" if status == "error" else problem
+            return {"model_tokens": used, "reply": stopped(state, ledger, status, reason), "jump_to": "end"}
+        if charged is None or used >= state["model_token_limit"]:
+            reply = stop_for_tokens(state, ledger, used if charged is not None else None)
+            return {"model_tokens": used, "reply": reply, "jump_to": "end", "messages": [
+                error_message(call, "无法继续本轮模型调用，未执行此工具。") for call in message.tool_calls
+            ]}
+        return {**dispatch(state), "model_tokens": used}
+
     def execute_approved(request):
-        nonlocal revision, batch_key
+        nonlocal revision, batch_key, batch_terminated
         call = request.tool_call
         state = request.state
         approved = state["approved_calls"]
@@ -246,6 +312,9 @@ def run_react(
             tools.state = deepcopy(ledger.value)
             revision = ledger.version
             batch_key = key
+            batch_terminated = False
+        if batch_terminated:
+            return error_message(call, "本批已结束，未执行此工具。")
         update = {}
         try:
             result = tools.invoke(call["name"], call["args"])
@@ -253,24 +322,36 @@ def run_react(
                 state = request.state
                 if state["rejected_scope"].intersection(result.evidence):
                     raise ValueError("报告引用了已判定不符合原问的数据；请按原范围重新取数。")
-                if state["turn"] + state["reviews"] >= max_rounds:
-                    update["reply"] = fallback(state, tools.state)
+                used_rounds = state["turn"] + state["reviews"]
+                if used_rounds >= max_rounds:
+                    update["reply"] = stopped(state, tools.state, "budget_exhausted",
+                                              f"已达到模型轮次上限（{used_rounds} / {max_rounds}），未执行报告审核。")
                 else:
                     update["reviews"] = state["reviews"] + 1
                     try:
-                        review = review_report(result)
-                    except ModelError:
-                        update["reply"] = fallback(state, tools.state)
+                        audited = review_report(result)
+                    except ModelBudgetExceeded as exc:
+                        update["reply"] = stopped(state, tools.state, "budget_exhausted", str(exc))
+                    except ModelError as exc:
+                        update["reply"] = stopped(state, tools.state, "error", f"报告审核异常，本次未完成：{exc}")
                     else:
-                        if review.approved and review.scope_matches:
+                        used = state["model_tokens"] + (audited.tokens or 0)
+                        update["model_tokens"] = used
+                        review = audited.review
+                        if review is not None and not review.scope_matches:
+                            update["rejected_scope"] = state["rejected_scope"].union(result.evidence)
+                        if audited.tokens is None:
+                            update["reply"] = stop_for_tokens(state, tools.state, None)
+                        elif review is None:
+                            update["reply"] = stopped(state, tools.state, "error", "报告审核未返回有效结果，本次未完成。")
+                        elif used >= state["model_token_limit"]:
+                            update["reply"] = stop_for_tokens({**state, **update}, tools.state, used)
+                        elif review.approved and review.scope_matches:
                             update["reply"] = result.reply
+                        elif update["reviews"] >= 2:
+                            update["reply"] = fallback({**state, **update}, tools.state)
                         else:
-                            if not review.scope_matches:
-                                update["rejected_scope"] = state["rejected_scope"].union(result.evidence)
-                            if update["reviews"] >= 2:
-                                update["reply"] = fallback({**state, **update}, tools.state)
-                            else:
-                                raise ValueError(review.issue or "报告未通过范围或证据审核，请修正后再提交。")
+                            raise ValueError(review.issue or "报告未通过范围或证据审核，请修正后再提交。")
                 result = {"status": "report_reviewed" if update.get("reply") == result.reply else "report_not_published"}
             elif call["name"] == WINDOW and result["status"] == "needs_input":
                 clarification = tools.state.evidence[result["evidence_id"]]
@@ -278,6 +359,14 @@ def run_react(
             message = ToolMessage(json.dumps(result, ensure_ascii=False), name=call["name"], tool_call_id=call["id"])
         except (IntentError, ValueError) as exc:
             message = error_message(call, public_data_error(tools.data, exc))
+        except GraphBubbleUp:
+            raise
+        except Exception as exc:
+            reason = f"工具 {call['name']} 执行异常（{type(exc).__name__}），本次未完成。"
+            update["reply"] = stopped(state, tools.state, "error", reason)
+            message = ToolMessage(json.dumps({"status": "error", "reason": reason}, ensure_ascii=False),
+                                  name=call["name"], tool_call_id=call["id"], status="error")
+        batch_terminated = update.get("reply") is not None
         revision += 1
         update.update(messages=[message], ledger=Ledger(revision, deepcopy(tools.state)))
         return Command(update=update)
@@ -333,7 +422,8 @@ def run_react(
                     previous_fiscal = old.fiscal_pending
         input_state = {"messages": [HumanMessage(initial_message)],
                        "ledger": Ledger(version, ToolState(fiscal_pending=previous_fiscal)), "turn": 0,
-                       "reviews": 0, "rejected_scope": frozenset(), "reply": None,
+                       "reviews": 0, "model_tokens": 0, "model_token_limit": model_token_limit,
+                       "rejected_scope": frozenset(), "reply": None,
                        "approved_calls": frozenset(), "requires_approval": requires_approval}
     with tracing_context(enabled=False):
         result = agent.invoke(input_state, config=config, durability="sync" if checkpoint is not None else None)

@@ -8,7 +8,7 @@ import sqlite3
 from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer
 from langgraph.checkpoint.sqlite import SqliteSaver
 
-from agent import Intent
+from agent import Intent, Reply
 
 DEFAULT_SESSION_DB = Path(__file__).with_name(".demo-state") / "sessions.sqlite3"
 # No pickle or unrestricted imports from a database. Only the application's checkpoint records.
@@ -69,7 +69,7 @@ class SessionStore:
     def timestamp(payload: dict) -> date:
         return date.fromisoformat(payload["today"])
 
-    def history(self, saved) -> list[tuple[str, str | None]]:
+    def history(self, saved) -> list[tuple[str, Reply | None]]:
         records = []
         last_request = None
         config = {"configurable": {"thread_id": saved.config["configurable"]["thread_id"]}}
@@ -83,7 +83,7 @@ class SessionStore:
                 values = item.checkpoint["channel_values"]
                 # Until the input is committed, the previous turn's reply may still be in state.
                 reply = None if "__start__" in values else values.get("reply")
-                records.append((payload["question"], reply.text if reply else None))
+                records.append((payload["question"], reply))
                 last_request = key
         return records[::-1]
 

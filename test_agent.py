@@ -22,6 +22,7 @@ from campaign import CampaignPlan
 from data import DEFAULT_DATA, DemoData
 from gateway import MAX_ROUNDS, Gateway
 from main import command, main, session_command
+from react_agent import MeteredReview
 from session import SessionStore
 
 CASES = [json.loads(line) for line in Path(__file__).with_name("golden.jsonl").read_text(encoding="utf-8").splitlines()]
@@ -40,7 +41,7 @@ def stub_model():
 
 
 def tool_message(*calls):
-    return SimpleNamespace(stop_reason="tool_use", content=[
+    return SimpleNamespace(stop_reason="tool_use", usage=SimpleNamespace(input_tokens=1, output_tokens=1), content=[
         SimpleNamespace(type="tool_use", id=f"call_{name}_{index}", name=name, input=params)
         for index, (name, params) in enumerate(calls)
     ])
@@ -57,7 +58,7 @@ class FixtureGateway(Gateway):
     """Use a fixed reviewer in tests of other agent-loop branches."""
 
     def _review_report(self, question, today, draft, deadline):
-        return ReportReview(approved=True, scope_matches=True, issue="")
+        return MeteredReview(ReportReview(approved=True, scope_matches=True, issue=""), tokens=2)
 
 
 def plan_call():
@@ -82,7 +83,8 @@ def add_campaign_baseline(data):
 
 
 def text_message(text):
-    return SimpleNamespace(stop_reason="end_turn", content=[SimpleNamespace(type="text", text=text)])
+    return SimpleNamespace(stop_reason="end_turn", usage=SimpleNamespace(input_tokens=1, output_tokens=1),
+                           content=[SimpleNamespace(type="text", text=text)])
 
 
 def check_case(test, model, case):
@@ -148,6 +150,40 @@ class DemoCLITest(unittest.TestCase):
 
 
 class CampaignDeliveryTests(unittest.TestCase):
+    def test_fatal_tool_displays_error_and_ends_the_batch(self):
+        client = Mock()
+        send = client.with_options.return_value.messages.create
+        send.side_effect = [tool_message(plan_call()),
+                            tool_message((WINDOW, {"kind": "campaign", "event": "秋奶"}), (PRODUCTS, {}))]
+        gateway = FixtureGateway("test-model", client, today=lambda: date(2026, 12, 24))
+        data = DemoData()
+        output = StringIO()
+        with TemporaryDirectory() as directory:
+            db = Path(directory) / "sessions.sqlite3"
+            with (patch.object(data, "campaign_window", side_effect=PermissionError("mock disk error")) as calendar,
+                  patch.object(data, "delivery_products", side_effect=PermissionError("mock disk error")) as products,
+                  patch.object(data, "daily_by_channel") as sales,
+                  patch("main.Gateway", return_value=gateway), patch("main.DemoData", return_value=data),
+                  patch("sys.argv", ["main.py", "--model", "test-model", "--session-db", str(db)]),
+                  patch("builtins.input", side_effect=["秋奶活动期间，外卖卖了多少？", "/quit"]),
+                  redirect_stdout(output)):
+                main()
+            self.assertEqual(calendar.call_count + products.call_count, 1)
+            sales.assert_not_called()
+            self.assertEqual(send.call_count, 2)
+            store = SessionStore(db)
+            try:
+                state = store.latest().checkpoint["channel_values"]
+                self.assertEqual(state["reply"].status, "error")
+                outcomes = [msg for msg in state["messages"] if msg.type == "tool" and msg.name in (WINDOW, PRODUCTS)]
+                self.assertCountEqual([msg.name for msg in outcomes], [WINDOW, PRODUCTS])
+                self.assertTrue(all(msg.status == "error" for msg in outcomes))
+            finally:
+                store.close()
+        self.assertEqual(output.getvalue().count("[error]"), 1)
+        self.assertIn("PermissionError", output.getvalue())
+        self.assertNotIn("[partial]", output.getvalue())
+
     def test_natural_language_shows_model_plan_then_actual_tools_before_execution(self):
         data = DemoData()
         self.addCleanup(data.db.close)
@@ -457,7 +493,7 @@ class CampaignDeliveryTests(unittest.TestCase):
               patch.object(data, "daily_by_channel") as sales):
             mixed = tool_message(plan, window, (PRODUCTS, {}))
             send.side_effect = [mixed, abort]
-            self.assertEqual(agent.ask(question).status, "needs_input")
+            self.assertEqual(agent.ask(question).status, "error")
             feedback = send.call_args.kwargs["messages"][-1]["content"]
             self.assertEqual({item["tool_use_id"] for item in feedback}, {call.id for call in mixed.content})
             self.assertTrue(all(item["is_error"] for item in feedback))
@@ -466,7 +502,7 @@ class CampaignDeliveryTests(unittest.TestCase):
                 with self.subTest(calls=calls):
                     send.side_effect = [tool_message(plan), tool_message(*calls), abort]
                     result = agent.ask(question)
-                    self.assertEqual(result.status, "needs_input", result.text)
+                    self.assertEqual(result.status, "error", result.text)
             self.assertTrue(agent.on_tool_round.call_args_list[0].args[2])
             calendar.assert_not_called()
             products.assert_not_called()
@@ -490,7 +526,7 @@ class CampaignDeliveryTests(unittest.TestCase):
             send.side_effect = [tool_message(plan_call()), tool_message((WINDOW, {"kind": "campaign", "event": "秋奶"})),
                                 tool_message(("unknown", {}))]
             agent = Agent(FixtureGateway("test-model", client), data)
-            self.assertEqual(agent.ask("秋奶外卖卖了多少？").status, "needs_input")
+            self.assertEqual(agent.ask("秋奶外卖卖了多少？").status, "error")
             outcome = send.call_args.kwargs["messages"][-1]["content"][0]
             self.assertTrue(outcome["is_error"])
             self.assertIn("data/campaign_windows.csv", outcome["content"])
@@ -672,7 +708,7 @@ class FiscalWeekTests(unittest.TestCase):
         self.send.side_effect = [tool_message((WINDOW, window)), tool_message(("unknown", {}))]
         with patch.object(self.data, "fiscal_weeks", wraps=self.data.fiscal_weeks) as calendar:
             reply = self.agent.ask(prompt)
-        self.assertEqual(reply.status, "needs_input", reply.text)
+        self.assertEqual(reply.status, "error", reply.text)
         calendar.assert_not_called()
         feedback = self.send.call_args.kwargs["messages"][-1]["content"][0]
         self.assertTrue(feedback["is_error"])
@@ -969,7 +1005,7 @@ class SessionTests(unittest.TestCase):
     def test_retry_interpretation_has_not_queried(self):
         self.data.sales = Mock(wraps=self.data.sales)
         self.model.interpret.side_effect = [ModelError("余额不足"), Intent("actuals", product="A01", period="2026-06")]
-        self.assertEqual(self.agent.ask("A01 2026-06").status, "model_unavailable")
+        self.assertEqual(self.agent.ask("A01 2026-06").status, "error")
         self.data.sales.assert_not_called()
         self.assertEqual(self.agent.retry().status, "complete")
         self.data.sales.assert_called_once()
@@ -1085,14 +1121,14 @@ class GatewayTests(unittest.TestCase):
         self.assertIn("比较基准：2025-06", report.text)
         self.assertIn("+60.00%", report.text)
 
-    def test_unknown_inheritance_asks_for_input_without_querying_or_claiming_an_outage(self):
+    def test_repeated_unknown_inheritance_exhausts_budget_without_reading_sales(self):
         data = DemoData()
         self.addCleanup(data.db.close)
         data.sales = Mock(wraps=data.sales)
         agent = Agent(self.gateway, data)
         self.send.return_value = self.message({"kind": "actuals", "product": "A01", "period": "2026-06", "inherit": ["area"]})
         reply = agent.ask("A01 六月还是之前的范围")
-        self.assertEqual(reply.status, "needs_input", reply.text)
+        self.assertEqual(reply.status, "budget_exhausted", reply.text)
         data.sales.assert_not_called()
 
     def test_soft_429_retries_once_with_same_model(self):
@@ -1108,8 +1144,11 @@ class GatewayTests(unittest.TestCase):
             with self.subTest(code=code, delay=delay):
                 self.send.reset_mock()
                 self.send.side_effect = self.rate_limit(code, delay)
-                with self.assertRaises(ModelError):
-                    self.run_gateway("新品卖得怎么样？")
+                if delay == "120":
+                    self.assertEqual(self.run_gateway("新品卖得怎么样？").status, "budget_exhausted")
+                else:
+                    with self.assertRaises(ModelError):
+                        self.run_gateway("新品卖得怎么样？")
                 self.send.assert_called_once()
                 self.assertEqual(self.delays, [])
 
@@ -1281,7 +1320,8 @@ class GatewayTests(unittest.TestCase):
         query = self.message({"kind": "actuals", "product": "A01", "period": "2026-06"})
         self.send.side_effect = [query, finish("e1", narrative="销量是 999 件。")]
         reply = Agent(gateway, data).ask("A01 六月卖了多少？")
-        self.assertEqual(reply.status, "partial", reply.text)
+        self.assertEqual(reply.status, "error", reply.text)
+        self.assertIn("报告审核异常", reply.text)
         self.assertNotIn("999", reply.text)
         self.assertIn("净销量 16 件", reply.text)
 
@@ -1295,9 +1335,22 @@ class GatewayTests(unittest.TestCase):
             result = agent.ask("A01 六月卖了多少？")
         sales.assert_called_once()
         self.assertEqual(self.send.call_count, MAX_ROUNDS)
-        self.assertEqual(result.status, "partial")
-        self.assertIn("模型未完成报告", result.text)
+        self.assertEqual(result.status, "budget_exhausted")
+        self.assertIn("模型轮次上限", result.text)
         self.assertIn("净销量 16 件", result.text)
+
+    def test_transport_fault_with_time_left_is_error_without_another_tool_read(self):
+        data = DemoData()
+        self.addCleanup(data.db.close)
+        query = self.message({"kind": "actuals", "product": "A01", "period": "2026-06"})
+        self.send.side_effect = [query, *[anthropic.APIConnectionError(request=None) for _ in range(3)]]
+        with patch.object(data, "sales", wraps=data.sales) as sales:
+            reply = Agent(self.gateway, data).ask("A01 六月卖了多少？")
+        self.assertEqual(reply.status, "error", reply.text)
+        self.assertIn("模型连接超时", reply.text)
+        self.assertIn("净销量 16 件", reply.text)
+        self.assertNotIn("时间预算", reply.text)
+        sales.assert_called_once()
 
     def test_elapsed_budget_after_tool_returns_verified_result_without_another_model_call(self):
         data = DemoData()
@@ -1316,7 +1369,8 @@ class GatewayTests(unittest.TestCase):
 
         with patch.object(data, "sales", side_effect=finish_local_work):
             reply = Agent(self.gateway, data).ask("A01 六月卖了多少？")
-        self.assertEqual(reply.status, "partial")
+        self.assertEqual(reply.status, "budget_exhausted")
+        self.assertIn("30 秒时间预算", reply.text)
         self.assertIn("净销量 16 件", reply.text)
         self.send.assert_called_once()
 
@@ -1327,7 +1381,7 @@ class GatewayTests(unittest.TestCase):
         self.send.side_effect = [self.message({"kind": "actuals", "product": "A01", "period": "2026-06",
                                               "comparison": "none"}), tool_message(("unknown", {}))]
         result = agent.ask("A01 六月卖了多少？")
-        self.assertEqual(result.status, "partial")
+        self.assertEqual(result.status, "error")
         self.assertIn("净销量 16 件", result.text)
 
     def test_incomplete_or_wrong_tool_calls_never_query(self):
@@ -1341,7 +1395,6 @@ class GatewayTests(unittest.TestCase):
             self.message(params, stop="max_tokens"),
             self.message(params, stop="refusal"),
             SimpleNamespace(stop_reason="tool_use", content=None),
-            SimpleNamespace(stop_reason="end_turn", content=[SimpleNamespace(type="text", text=json.dumps(params))]),
             SimpleNamespace(stop_reason="tool_use", content=[block, block]),
             SimpleNamespace(stop_reason="tool_use", content=[SimpleNamespace(type="tool_use", name="other", input=params)]),
             self.message(params=[]),
@@ -1349,7 +1402,9 @@ class GatewayTests(unittest.TestCase):
         for message in cases:
             with self.subTest(message=message):
                 self.send.return_value = message
-                self.assertIn(agent.ask("A01 6 月卖得怎么样？").status, ("needs_input", "model_unavailable"))
+                self.assertEqual(agent.ask("A01 6 月卖得怎么样？").status, "error")
+        self.send.return_value = text_message(json.dumps(params))
+        self.assertEqual(agent.ask("A01 6 月卖得怎么样？").status, "needs_input")
         data.sales.assert_not_called()
 
 
@@ -1575,6 +1630,17 @@ finally:
 
 
 class DurableSessionTests(unittest.TestCase):
+    def test_unreadable_checkpoint_is_a_system_error_not_missing_input(self):
+        data = DemoData()
+        self.addCleanup(data.db.close)
+        gateway = FixtureGateway("test-model", Mock())
+        gateway.sessions = Mock()
+        gateway.sessions.latest.side_effect = PermissionError("unreadable checkpoint")
+        reply = session_command(Agent(gateway, data), gateway, "/resume")
+        self.assertEqual(reply.status, "error")
+        self.assertIn("读取会话检查点异常", reply.text)
+        gateway.client.with_options.assert_not_called()
+
     def child(self, path, phase):
         return subprocess.run([sys.executable, "-c", RECOVERY_CHILD, str(path), phase],
                               cwd=Path(__file__).resolve().parent, capture_output=True, text=True, timeout=15)
@@ -1607,6 +1673,121 @@ class DurableSessionTests(unittest.TestCase):
             finally:
                 store.close()
 
+    def test_token_cap_counts_cache_usage_and_stops_before_tool_execution(self):
+        directory = self.enterContext(TemporaryDirectory())
+        store = SessionStore(Path(directory) / "sessions.sqlite3")
+        self.addCleanup(store.close)
+        data = DemoData()
+        self.addCleanup(data.db.close)
+        client = Mock()
+        send = client.with_options.return_value.messages.create
+        proposal = tool_message((MONTHLY, {"kind": "actuals", "product": "晨光", "period": "2026-06"}))
+        proposal.usage = SimpleNamespace(input_tokens=1, output_tokens=1, cache_creation_input_tokens=1,
+                                         cache_read_input_tokens=2)
+        send.side_effect = [proposal, text_message("你好！")]
+        gateway = Gateway("test-model", client)
+        gateway.sessions, gateway.session_id, gateway.model_token_limit = store, "capped", 5
+        agent = Agent(gateway, data)
+        with patch.object(data, "sales") as sales:
+            reply = agent.ask("6 月晨光净销量多少？")
+            self.assertEqual(reply.status, "budget_exhausted", reply.text)
+            self.assertIn("token 上限（5 / 5）", reply.text)
+            sales.assert_not_called()
+            send.assert_called_once()
+        saved = store.get("capped")
+        self.assertEqual(saved.checkpoint["channel_values"]["model_tokens"], 5)
+        self.assertEqual(saved.checkpoint["channel_values"]["reply"], reply)
+        self.assertEqual(session_command(agent, gateway, "/resume").status, "complete")
+        send.assert_called_once()
+        self.assertEqual(agent.ask("你好").text, "你好！")
+        next_send = send.call_args.kwargs["messages"]
+        self.assertEqual(next_send[-2]["content"][0]["tool_use_id"], f"call_{MONTHLY}_0")
+        self.assertEqual(store.get("capped").checkpoint["channel_values"]["model_tokens"], 2)
+
+    def test_token_usage_survives_approval_without_charging_the_same_message_twice(self):
+        for decision in ("approve", "deny"):
+            with self.subTest(decision=decision), TemporaryDirectory() as directory:
+                db = Path(directory) / "sessions.sqlite3"
+                data = DemoData()
+                try:
+                    client = Mock()
+                    proposal = tool_message((MONTHLY, {"kind": "actuals", "product": "晨光", "period": "2026-06"}))
+                    proposal.usage.input_tokens = 2
+                    client.with_options.return_value.messages.create.return_value = proposal
+                    gateway = FixtureGateway("test-model", client)
+                    first = SessionStore(db)
+                    gateway.sessions, gateway.session_id, gateway.requires_approval = first, "tokens", True
+                    gateway.model_token_limit = 7
+                    try:
+                        self.assertEqual(Agent(gateway, data).ask("6 月晨光销量多少？").status, "awaiting_approval")
+                    finally:
+                        first.close()
+                    resumed = FixtureGateway("test-model", Mock())
+                    resumed.model_token_limit = 2  # A new process cannot change the existing request's cap.
+                    send = resumed.client.with_options.return_value.messages.create
+                    send.return_value = finish("e1", narrative="不应发布此正文")
+                    store = SessionStore(db)
+                    resumed.sessions, resumed.session_id = store, "new-process"
+                    try:
+                        agent = Agent(resumed, data)
+                        self.assertEqual(session_command(agent, resumed, "/resume").status, "awaiting_approval")
+                        send.assert_not_called()
+                        with patch.object(data, "sales", wraps=data.sales) as sales:
+                            reply = session_command(agent, resumed, "/" + decision)
+                            if decision == "approve":
+                                sales.assert_called_once()
+                                send.assert_called_once()
+                                self.assertEqual(reply.status, "budget_exhausted", reply.text)
+                                self.assertIn("token 上限（7 / 7）", reply.text)
+                                self.assertIn("净销量 16 件", reply.text)
+                                self.assertNotIn("不应发布此正文", reply.text)
+                            else:
+                                sales.assert_not_called()
+                                send.assert_not_called()
+                                self.assertEqual(reply.status, "cancelled")
+                        values = store.get("tokens").checkpoint["channel_values"]
+                        self.assertEqual(values["model_tokens"], 7 if decision == "approve" else 3)
+                        self.assertEqual(values["model_token_limit"], 7)
+                    finally:
+                        store.close()
+                finally:
+                    data.db.close()
+
+    def test_invalid_audit_is_error_even_if_its_tokens_reach_the_cap(self):
+        directory = self.enterContext(TemporaryDirectory())
+        store = SessionStore(Path(directory) / "sessions.sqlite3")
+        self.addCleanup(store.close)
+        data = DemoData()
+        self.addCleanup(data.db.close)
+        client = Mock()
+        send = client.with_options.return_value.messages.create
+        send.side_effect = [tool_message((MONTHLY, {"kind": "actuals", "product": "晨光", "period": "2026-06"})),
+                            finish("e1"), tool_message(("review_report", {"approved": True}))]
+        gateway = Gateway("test-model", client)
+        gateway.sessions, gateway.session_id, gateway.model_token_limit = store, "audit", 6
+        reply = Agent(gateway, data).ask("6 月晨光销量多少？")
+        self.assertEqual(reply.status, "error")
+        self.assertIn("报告审核未返回有效结果", reply.text)
+        self.assertIn("净销量 16 件", reply.text)
+        self.assertEqual(send.call_count, 3)
+        values = store.get("audit").checkpoint["channel_values"]
+        self.assertEqual((values["model_tokens"], values["reviews"]), (6, 1))
+
+    def test_missing_token_usage_stops_without_running_proposed_tool(self):
+        data = DemoData()
+        self.addCleanup(data.db.close)
+        client = Mock()
+        send = client.with_options.return_value.messages.create
+        proposal = tool_message((MONTHLY, {"kind": "actuals", "product": "晨光", "period": "2026-06"}))
+        del proposal.usage
+        send.return_value = proposal
+        with patch.object(data, "sales") as sales:
+            reply = Agent(Gateway("test-model", client), data).ask("6 月晨光销量多少？")
+            sales.assert_not_called()
+        self.assertEqual(reply.status, "error")
+        self.assertIn("未返回可用的 token 用量", reply.text)
+        send.assert_called_once()
+
     def test_exhausted_budget_persists_terminal_reply_and_allows_another_question(self):
         data = DemoData()
         self.addCleanup(data.db.close)
@@ -1621,7 +1802,7 @@ class DurableSessionTests(unittest.TestCase):
                 gateway.session_id = "exhausted"
                 agent = Agent(gateway, data)
                 exhausted = agent.ask("六月销量是多少？")
-                self.assertEqual(exhausted.status, "needs_input", exhausted.text)
+                self.assertEqual(exhausted.status, "budget_exhausted", exhausted.text)
                 self.assertEqual(send.call_count, MAX_ROUNDS)
                 self.assertEqual(store.latest().checkpoint["channel_values"]["reply"], exhausted)
                 with redirect_stdout(StringIO()):
