@@ -6,6 +6,8 @@ import json
 import os
 from pathlib import Path
 from shutil import copytree
+import subprocess
+import sys
 from tempfile import TemporaryDirectory
 from threading import Thread, get_ident
 from types import SimpleNamespace
@@ -19,7 +21,8 @@ from agent_tools import FINISH, PLAN, ReportReview, RequestTools
 from campaign import COMPARE, PRODUCTS, SALES, WINDOW, CampaignPlan
 from data import DEFAULT_DATA, DemoData
 from gateway import MAX_ROUNDS, Gateway
-from main import command, main
+from main import command, main, session_command
+from session import SessionStore
 
 CASES = [json.loads(line) for line in Path(__file__).with_name("golden.jsonl").read_text(encoding="utf-8").splitlines()]
 
@@ -170,7 +173,7 @@ class CampaignDeliveryTests(unittest.TestCase):
                 self.assertEqual(offered, {PLAN, "query_demo_data"})
                 return tool_message(plan_call())
             calls, feedback = messages[-2]["content"], messages[-1]["content"]
-            self.assertEqual({item["tool_use_id"] for item in feedback}, {call.id for call in calls})
+            self.assertEqual({item["tool_use_id"] for item in feedback}, {call["id"] for call in calls})
             self.assertFalse(any(item["is_error"] for item in feedback))
             if send.call_count == 2:
                 window.assert_not_called()
@@ -185,7 +188,7 @@ class CampaignDeliveryTests(unittest.TestCase):
                 return tool_message((PRODUCTS, {}), (WINDOW, {"event": "秋奶"}))
             if send.call_count == 3:
                 observed = {item["tool_use_id"]: json.loads(item["content"]) for item in feedback}
-                products_result, window_result = (observed[call.id] for call in calls)
+                products_result, window_result = (observed[call["id"]] for call in calls)
                 self.assertEqual(products_result["skus"], ["MT01", "MT02"])
                 self.assertEqual(window_result["start_date"], "2026-08-07")
                 sales_tool = next(tool for tool in request["tools"] if tool["name"] == SALES)
@@ -198,7 +201,8 @@ class CampaignDeliveryTests(unittest.TestCase):
             return finish(observed["evidence_id"])
 
         send.side_effect = respond
-        with (patch("sys.argv", ["main.py", "--model", "test-model"]),
+        with (TemporaryDirectory() as session_dir,
+              patch("sys.argv", ["main.py", "--model", "test-model", "--session-db", str(Path(session_dir) / "test.sqlite3")]),
               patch("main.Gateway", return_value=gateway), patch("main.DemoData", return_value=data),
               patch.object(data, "campaign_window", side_effect=checked_window) as window,
               patch.object(data, "delivery_products", side_effect=checked_products) as products,
@@ -1146,6 +1150,269 @@ class MessagesProtocolTest(unittest.TestCase):
         self.assertIn("净销量 16 件", reply.text)
         self.assertNotIn("净销售额", reply.text)
         self.assertEqual(reply.status, "complete")
+
+
+RECOVERY_CHILD = r'''
+import json, os, signal, sys
+from pathlib import Path
+from test_agent import FixtureGateway, Mock, WINDOW, PRODUCTS, SALES, FINISH, finish, plan_call, text_message, tool_message
+from data import DemoData
+from session import SessionStore
+from agent import Agent
+from main import session_command
+
+path, phase = sys.argv[1:]
+store = SessionStore(Path(path))
+data = DemoData()
+client = Mock()
+gateway = FixtureGateway("test-model", client, catalog=data.intent_catalog())
+gateway.sessions = store
+gateway.session_id = "original-session" if phase.startswith('crash') or phase == 'pause' else "fresh-process"
+agent = Agent(gateway, data)
+agent.on_model_plan = lambda *_: print("PLAN DISPLAYED", flush=True)
+send = client.with_options.return_value.messages.create
+
+def event(name, original):
+    def call(*args, **kwargs):
+        print(name, flush=True)
+        return original(*args, **kwargs)
+    return call
+
+data.campaign_window = event("READ WINDOW", data.campaign_window)
+data.delivery_products = event("READ PRODUCTS", data.delivery_products)
+data.delivery_sales = event("READ SALES", data.delivery_sales)
+
+if phase == 'crash-mid-batch':
+    write = store.checkpoint.put_writes
+
+    def stop_after_first_receipt(config, writes, task_id, task_path=''):
+        write(config, writes, task_id, task_path)
+        for channel, value in writes:
+            if channel == 'ledger' and bool(value.value.window_id) != bool(value.value.scope_id):
+                print('SAVED WINDOW' if value.value.window_id else 'SAVED PRODUCTS', flush=True)
+                os.kill(os.getpid(), signal.SIGKILL)
+
+    store.checkpoint.put_writes = stop_after_first_receipt
+
+def respond(**request):
+    names = {tool['name'] for tool in request['tools']}
+    if phase == 'next':
+        history = [json.loads(message['content'])['question'] for message in request['messages']
+                   if message['role'] == 'user' and isinstance(message['content'], str)]
+        assert history == ['秋奶活动期间外卖卖了多少？', '6 月晨光卖了多少？'], history
+        if FINISH in names:
+            observed = json.loads(request['messages'][-1]['content'][0]['content'])
+            assert observed['evidence_id'] == 'e1'
+            return finish('e1')
+        assert SALES not in names
+        return tool_message(('query_demo_data', {'kind':'actuals','product':'晨光','period':'2026-06'}))
+    if SALES in names and FINISH not in names:
+        observations = [json.loads(block['content']) for block in request['messages'][-1]['content']]
+        window = next(item['window_id'] for item in observations if 'window_id' in item)
+        scope = next(item['scope_id'] for item in observations if 'scope_id' in item)
+        if phase == 'crash':
+            print('BOTH LOOKUPS SAVED', flush=True)
+            os.kill(os.getpid(), signal.SIGKILL)
+        return tool_message((SALES, {'window_id':window, 'scope_id':scope}))
+    if FINISH in names:
+        return finish('e1')
+    if WINDOW in names:
+        return tool_message((WINDOW, {'event':'秋奶'}), (PRODUCTS, {}))
+    return tool_message(plan_call())
+
+send.side_effect = respond
+try:
+    if phase in ('crash-initial', 'crash-next-input'):
+        if phase == 'crash-next-input':
+            send.side_effect = None
+            send.return_value = text_message('早上好！')
+            assert agent.ask('早上好').status == 'complete'
+        write_checkpoint = store.checkpoint.put
+
+        def stop_after_input(config, checkpoint, metadata, new_versions):
+            result = write_checkpoint(config, checkpoint, metadata, new_versions)
+            if metadata['source'] == 'input':
+                assert '__start__' in checkpoint['channel_values']
+                print('FIRST CHECKPOINT SAVED', flush=True)
+                os.kill(os.getpid(), signal.SIGKILL)
+            return result
+
+        store.checkpoint.put = stop_after_input
+        reply = agent.ask('秋奶活动期间外卖卖了多少？')
+    elif phase in ('crash', 'crash-mid-batch', 'pause'):
+        gateway.requires_approval = phase == 'pause'
+        reply = agent.ask('秋奶活动期间外卖卖了多少？')
+    elif phase in ('approve', 'deny'):
+        session_command(agent, gateway, '/resume')
+        reply = session_command(agent, gateway, '/' + phase)
+    elif phase == 'next':
+        session_command(agent, gateway, '/resume')
+        reply = agent.ask('6 月晨光卖了多少？')
+    else:
+        reply = session_command(agent, gateway, '/resume')
+    print('STATUS', reply.status, flush=True)
+    print(reply.text, flush=True)
+finally:
+    store.close()
+    data.db.close()
+'''
+
+
+class DurableSessionTests(unittest.TestCase):
+    def child(self, path, phase):
+        return subprocess.run([sys.executable, "-c", RECOVERY_CHILD, str(path), phase],
+                              cwd=Path(__file__).resolve().parent, capture_output=True, text=True, timeout=15)
+
+    def test_resume_needs_no_id_and_selects_the_newest_saved_conversation(self):
+        data = DemoData()
+        self.addCleanup(data.db.close)
+        with TemporaryDirectory() as directory:
+            store = SessionStore(Path(directory) / "sessions.sqlite3")
+            try:
+                client = Mock()
+                send = client.with_options.return_value.messages.create
+                send.return_value = text_message("你好！")
+                gateway = FixtureGateway("test-model", client)
+                gateway.sessions = store
+                agent = Agent(gateway, data)
+                self.assertIn("没有可恢复", session_command(agent, gateway, "/resume").text)
+                for key, question in (("older", "早上好"), ("newer", "晚上好")):
+                    gateway.session_id = key
+                    self.assertEqual(agent.ask(question).status, "complete")
+                gateway.session_id = "fresh-process"
+                output = StringIO()
+                with redirect_stdout(output):
+                    reply = session_command(agent, gateway, "/resume")
+                self.assertEqual(reply.status, "complete", reply.text)
+                self.assertEqual(gateway.session_id, "newer")
+                self.assertIn("晚上好", output.getvalue())
+                self.assertNotIn("早上好", output.getvalue())
+                self.assertEqual(send.call_count, 2)
+            finally:
+                store.close()
+
+    def test_exhausted_budget_persists_terminal_reply_and_allows_another_question(self):
+        data = DemoData()
+        self.addCleanup(data.db.close)
+        with TemporaryDirectory() as directory:
+            store = SessionStore(Path(directory) / "sessions.sqlite3")
+            try:
+                client = Mock()
+                send = client.with_options.return_value.messages.create
+                send.return_value = tool_message(("query_demo_data", {"kind": "invalid"}))
+                gateway = FixtureGateway("test-model", client)
+                gateway.sessions = store
+                gateway.session_id = "exhausted"
+                agent = Agent(gateway, data)
+                exhausted = agent.ask("六月销量是多少？")
+                self.assertEqual(exhausted.status, "needs_input", exhausted.text)
+                self.assertEqual(send.call_count, MAX_ROUNDS)
+                self.assertEqual(store.latest().checkpoint["channel_values"]["reply"], exhausted)
+                with redirect_stdout(StringIO()):
+                    resumed = session_command(agent, gateway, "/resume")
+                self.assertEqual(resumed.status, "complete", resumed.text)
+                self.assertEqual(send.call_count, MAX_ROUNDS)
+                send.return_value = text_message("你好！")
+                self.assertEqual(agent.ask("你好").text, "你好！")
+                self.assertEqual(send.call_count, MAX_ROUNDS + 1)
+            finally:
+                store.close()
+
+    def test_resume_from_input_checkpoint_recovers_the_current_question(self):
+        for phase in ("crash-initial", "crash-next-input"):
+            with self.subTest(phase=phase), TemporaryDirectory() as directory:
+                db = Path(directory) / "session.sqlite3"
+                first = self.child(db, phase)
+                self.assertEqual(first.returncode, -9, first.stdout + first.stderr)
+                self.assertIn("FIRST CHECKPOINT SAVED", first.stdout)
+                self.assertNotIn("READ ", first.stdout)
+                second = self.child(db, "resume")
+                self.assertEqual(second.returncode, 0, second.stdout + second.stderr)
+                self.assertIn("[历史] 你：秋奶活动期间外卖卖了多少？", second.stdout)
+                self.assertIn("STATUS complete", second.stdout)
+                self.assertIn("净销量 42 件", second.stdout)
+                self.assertEqual(second.stdout.count("READ SALES"), 1, second.stdout)
+                if phase == "crash-next-input":
+                    self.assertEqual(second.stdout.count("早上好！"), 1, second.stdout)
+
+    def test_killed_process_resumes_only_unfinished_tools(self):
+        with TemporaryDirectory() as directory:
+            db = Path(directory) / "session.sqlite3"
+            first = self.child(db, "crash")
+            self.assertEqual(first.returncode, -9, first.stdout + first.stderr)
+            self.assertIn("BOTH LOOKUPS SAVED", first.stdout)
+            self.assertIn("READ WINDOW", first.stdout)
+            self.assertIn("READ PRODUCTS", first.stdout)
+            self.assertNotIn("READ SALES", first.stdout)
+            second = self.child(db, "resume")
+            self.assertEqual(second.returncode, 0, second.stdout + second.stderr)
+            self.assertNotIn("READ WINDOW", second.stdout)
+            self.assertNotIn("READ PRODUCTS", second.stdout)
+            self.assertEqual(second.stdout.count("READ SALES"), 1, second.stdout)
+            self.assertNotIn("PLAN DISPLAYED", second.stdout)
+            self.assertIn("STATUS complete", second.stdout)
+            self.assertIn("净销量 42 件", second.stdout)
+            done = self.child(db, "resume")
+            self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+            self.assertNotIn("READ SALES", done.stdout)
+            self.assertIn("会话已恢复", done.stdout)
+            following = self.child(db, "next")
+            self.assertEqual(following.returncode, 0, following.stdout + following.stderr)
+            self.assertIn("STATUS complete", following.stdout)
+            self.assertIn("净销量 16 件", following.stdout)
+            self.assertNotIn("READ SALES", following.stdout)
+
+    def test_resume_preserves_saved_receipt_mid_batch(self):
+        with TemporaryDirectory() as directory:
+            db = Path(directory) / "session.sqlite3"
+            first = self.child(db, "crash-mid-batch")
+            self.assertEqual(first.returncode, -9, first.stdout + first.stderr)
+            saved = "WINDOW" if "SAVED WINDOW" in first.stdout else "PRODUCTS"
+            self.assertIn(f"SAVED {saved}", first.stdout)
+            second = self.child(db, "resume")
+            self.assertEqual(second.returncode, 0, second.stdout + second.stderr)
+            self.assertNotIn(f"READ {saved}", second.stdout)
+            self.assertEqual(second.stdout.count("READ SALES"), 1, second.stdout)
+            self.assertIn("STATUS complete", second.stdout)
+            self.assertIn("净销量 42 件", second.stdout)
+
+    def test_pending_approval_survives_restart_and_denial_does_not_read(self):
+        with TemporaryDirectory() as directory:
+            db = Path(directory) / "session.sqlite3"
+            first = self.child(db, "pause")
+            self.assertEqual(first.returncode, 0, first.stdout + first.stderr)
+            self.assertIn("STATUS awaiting_approval", first.stdout)
+            self.assertNotIn("READ ", first.stdout)
+            reopened = self.child(db, "resume")
+            self.assertEqual(reopened.returncode, 0, reopened.stdout + reopened.stderr)
+            self.assertIn("STATUS awaiting_approval", reopened.stdout)
+            self.assertNotIn("READ ", reopened.stdout)
+            denied = self.child(db, "deny")
+            self.assertEqual(denied.returncode, 0, denied.stdout + denied.stderr)
+            self.assertIn("STATUS cancelled", denied.stdout)
+            self.assertNotIn("READ ", denied.stdout)
+
+    def test_approved_batch_after_restart_executes_once(self):
+        with TemporaryDirectory() as directory:
+            db = Path(directory) / "session.sqlite3"
+            paused = self.child(db, "pause")
+            self.assertEqual(paused.returncode, 0, paused.stdout + paused.stderr)
+            approved = self.child(db, "approve")
+            self.assertEqual(approved.returncode, 0, approved.stdout + approved.stderr)
+            self.assertEqual(approved.stdout.count("READ WINDOW"), 1, approved.stdout)
+            self.assertEqual(approved.stdout.count("READ PRODUCTS"), 1, approved.stdout)
+            self.assertNotIn("PLAN DISPLAYED", approved.stdout)
+            self.assertIn("STATUS awaiting_approval", approved.stdout)
+            sales = self.child(db, "approve")
+            self.assertEqual(sales.returncode, 0, sales.stdout + sales.stderr)
+            self.assertEqual(sales.stdout.count("READ SALES"), 1, sales.stdout)
+            self.assertNotIn("READ WINDOW", sales.stdout)
+            self.assertNotIn("READ PRODUCTS", sales.stdout)
+            self.assertIn("STATUS complete", sales.stdout)
+            repeated = self.child(db, "approve")
+            self.assertEqual(repeated.returncode, 0, repeated.stdout + repeated.stderr)
+            self.assertIn("没有待审批操作", repeated.stdout)
+            self.assertNotIn("READ ", repeated.stdout)
 
 
 if __name__ == "__main__":

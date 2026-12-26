@@ -3,6 +3,7 @@ from collections.abc import Callable
 from copy import deepcopy
 from dataclasses import dataclass, field
 import json
+import threading
 from typing import Annotated, Any
 
 from langchain.agents import AgentState, create_agent
@@ -10,7 +11,8 @@ from langchain.agents.middleware import ModelResponse, after_model, before_model
 from langchain_core.language_models.chat_models import BaseChatModel
 from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, SystemMessage, ToolMessage
 from langchain_core.outputs import ChatGeneration, ChatResult
-from langgraph.types import Command
+from langgraph.checkpoint.base import BaseCheckpointSaver
+from langgraph.types import Command, interrupt
 from langsmith import tracing_context
 
 from agent import IntentError, ModelError, Reply, ToolTrace, public_data_error
@@ -57,7 +59,10 @@ class MessagesModel(BaseChatModel):
             raise ModelError("模型未返回完整回复，本轮没有新的工具被执行。", True)
         calls = self.decode_calls(content) if stop_reason == "tool_use" else {}
         text = "\n".join(block.text for block in content if getattr(block, "type", None) == "text").strip()
-        message = AIMessage(content=text, additional_kwargs={"wire_content": content},
+        # SDK response objects are not durable state. Retain their public wire representation for replay.
+        wire_content = [block.model_dump(mode="json", exclude_none=True) if hasattr(block, "model_dump")
+                        else vars(block).copy() for block in content]
+        message = AIMessage(content=text, additional_kwargs={"wire_content": wire_content},
                             tool_calls=[{"name": name, "id": call_id, "args": args}
                                         for name, (call_id, args) in calls.items()])
         return ChatResult(generations=[ChatGeneration(message=message)])
@@ -80,6 +85,8 @@ class ReActState(AgentState):
     reviews: int
     rejected_scope: frozenset[str]
     reply: Reply | None
+    approved_calls: frozenset[str]
+    requires_approval: bool
 
 
 def _fallback(ledger: ToolState) -> Reply:
@@ -115,6 +122,11 @@ def run_react(
     tools: RequestTools,
     trace_tools: ToolTrace,
     max_rounds: int,
+    checkpoint: BaseCheckpointSaver | None = None,
+    session_id: str | None = None,
+    resume: bool = False,
+    decision: bool | None = None,
+    requires_approval: bool = False,
 ) -> Reply:
     def error_message(call, message: str) -> ToolMessage:
         return ToolMessage(json.dumps({"status": "not_executed", "reason": message}, ensure_ascii=False),
@@ -130,7 +142,10 @@ def run_react(
         if state["reply"] is not None:
             return {"jump_to": "end"}
         if state["turn"] + state["reviews"] >= max_rounds:
-            return {"reply": fallback(state, state["ledger"].value), "jump_to": "end"}
+            ledger = state["ledger"].value
+            reply = (Reply("needs_input", "已达到处理轮次上限，未取得可用证据。本轮已结束，可以重新提问。")
+                     if ledger.latest is None else fallback(state, ledger))
+            return {"reply": reply, "jump_to": "end"}
         return {"turn": state["turn"] + 1}
 
     @wrap_model_call(state_schema=ReActState)
@@ -153,10 +168,13 @@ def run_react(
     # One worker per request serializes the independent lookups within their model round.
     # Each successful call publishes a new ledger snapshot to the agent state.
     revision = 0
+    batch_key: tuple[int, frozenset[str]] | None = None
+    resumed_batch: tuple[int, frozenset[str]] | None = None
+    resumed_ledger: Ledger | None = None
+    tool_lock = threading.Lock()
 
     @after_model(state_schema=ReActState, can_jump_to=["model", "end"])
     def preflight(state: ReActState, runtime):
-        nonlocal revision
         message = state["messages"][-1]
         ledger = state["ledger"].value
         if not message.tool_calls:
@@ -166,7 +184,13 @@ def run_react(
                     return {"messages": [HumanMessage("计划已展示，无需确认，请继续执行查证。")], "jump_to": "model"}
                 return {"reply": fallback(state, ledger), "jump_to": "end"}
             actuals = any(ch.isdecimal() for ch in text) and business_text(text)
-            used_tools = any(isinstance(item, ToolMessage) for item in state["messages"])
+            used_tools = False
+            for item in reversed(state["messages"]):
+                if isinstance(item, HumanMessage) and item.content == initial_message:
+                    break  # Earlier turns' tool calls do not prevent a direct answer in this turn.
+                if isinstance(item, ToolMessage):
+                    used_tools = True
+                    break
             if not used_tools and not (business_text(question) or actuals):
                 return {"reply": Reply("complete", text), "jump_to": "end"}
             return {"messages": [HumanMessage("先查证业务事实，再用报告工具提交已核验结果。")], "jump_to": "model"}
@@ -174,7 +198,6 @@ def run_react(
         arguments = {call["name"]: call["args"] for call in message.tool_calls}
         actions = {name: args for name, args in arguments.items() if name != PLAN}
         tools.state = deepcopy(ledger)
-        revision = state["ledger"].version
         try:
             tools.prepare_batch(arguments)
             if arguments.keys() - _available(ledger):
@@ -184,14 +207,31 @@ def run_react(
                 trace_tools(state["turn"], actions, True)
             feedback = [error_message(call, public_data_error(tools.data, exc)) for call in message.tool_calls]
             return {"messages": feedback, "jump_to": "model"}
+        if actions and state["requires_approval"] and actions.keys() != {FINISH}:
+            decision = interrupt({"question": question, "calls": actions, "turn": state["turn"]})
+            if decision is not True:
+                feedback = [error_message(call, "用户拒绝执行该批工具。") for call in message.tool_calls]
+                return {"messages": feedback, "reply": Reply("cancelled", "已拒绝本次工具执行，未读取该批业务数据。"),
+                        "jump_to": "end"}
         if actions:
             trace_tools(state["turn"], actions, False)
-        return None
+        return {"approved_calls": frozenset(call["id"] for call in message.tool_calls)}
 
-    @wrap_tool_call(state_schema=ReActState)
-    def execute(request, _handler):
-        nonlocal revision
+    def execute_approved(request):
+        nonlocal revision, batch_key
         call = request.tool_call
+        state = request.state
+        approved = state["approved_calls"]
+        if call["id"] not in approved:
+            return error_message(call, "没有已保存的批次校验结果，未执行工具。")
+        key = (state["turn"], approved)
+        if batch_key != key:
+            ledger = state["ledger"]
+            if key == resumed_batch and resumed_ledger is not None:
+                ledger = latest_ledger(ledger, resumed_ledger)
+            tools.state = deepcopy(ledger.value)
+            revision = ledger.version
+            batch_key = key
         update = {}
         try:
             result = tools.invoke(call["name"], call["args"])
@@ -225,12 +265,49 @@ def run_react(
         update.update(messages=[message], ledger=Ledger(revision, deepcopy(tools.state)))
         return Command(update=update)
 
+    @wrap_tool_call(state_schema=ReActState)
+    def execute(request, _handler):
+        # On a resumed tools node the preflight closure may never have been run in this process.
+        with tool_lock:
+            return execute_approved(request)
+
     model = MessagesModel(request_model=request_model, decode_calls=decode_calls,
                           definitions={item["name"]: item for item in tools.definitions()})
-    agent = create_agent(model, tools=list(tools.tools.values()), system_prompt=system,
+    agent = create_agent(model, tools=list(tools.tools.values()), system_prompt=system, checkpointer=checkpoint,
                          middleware=[budget, stage, preflight, execute], state_schema=ReActState)
+    config = {"max_concurrency": 1, "recursion_limit": max_rounds * 4 + 4}
+    if checkpoint is not None:
+        config["configurable"] = {"thread_id": session_id}
+    def approval_reply(pause: dict) -> Reply:
+        displayed = json.dumps(pause["calls"], ensure_ascii=False, indent=2)
+        return Reply("awaiting_approval", f"待审批的读取操作：\n{displayed}\n请用 /approve 批准，/deny 拒绝，或 /quit 保留待批状态。")
+
+    if resume:
+        saved = agent.get_state(config)
+        if saved.interrupts and decision is None:
+            return approval_reply(saved.interrupts[0].value)
+        if decision is not None and not saved.interrupts:
+            raise IntentError("此会话没有待审批操作。")
+        if not saved.next and not saved.interrupts:
+            return Reply("complete", "会话已恢复，可以继续提问。")
+        if "tools" in saved.next:
+            # Include completed sibling writes only when resuming an already approved tool batch.
+            resumed_batch = (saved.values["turn"], saved.values["approved_calls"])
+            resumed_ledger = saved.values["ledger"]
+        input_state = Command(resume=decision) if decision is not None else None
+    else:
+        version = 0
+        if checkpoint is not None:
+            saved = agent.get_state(config)
+            if saved.next:
+                raise IntentError("该会话有未完成的执行，请先 /resume。")
+            if saved.values.get("ledger") is not None:
+                version = saved.values["ledger"].version + 1
+        input_state = {"messages": [HumanMessage(initial_message)], "ledger": Ledger(version), "turn": 0,
+                       "reviews": 0, "rejected_scope": frozenset(), "reply": None,
+                       "approved_calls": frozenset(), "requires_approval": requires_approval}
     with tracing_context(enabled=False):
-        result = agent.invoke({"messages": [HumanMessage(initial_message)], "ledger": Ledger(), "turn": 0,
-                               "reviews": 0, "rejected_scope": frozenset(), "reply": None},
-                              config={"max_concurrency": 1, "recursion_limit": max_rounds * 4 + 4})
+        result = agent.invoke(input_state, config=config, durability="sync" if checkpoint is not None else None)
+    if result.get("__interrupt__"):
+        return approval_reply(result["__interrupt__"][0].value)
     return result.get("reply") or fallback(result, result["ledger"].value)

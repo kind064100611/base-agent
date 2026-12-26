@@ -122,6 +122,7 @@ class Report:
     notes: tuple[str, ...]
     source: str
     sales: SalesEvidence | None = None
+    continuation: Intent | None = None
 
     def render(self) -> str:
         return "\n".join(filter(None, (*self.facts, *self.notes, self.source)))
@@ -227,7 +228,7 @@ class CampaignSales:
     def report(self, data: DemoData, *, compare: bool = False) -> Report:
         facts = [f"{self.event}｜外卖｜{self.sales.period}（含首尾）", fmt_sales(self.sales, self.metrics) + "。",
                  f"外卖商品：{'、'.join(self.skus)}（外卖渠道）。"]
-        files, notes = self.files, ()
+        files, notes = tuple(self.files), ()
         base = None
         if self.comparison_year is not None:
             if compare:
@@ -457,6 +458,10 @@ class Agent:
         usable = report.status in ("complete", "partial") or (report.status == "needs_input" and bool(report.facts))
         return report, intent if usable else None
 
+    def query_for_resume(self, action: Intent, previous: Intent | None) -> Report:
+        report, continuation = self._query(action, previous)
+        return replace(report, continuation=continuation)
+
     def submit(self, intent: Intent) -> Reply:
         report, self.previous = self._query(intent, self.previous)
         self.pending = None
@@ -484,7 +489,7 @@ class Agent:
         def execute(action: Intent) -> Report:
             nonlocal next_intent
             report, next_intent = self._query(action, old)
-            return report
+            return replace(report, continuation=next_intent)
 
         def trace_tools(turn: int, calls: dict[str, dict], rejected: bool) -> None:
             nonlocal next_intent

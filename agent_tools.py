@@ -2,6 +2,7 @@
 from dataclasses import asdict, dataclass, field
 from datetime import date
 import csv
+import json
 from typing import Annotated, Callable, Literal
 from uuid import uuid4
 
@@ -101,7 +102,7 @@ class ToolState:
     evidence: dict[str, Report] = field(default_factory=dict)
     latest: str | None = None
     serial: int = 0
-    monthly_cache: dict[Intent, dict] = field(default_factory=dict)
+    monthly_cache: dict[str, dict] = field(default_factory=dict)
     campaign_evidence: set[str] = field(default_factory=set)
     prerequisite_errors: dict[str, str] = field(default_factory=dict)
     window_id: str | None = None
@@ -216,7 +217,9 @@ class RequestTools:
         state.latest = key
         if campaign:
             state.campaign_evidence.add(key)
-        return {"status": report.status, "evidence_id": key, "report": asdict(report)}
+        payload = asdict(report)
+        payload.pop("continuation")
+        return {"status": report.status, "evidence_id": key, "report": payload}
 
     def _discard_campaign_sales(self) -> None:
         state = self.state
@@ -236,9 +239,10 @@ class RequestTools:
             if stores and stores != {(intent.store or "").casefold()}:
                 raise ValueError("查询没有保留原话的单店范围，请在 store 中明确指定门店，不能放宽范围。")
         cache = self.state.monthly_cache
-        if intent not in cache:
-            cache[intent] = self._record(self.monthly(intent))
-        return cache[intent]
+        key = json.dumps(asdict(intent), ensure_ascii=False, sort_keys=True)
+        if key not in cache:
+            cache[key] = self._record(self.monthly(intent))
+        return cache[key]
 
     def _window_target(self, event: str, year_ref: str | None, comparison_ref: str | None) -> tuple[str, int, int | None]:
         event = campaign_event(self.data, activity_reference(event, self.question))
@@ -254,7 +258,7 @@ class RequestTools:
         state = self.state
         key = self._window_target(event, year_ref, comparison_ref)
         event, year, base = key
-        if state.window_id is None or key != state.window_key:
+        if state.window_id is None or key != tuple(state.window_key):
             self._discard_campaign_sales()
             state.window_id = None
             state.window_dates = campaign_window(self.data, event, year)
@@ -274,7 +278,7 @@ class RequestTools:
             self._discard_campaign_sales()
             state.scope_id = state.skus = None
             raise
-        if state.scope_id is None or skus != state.skus:
+        if state.scope_id is None or skus != tuple(state.skus):
             self._discard_campaign_sales()
             state.skus, state.scope_id = skus, f"scope_{uuid4().hex}"
         return {"status": "ok", "scope_id": state.scope_id, "skus": state.skus, "source": "data/delivery_products.csv"}
@@ -288,7 +292,7 @@ class RequestTools:
         except CampaignIssue:
             self._discard_campaign_sales()
             raise
-        if state.actuals is None or state.actuals.metrics != selected:
+        if state.actuals is None or tuple(state.actuals.metrics) != selected:
             self._discard_campaign_sales()
             event, _, base = state.window_key
             state.actuals = campaign_sales(self.data, event, state.window_dates, state.skus, selected, base)

@@ -15,6 +15,7 @@ from agent import Intent, IntentError, ModelError, PlanPreview, Reply, Report, T
 from agent_tools import ReportDraft, ReportReview, RequestTools
 from data import DemoData
 from react_agent import run_react
+from session import SessionStore
 
 PROXY_URL = "http://127.0.0.1:8082"
 MAX_ROUNDS = 6
@@ -43,12 +44,31 @@ class Gateway:
             max_retries=0,
         )
         self.today, self.clock, self.sleep, self.jitter = today, clock, sleep, jitter
+        self.sessions: SessionStore | None = None
+        self.session_id: str | None = None
+        self.requires_approval = False
 
     def run(self, question: str, previous: dict | None, execute: Callable[[Intent], Report], *,
             data: DemoData, trace_tools: ToolTrace, show_model_plan: PlanPreview = lambda steps, updated: None) -> Reply:
         today = self.today()
-        prompt = INTENT_PROMPT.format(current_month=today.isoformat()[:7])
         payload = {"question": question, "previous": previous, "catalog": self.catalog}
+        if self.sessions is not None:
+            payload.update(today=today.isoformat(), model=self.model, submitted_at=time.time_ns())
+        return self._run(payload, today, execute, data=data, trace_tools=trace_tools, show_model_plan=show_model_plan)
+
+    def resume(self, payload: dict, execute: Callable[[Intent], Report], *, data: DemoData,
+               trace_tools: ToolTrace, show_model_plan: PlanPreview, decision: bool | None = None) -> Reply:
+        if payload.get("model") != self.model:
+            raise IntentError("此会话使用另一模型；请用相同模型启动后再恢复。")
+        return self._run(payload, SessionStore.timestamp(payload), execute, data=data, trace_tools=trace_tools,
+                         show_model_plan=show_model_plan, resume=True, decision=decision)
+
+    def _run(self, payload: dict, today: date, execute: Callable[[Intent], Report], *, data: DemoData,
+             trace_tools: ToolTrace, show_model_plan: PlanPreview, resume: bool = False,
+             decision: bool | None = None) -> Reply:
+        question = payload["question"]
+        prompt = INTENT_PROMPT.format(current_month=today.isoformat()[:7])
+        # A recovery gets a new connection window, but the checkpoint's model-round budget is not reset.
         deadline = self.clock() + 30
         tools = RequestTools(question, today.year, data, execute, show_model_plan)
         return run_react(
@@ -62,11 +82,18 @@ class Gateway:
             tools=tools,
             trace_tools=trace_tools,
             max_rounds=MAX_ROUNDS,
+            checkpoint=self.sessions.checkpoint if self.sessions is not None else None,
+            session_id=self.session_id,
+            resume=resume,
+            decision=decision,
+            requires_approval=self.requires_approval,
         )
 
     def _review_report(self, question: str, today: date, draft: ReportDraft, deadline: float) -> ReportReview:
-        payload = {"question": question, "today": today.isoformat(), "report": asdict(draft.reply),
-                   "evidence": {key: asdict(report) for key, report in draft.evidence.items()}}
+        evidence = {key: asdict(report) for key, report in draft.evidence.items()}
+        for record in evidence.values():
+            record.pop("continuation")
+        payload = {"question": question, "today": today.isoformat(), "report": asdict(draft.reply), "evidence": evidence}
         tool = {"name": "review_report", "description": "提交独立报告审核结果。",
                 "input_schema": ReportReview.model_json_schema()}
         message = self._request(REVIEW_PROMPT, [{"role": "user", "content": json.dumps(payload, ensure_ascii=False)}],
