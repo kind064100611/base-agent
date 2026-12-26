@@ -628,6 +628,42 @@ class FiscalWeekTests(unittest.TestCase):
         self.gateway.requires_approval = requires_approval
         return store
 
+    def test_trace_lists_fiscal_checkpoints_without_replaying_the_request(self):
+        store = self.sessions()
+        self.send.return_value = text_message("上一问的答复")
+        self.assertEqual(self.agent.ask("早上好").status, "complete")
+        self.model(self.ARGS)
+        with patch.object(self.data, "daily_by_channel", wraps=self.data.daily_by_channel) as reads:
+            self.assertEqual(self.agent.ask(self.QUESTION).status, "partial")
+            before = store.latest().config
+            calls = self.send.call_count
+            trace = session_command(self.agent, self.gateway, "/trace")
+        self.assertEqual(trace.status, "complete", trace.text)
+        for text in ("[执行轨迹]", "模型轮 1", "模型轮 4", "审核 1", "Token", "证据 e1", "下一步：结束",
+                     "请求 resolve_sales_window", "回执 resolve_sales_window", "FY2026-W50", "FY2026-W51",
+                     "请求 query_daily_sales", "回执 query_daily_sales", "-12.00 个百分点",
+                     "report_reviewed", "本轮状态：[partial]"):
+            self.assertIn(text, trace.text)
+        self.assertNotIn("早上好", trace.text)
+        self.assertNotIn("上一问的答复", trace.text)
+        self.assertEqual(self.send.call_count, calls)
+        self.assertEqual(reads.call_count, 2)
+        self.assertEqual(store.latest().config, before)
+
+    def test_trace_is_read_only_while_approval_is_pending(self):
+        self.sessions(requires_approval=True)
+        self.model(self.ARGS)
+        with patch.object(self.data, "daily_by_channel") as reads:
+            self.assertEqual(self.agent.ask(self.QUESTION).status, "awaiting_approval")
+            calls = self.send.call_count
+            trace = session_command(self.agent, self.gateway, "/trace")
+            self.assertIn("请求 query_daily_sales", trace.text)
+            self.assertNotIn("回执 query_daily_sales", trace.text)
+            self.assertIn("本轮状态：[awaiting_approval]", trace.text)
+            self.assertEqual(session_command(self.agent, self.gateway, "/deny").status, "cancelled")
+            reads.assert_not_called()
+        self.assertEqual(self.send.call_count, calls)
+
     def test_verified_fiscal_report_reconciles_channel_contributions_with_total(self):
         self.model(self.ARGS)
         with patch.object(self.data, "daily_by_channel", wraps=self.data.daily_by_channel) as reads:

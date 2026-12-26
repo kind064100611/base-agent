@@ -64,15 +64,16 @@ class Gateway:
 
     def resume(self, payload: dict, execute: Callable[[Intent], Report], *, data: DemoData,
                trace_tools: ToolTrace, show_model_plan: PlanPreview, decision: bool | None = None,
-               aliases: dict[str, str] | None = None) -> Reply:
-        if payload.get("model") != self.model:
+               aliases: dict[str, str] | None = None, trace_history: bool = False) -> Reply:
+        if not trace_history and payload.get("model") != self.model:
             raise IntentError("此会话使用另一模型；请用相同模型启动后再恢复。")
         return self._run(payload, SessionStore.timestamp(payload), execute, data=data, trace_tools=trace_tools,
-                         show_model_plan=show_model_plan, resume=True, decision=decision, aliases=aliases)
+                         show_model_plan=show_model_plan, resume=True, decision=decision, aliases=aliases,
+                         trace_history=trace_history)
 
     def _run(self, payload: dict, today: date, execute: Callable[[Intent], Report], *, data: DemoData,
              trace_tools: ToolTrace, show_model_plan: PlanPreview, resume: bool = False,
-             decision: bool | None = None, aliases: dict[str, str] | None = None) -> Reply:
+             decision: bool | None = None, aliases: dict[str, str] | None = None, trace_history: bool = False) -> Reply:
         question = payload["question"]
         prompt = INTENT_PROMPT.format(current_month=today.isoformat()[:7])
         # A recovery gets a new connection window, but the checkpoint's model-round budget is not reset.
@@ -96,6 +97,7 @@ class Gateway:
             decision=decision,
             requires_approval=self.requires_approval,
             legacy_resume=resume and payload.get("tool_schema") != TOOL_SCHEMA,
+            trace_history=trace_history,
         )
 
     def _review_report(self, question: str, today: date, draft: ReportDraft, deadline: float) -> MeteredReview:

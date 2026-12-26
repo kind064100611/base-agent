@@ -22,6 +22,7 @@ HELP = """/sales 对象 YYYY-MM [地区=华东] [门店=E1] [指标=净销量] [
 /define 术语或指标    /catalog 商品品类    /knowledge 知识资产
 /alias 别名 SKU或品类    /unalias 别名    /aliases 查看词典
 /resume 恢复最近的会话    /new 新会话
+/trace 查看当前会话最近一问的执行轨迹（只读）
 /approve 批准待执行查询    /deny 拒绝待执行查询
 /retry 重试自然语言问题    /reset 清空会话（保留词典）    /quit 退出"""
 
@@ -122,7 +123,7 @@ def command(agent: Agent, text: str) -> Reply | None:
 def session_command(agent: Agent, model: Gateway, text: str) -> Reply:
     name, *args = text.split(maxsplit=1)
     store = model.sessions
-    if name in ("/resume", "/approve", "/deny") and args:
+    if name in ("/resume", "/approve", "/deny", "/trace") and args:
         return Reply("needs_input", f"请直接输入 {name}，不需要参数。")
     if name in ("/new", "/reset"):
         model.session_id = uuid4().hex[:12]
@@ -137,6 +138,9 @@ def session_command(agent: Agent, model: Gateway, text: str) -> Reply:
         previous = Intent.parse(payload["previous"]) if payload.get("previous") else None
     except (OSError, sqlite3.Error, ValueError, IntentError) as exc:
         return Reply("error", f"读取会话检查点异常（{type(exc).__name__}），本次未完成。")
+    if name == "/trace":
+        return model.resume(payload, lambda action: agent.query_for_resume(action, previous), data=agent.data,
+                            trace_tools=agent.on_tool_round, show_model_plan=agent.on_model_plan, trace_history=True)
     if name == "/resume":
         if payload.get("model") != model.model:
             return Reply("needs_input", "最近的会话使用另一模型；请用相同模型启动后再恢复。")
@@ -220,8 +224,11 @@ def main() -> None:
             tool_rounds.clear()
             try:
                 name = question.split(maxsplit=1)[0]
-                if awaiting_approval and question not in ("/approve", "/deny"):
-                    reply = Reply("awaiting_approval", "本会话正在等待审批；请用 /approve、/deny 或 /quit。")
+                if name == "/trace":
+                    reply = (session_command(agent, model, question) if sessions is not None
+                             else Reply("needs_input", "离线模式没有 Agent 执行轨迹。"))
+                elif awaiting_approval and question not in ("/approve", "/deny"):
+                    reply = Reply("awaiting_approval", "本会话正在等待审批；请用 /approve、/deny、/trace 或 /quit。")
                 elif sessions is not None and name in ("/resume", "/new", "/reset", "/approve", "/deny"):
                     reply = session_command(agent, model, question)
                 elif question == "/retry" or not question.startswith("/"):
@@ -241,7 +248,8 @@ def main() -> None:
                 reply = model_error_reply(exc)
             except Exception as exc:
                 reply = Reply("error", f"执行命令异常（{type(exc).__name__}），本次未完成。")
-            awaiting_approval = reply.status == "awaiting_approval"
+            if name != "/trace":
+                awaiting_approval = reply.status == "awaiting_approval"
             if tool_rounds:
                 print(f"[工具汇总] {len(tool_rounds)} 轮提交工具，共 {sum(tool_rounds)} 个请求。")
             print(f"[{reply.status}]\n{reply.text}")

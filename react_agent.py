@@ -19,6 +19,7 @@ from langsmith import tracing_context
 from agent import IntentError, ModelBudgetExceeded, ModelError, Reply, ToolTrace, public_data_error
 from agent_tools import (FINISH, MONTHLY, PLAN, SALES, WINDOW, ReportDraft, ReportReview, RequestTools, ToolState,
                          requests_sales)
+from session import render_trace
 
 
 def reported_tokens(response: object) -> int | None:
@@ -154,6 +155,7 @@ def run_react(
     decision: bool | None = None,
     requires_approval: bool = False,
     legacy_resume: bool = False,
+    trace_history: bool = False,
 ) -> Reply:
     def error_message(call, message: str) -> ToolMessage:
         return ToolMessage(json.dumps({"status": "not_executed", "reason": message}, ensure_ascii=False),
@@ -384,6 +386,9 @@ def run_react(
     config = {"max_concurrency": 1, "recursion_limit": max_rounds * 4 + 4}
     if checkpoint is not None:
         config["configurable"] = {"thread_id": session_id}
+    if trace_history:
+        return render_trace(agent.get_state_history(config), question)
+
     def approval_reply(pause: dict) -> Reply:
         details = {"calls": pause["calls"], "scope": pause["scope"]} if "scope" in pause else pause["calls"]
         displayed = json.dumps(details, ensure_ascii=False, indent=2)

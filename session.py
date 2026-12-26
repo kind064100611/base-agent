@@ -4,9 +4,11 @@ import json
 import os
 from pathlib import Path
 import sqlite3
+from collections.abc import Iterable
 
 from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer
 from langgraph.checkpoint.sqlite import SqliteSaver
+from langgraph.types import StateSnapshot
 
 from agent import Intent, Reply
 
@@ -89,3 +91,60 @@ class SessionStore:
 
     def latest(self):
         return next(self.checkpoint.list(None, limit=1), None)
+
+
+def render_trace(history: Iterable[StateSnapshot], question: str) -> Reply:
+    """Render saved graph steps for the latest input, without replaying execution."""
+    snapshots = []
+    for snapshot in history:
+        snapshots.append(snapshot)
+        if (snapshot.metadata or {}).get("source") == "input":
+            break
+    if not snapshots:
+        return Reply("needs_input", "当前会话没有已保存的执行记录。")
+
+    def inline(value) -> str:
+        return json.dumps(value, ensure_ascii=False)
+
+    lines = [f"[执行轨迹] {inline(question)}"]
+    # The input snapshot still contains earlier conversation messages and state.
+    before = snapshots[-1].values if (snapshots[-1].metadata or {}).get("source") == "input" else {}
+    for snapshot in reversed(snapshots):
+        metadata, values = snapshot.metadata or {}, snapshot.values
+        entry = metadata.get("source") == "input"
+        messages = [] if entry else values.get("messages", ())[len(before.get("messages", ())):]
+        details = []
+        for message in messages:
+            if message.type == "ai":
+                if message.tool_calls:
+                    for call in message.tool_calls:
+                        details.append(f"请求 {call['name']} ({call['id']}) {inline(call['args'])}")
+                else:
+                    details.append("模型未请求工具。")
+            elif message.type == "tool":
+                result = json.loads(message.content)
+                report = result.get("report") or {}
+                fields = ("status", "reason", "window_id", "current", "baseline", "scope_id", "skus", "evidence_id", "source")
+                summary = {field: result[field] for field in fields if field in result}
+                summary.update({field: report[field] for field in ("facts", "notes", "source") if report.get(field)})
+                details.append(f"回执 {message.name} ({message.tool_call_id}) {inline(summary)}")
+        step = metadata.get("step", "?")
+        following = "、".join(snapshot.next) or "结束"
+        if entry:
+            lines.append(f"步骤 {step}｜提交问题｜下一步：{following}")
+        else:
+            ledger = values.get("ledger")
+            evidence = "、".join(ledger.value.evidence) if ledger else ""
+            lines.append(f"步骤 {step}｜模型轮 {values.get('turn', 0)}｜审核 {values.get('reviews', 0)}"
+                         f"｜Token {values.get('model_tokens', '未记录')}｜证据 {evidence or '无'}｜下一步：{following}")
+        lines.extend(f"  {detail}" for detail in details)
+        before = values
+
+    latest = snapshots[0]
+    reply = latest.values.get("reply") if (latest.metadata or {}).get("source") != "input" else None
+    status = "awaiting_approval" if latest.interrupts else reply.status if reply else "未完成"
+    lines.append(f"本轮状态：[{status}]")
+    for task in latest.tasks:
+        if task.error:
+            lines.append(f"  节点 {task.name} 异常；执行未完成。")
+    return Reply("complete", "\n".join(lines))
