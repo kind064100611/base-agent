@@ -16,7 +16,7 @@ from langgraph.types import Command, interrupt
 from langsmith import tracing_context
 
 from agent import IntentError, ModelError, Reply, ToolTrace, public_data_error
-from agent_tools import FINISH, MONTHLY, PLAN, ReportDraft, ReportReview, RequestTools, ToolState
+from agent_tools import FINISH, MONTHLY, PLAN, ReportDraft, ReportReview, RequestTools, ToolState, requests_sales
 from campaign import COMPARE, SALES
 
 
@@ -171,6 +171,7 @@ def run_react(
     batch_key: tuple[int, frozenset[str]] | None = None
     resumed_batch: tuple[int, frozenset[str]] | None = None
     resumed_ledger: Ledger | None = None
+    resumed_approval: dict | None = None
     tool_lock = threading.Lock()
 
     @after_model(state_schema=ReActState, can_jump_to=["model", "end"])
@@ -207,8 +208,10 @@ def run_react(
                 trace_tools(state["turn"], actions, True)
             feedback = [error_message(call, public_data_error(tools.data, exc)) for call in message.tool_calls]
             return {"messages": feedback, "jump_to": "model"}
-        if actions and state["requires_approval"] and actions.keys() != {FINISH}:
-            decision = interrupt({"question": question, "calls": actions, "turn": state["turn"]})
+        pause = {"question": question, "calls": actions, "turn": state["turn"]}
+        # Re-enter an existing interrupt even if this exact batch is exempt under the current policy.
+        if state["requires_approval"] and (requests_sales(actions) or pause == resumed_approval):
+            decision = interrupt(pause)
             if decision is not True:
                 feedback = [error_message(call, "用户拒绝执行该批工具。") for call in message.tool_calls]
                 return {"messages": feedback, "reply": Reply("cancelled", "已拒绝本次工具执行，未读取该批业务数据。"),
@@ -288,6 +291,8 @@ def run_react(
             return approval_reply(saved.interrupts[0].value)
         if decision is not None and not saved.interrupts:
             raise IntentError("此会话没有待审批操作。")
+        if saved.interrupts:
+            resumed_approval = saved.interrupts[0].value
         if not saved.next and not saved.interrupts:
             return Reply("complete", "会话已恢复，可以继续提问。")
         if "tools" in saved.next:

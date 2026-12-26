@@ -24,6 +24,13 @@ DeliveryRef = Literal["外卖", "外送"]
 Labels = Annotated[list[str], Field(min_length=1)]
 
 
+def requests_sales(calls: dict[str, dict]) -> bool:
+    if SALES in calls or COMPARE in calls:
+        return True
+    query = calls.get(MONTHLY, {})
+    return query.get("kind") in ("actuals", "why") and not query.get("unsupported")
+
+
 class Args(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
 

@@ -159,7 +159,7 @@ def main() -> None:
     parser.add_argument("--model", default=os.environ.get("BASE_AGENT_MODEL"), help="本机代理返回的模型 ID；不设置可离线使用命令")
     parser.add_argument("--offline", action="store_true", help="禁用模型，忽略 BASE_AGENT_MODEL")
     parser.add_argument("--session-db", type=Path, default=DEFAULT_SESSION_DB, help="本地会话检查点数据库")
-    parser.add_argument("--require-approval", action="store_true", help="每批查数前暂停等待批准（默认自动执行）")
+    parser.add_argument("--require-approval", action="store_true", help="在线查询经营实绩前暂停等待批准（默认自动执行）")
     args = parser.parse_args()
     try:
         data = DemoData()

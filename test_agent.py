@@ -1155,8 +1155,9 @@ class MessagesProtocolTest(unittest.TestCase):
 RECOVERY_CHILD = r'''
 import json, os, signal, sys
 from pathlib import Path
-from test_agent import FixtureGateway, Mock, WINDOW, PRODUCTS, SALES, FINISH, finish, plan_call, text_message, tool_message
+from test_agent import FixtureGateway, Mock, WINDOW, PRODUCTS, SALES, COMPARE, FINISH, PLAN, finish, plan_call, text_message, tool_message
 from data import DemoData
+import react_agent
 from session import SessionStore
 from agent import Agent
 from main import session_command
@@ -1167,7 +1168,10 @@ data = DemoData()
 client = Mock()
 gateway = FixtureGateway("test-model", client, catalog=data.intent_catalog())
 gateway.sessions = store
-gateway.session_id = "original-session" if phase.startswith('crash') or phase == 'pause' else "fresh-process"
+gateway.session_id = "original-session" if phase.startswith(('crash', 'pause')) else "fresh-process"
+if phase == 'pause-legacy':
+    # Reproduce the old interrupt payload without running a second copy of the application.
+    react_agent.requests_sales = lambda calls: bool(calls.keys() - {PLAN, FINISH})
 agent = Agent(gateway, data)
 agent.on_model_plan = lambda *_: print("PLAN DISPLAYED", flush=True)
 send = client.with_options.return_value.messages.create
@@ -1206,6 +1210,10 @@ def respond(**request):
             return finish('e1')
         assert SALES not in names
         return tool_message(('query_demo_data', {'kind':'actuals','product':'晨光','period':'2026-06'}))
+    if COMPARE in names:
+        observed = json.loads(request['messages'][-1]['content'][0]['content'])
+        if 'sales_id' in observed:
+            return tool_message((COMPARE, {'sales_id':observed['sales_id']}))
     if SALES in names and FINISH not in names:
         observations = [json.loads(block['content']) for block in request['messages'][-1]['content']]
         window = next(item['window_id'] for item in observations if 'window_id' in item)
@@ -1215,10 +1223,17 @@ def respond(**request):
             os.kill(os.getpid(), signal.SIGKILL)
         return tool_message((SALES, {'window_id':window, 'scope_id':scope}))
     if FINISH in names:
-        return finish('e1')
+        observed = json.loads(request['messages'][-1]['content'][0]['content'])
+        return finish(observed['evidence_id'])
     if WINDOW in names:
-        return tool_message((WINDOW, {'event':'秋奶'}), (PRODUCTS, {}))
-    return tool_message(plan_call())
+        window_args = {'event':'秋奶'}
+        if phase == 'pause-compare':
+            window_args['comparison_ref'] = '同比'
+        return tool_message((WINDOW, window_args), (PRODUCTS, {}))
+    plan_name, plan_args = plan_call()
+    if phase == 'pause-compare':
+        plan_args['steps'].insert(-1, {'tools':[COMPARE], 'action':'查询去年同期实绩并比较。'})
+    return tool_message((plan_name, plan_args))
 
 send.side_effect = respond
 try:
@@ -1239,9 +1254,10 @@ try:
 
         store.checkpoint.put = stop_after_input
         reply = agent.ask('秋奶活动期间外卖卖了多少？')
-    elif phase in ('crash', 'crash-mid-batch', 'pause'):
-        gateway.requires_approval = phase == 'pause'
-        reply = agent.ask('秋奶活动期间外卖卖了多少？')
+    elif phase in ('crash', 'crash-mid-batch') or phase.startswith('pause'):
+        gateway.requires_approval = phase.startswith('pause')
+        reply = agent.ask('秋奶活动期间外卖卖了多少，同比如何？' if phase == 'pause-compare'
+                          else '秋奶活动期间外卖卖了多少？')
     elif phase in ('approve', 'deny'):
         session_command(agent, gateway, '/resume')
         reply = session_command(agent, gateway, '/' + phase)
@@ -1382,7 +1398,10 @@ class DurableSessionTests(unittest.TestCase):
             first = self.child(db, "pause")
             self.assertEqual(first.returncode, 0, first.stdout + first.stderr)
             self.assertIn("STATUS awaiting_approval", first.stdout)
-            self.assertNotIn("READ ", first.stdout)
+            self.assertIn(f'"{SALES}"', first.stdout)
+            self.assertEqual(first.stdout.count("READ WINDOW"), 1, first.stdout)
+            self.assertEqual(first.stdout.count("READ PRODUCTS"), 1, first.stdout)
+            self.assertNotIn("READ SALES", first.stdout)
             reopened = self.child(db, "resume")
             self.assertEqual(reopened.returncode, 0, reopened.stdout + reopened.stderr)
             self.assertIn("STATUS awaiting_approval", reopened.stdout)
@@ -1399,20 +1418,85 @@ class DurableSessionTests(unittest.TestCase):
             self.assertEqual(paused.returncode, 0, paused.stdout + paused.stderr)
             approved = self.child(db, "approve")
             self.assertEqual(approved.returncode, 0, approved.stdout + approved.stderr)
-            self.assertEqual(approved.stdout.count("READ WINDOW"), 1, approved.stdout)
-            self.assertEqual(approved.stdout.count("READ PRODUCTS"), 1, approved.stdout)
+            self.assertEqual(approved.stdout.count("READ SALES"), 1, approved.stdout)
+            self.assertNotIn("READ WINDOW", approved.stdout)
+            self.assertNotIn("READ PRODUCTS", approved.stdout)
             self.assertNotIn("PLAN DISPLAYED", approved.stdout)
-            self.assertIn("STATUS awaiting_approval", approved.stdout)
-            sales = self.child(db, "approve")
-            self.assertEqual(sales.returncode, 0, sales.stdout + sales.stderr)
-            self.assertEqual(sales.stdout.count("READ SALES"), 1, sales.stdout)
-            self.assertNotIn("READ WINDOW", sales.stdout)
-            self.assertNotIn("READ PRODUCTS", sales.stdout)
-            self.assertIn("STATUS complete", sales.stdout)
+            self.assertIn("STATUS complete", approved.stdout)
             repeated = self.child(db, "approve")
             self.assertEqual(repeated.returncode, 0, repeated.stdout + repeated.stderr)
             self.assertIn("没有待审批操作", repeated.stdout)
             self.assertNotIn("READ ", repeated.stdout)
+
+    def test_comparison_requires_separate_approval_before_reading_baseline(self):
+        with TemporaryDirectory() as directory:
+            db = Path(directory) / "sessions.sqlite3"
+            paused = self.child(db, "pause-compare")
+            self.assertEqual(paused.returncode, 0, paused.stdout + paused.stderr)
+            self.assertIn("STATUS awaiting_approval", paused.stdout)
+            self.assertIn(f'"{SALES}"', paused.stdout)
+            self.assertNotIn("READ SALES", paused.stdout)
+            approved = self.child(db, "approve")
+            self.assertEqual(approved.returncode, 0, approved.stdout + approved.stderr)
+            self.assertEqual(approved.stdout.count("READ SALES"), 1, approved.stdout)
+            self.assertIn("STATUS awaiting_approval", approved.stdout)
+            self.assertIn(f'"{COMPARE}"', approved.stdout)
+            self.assertNotIn("READ WINDOW", approved.stdout)
+            denied = self.child(db, "deny")
+            self.assertEqual(denied.returncode, 0, denied.stdout + denied.stderr)
+            self.assertIn("STATUS cancelled", denied.stdout)
+            self.assertNotIn("READ ", denied.stdout)
+
+    def test_metadata_approval_saved_before_policy_change_honors_existing_decision(self):
+        for decision in ("approve", "deny"):
+            with self.subTest(decision=decision), TemporaryDirectory() as directory:
+                db = Path(directory) / "sessions.sqlite3"
+                paused = self.child(db, "pause-legacy")
+                self.assertEqual(paused.returncode, 0, paused.stdout + paused.stderr)
+                self.assertIn("STATUS awaiting_approval", paused.stdout)
+                self.assertIn(f'"{WINDOW}"', paused.stdout)
+                self.assertNotIn("READ ", paused.stdout)
+                resumed = self.child(db, decision)
+                self.assertEqual(resumed.returncode, 0, resumed.stdout + resumed.stderr)
+                if decision == "deny":
+                    self.assertIn("STATUS cancelled", resumed.stdout)
+                    self.assertNotIn("READ ", resumed.stdout)
+                else:
+                    self.assertIn("READ WINDOW", resumed.stdout)
+                    self.assertIn("READ PRODUCTS", resumed.stdout)
+                    self.assertIn("STATUS awaiting_approval", resumed.stdout)
+                    self.assertIn(f'"{SALES}"', resumed.stdout)
+                    self.assertNotIn("READ SALES", resumed.stdout)
+
+    def test_demo_query_approval_depends_on_operation(self):
+        for question, params, expected in (
+            ("净销量是什么意思？", {"kind": "definition", "term": "净销量"}, "complete"),
+            ("6 月晨光卖了多少？", {"kind": "actuals", "period": "2026-06", "product": "晨光"}, "awaiting_approval"),
+            ("6 月晨光为什么卖得少？", {"kind": "why", "period": "2026-06", "product": "晨光"}, "awaiting_approval"),
+        ):
+            with self.subTest(kind=params["kind"]), TemporaryDirectory() as directory:
+                store = SessionStore(Path(directory) / "sessions.sqlite3")
+                data = DemoData()
+                try:
+                    client = Mock()
+                    client.with_options.return_value.messages.create.side_effect = [
+                        tool_message(("query_demo_data", params)), finish("e1"),
+                    ]
+                    gateway = FixtureGateway("test-model", client)
+                    gateway.sessions, gateway.session_id, gateway.requires_approval = store, "query", True
+                    agent = Agent(gateway, data)
+                    with patch.object(data, "sales", wraps=data.sales) as read_sales:
+                        reply = agent.ask(question)
+                        self.assertEqual(reply.status, expected, reply.text)
+                        if expected == "awaiting_approval":
+                            self.assertIn('"query_demo_data"', reply.text)
+                            self.assertEqual(session_command(agent, gateway, "/deny").status, "cancelled")
+                        else:
+                            self.assertIn("已成交件数减退货件数", reply.text)
+                        read_sales.assert_not_called()
+                finally:
+                    store.close()
+                    data.db.close()
 
 
 if __name__ == "__main__":
