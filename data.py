@@ -211,6 +211,19 @@ class DemoData:
             raise ValueError(f"{where}: 活动窗口应为两个有序的 YYYY-MM-DD 日期")
         return first, last
 
+    def fiscal_weeks(self) -> dict[str, tuple[date, date]]:
+        path = self.root / "fiscal_weeks.csv"
+        weeks = {}
+        for where, (week, start, end) in catalog_rows(path, ["week", "start_date", "end_date"]):
+            first, last = date.fromisoformat(start), date.fromisoformat(end)
+            if (first.isoformat(), last.isoformat()) != (start, end) or (last - first).days != 6:
+                raise ValueError(f"{where}: 财务周必须包含七个连续自然日。")
+            weeks[week] = (first, last)
+        spans = sorted(weeks.values())
+        if any(left[1] >= right[0] for left, right in zip(spans, spans[1:])):
+            raise ValueError(f"{path}: 财务周不能重叠。")
+        return weeks
+
     def delivery_products(self) -> tuple[str, ...]:
         path = self.root / "delivery_products.csv"
         skus = []
@@ -220,34 +233,47 @@ class DemoData:
             skus.append(sku)
         return tuple(skus)
 
-    def daily_sales(self, start: date, end: date, skus: tuple[str, ...], *,
-                    channel: str | None = None) -> tuple[Sales, tuple[str, ...]]:
-        """The daily export declares all launched SKUs and both channels, with explicit zeros."""
-        if start > end or channel not in (None, *DAILY_CHANNELS):
-            raise ValueError("无效的日销售日期或渠道")
-        scope, paths, units, cents = set(skus), [], 0, 0
+    def daily_by_channel(self, start: date, end: date, skus: tuple[str, ...], *,
+                         region: str | None = None) -> tuple[dict[str, Sales], tuple[str, ...]]:
+        """Read each day once and require explicit values for every expected SKU/region/channel."""
+        if start > end or (region is not None and region not in self.regions):
+            raise ValueError("无效的日销售日期或地区")
+        scope, paths = set(skus), []
+        totals = dict.fromkeys(DAILY_CHANNELS, (0, 0))
         for offset in range((end - start).days + 1):
             day = start + timedelta(days=offset)
             path = self.root / "daily_sales" / f"{day}.csv"
-            expected = {(sku, key) for sku, item in self.products.items()
-                        if item.launch_month <= day.isoformat()[:7] for key in DAILY_CHANNELS}
+            expected = {(sku, area, channel) for sku, item in self.products.items()
+                        if item.launch_month <= day.isoformat()[:7]
+                        for area in self.regions for channel in DAILY_CHANNELS}
             seen = set()
-            for where, (sku, key, raw_units, raw_cents) in csv_rows(path, ["sku", "channel", "units", "cents"]):
-                if (sku, key) not in expected or (sku, key) in seen:
-                    raise ValueError(f"{where}: SKU/渠道不在当日覆盖范围或记录重复")
-                seen.add((sku, key))
+            for where, (sku, area, channel, raw_units, raw_cents) in csv_rows(
+                    path, ["sku", "region", "channel", "units", "cents"]):
+                key = sku, area, channel
+                if key not in expected or key in seen:
+                    raise ValueError(f"{where}: SKU/地区/渠道不在当日覆盖范围或记录重复")
+                seen.add(key)
                 try:
                     day_units, day_cents = int(raw_units), int(raw_cents)
                 except ValueError as exc:
                     raise ValueError(f"{where}: 销量和金额（分）必须是整数") from exc
-                if sku in scope and (channel is None or channel == key):
-                    units += day_units
-                    cents += day_cents
+                if sku in scope and (region is None or region == area):
+                    units, cents = totals[channel]
+                    totals[channel] = units + day_units, cents + day_cents
             if missing := expected - seen:
-                sku, key = min(missing)
-                raise ValueError(f"{path}: 日销售缺记录（{sku}/{key}），不能按零处理")
+                raise ValueError(f"{path}: 日销售缺记录（{'/'.join(min(missing))}），不能按零处理")
             paths.append(f"data/daily_sales/{day}.csv")
-        return Sales("ok", f"{start} 至 {end}", units, cents), tuple(paths)
+        return {key: Sales("ok", f"{start} 至 {end}", *totals[key]) for key in DAILY_CHANNELS}, tuple(paths)
+
+    def daily_sales(self, start: date, end: date, skus: tuple[str, ...], *,
+                    channel: str | None = None) -> tuple[Sales, tuple[str, ...]]:
+        if channel not in (None, *DAILY_CHANNELS):
+            raise ValueError("无效的日销售渠道")
+        channels, paths = self.daily_by_channel(start, end, skus)
+        if channel is not None:
+            return channels[channel], paths
+        return Sales("ok", f"{start} 至 {end}", sum(sale.units for sale in channels.values()),
+                     sum(sale.cents for sale in channels.values())), paths
 
     def delivery_sales(self, start: date, end: date, skus: tuple[str, ...]) -> tuple[Sales, tuple[str, ...]]:
         return self.daily_sales(start, end, skus, channel="delivery")

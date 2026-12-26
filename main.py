@@ -146,7 +146,8 @@ def session_command(agent: Agent, model: Gateway, text: str) -> Reply:
     try:
         reply = model.resume(payload, lambda action: agent.query_for_resume(action, previous),
                              data=agent.data, trace_tools=agent.on_tool_round, show_model_plan=agent.on_model_plan,
-                             decision=True if name == "/approve" else False if name == "/deny" else None)
+                             decision=True if name == "/approve" else False if name == "/deny" else None,
+                             aliases=agent.aliases)
     except (IntentError, ModelError) as exc:
         return Reply("needs_input", str(exc))
     if reply.status != "awaiting_approval":

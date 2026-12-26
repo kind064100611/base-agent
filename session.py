@@ -14,7 +14,7 @@ DEFAULT_SESSION_DB = Path(__file__).with_name(".demo-state") / "sessions.sqlite3
 # No pickle or unrestricted imports from a database. Only the application's checkpoint records.
 CHECKPOINT_TYPES = [
     ("react_agent", "Ledger"), ("agent_tools", "ToolState"),
-    *(("agent", name) for name in ("Intent", "Report", "Reply", "MetricValue", "SalesEvidence", "CampaignSales")),
+    *(("agent", name) for name in ("Intent", "Report", "Reply", "MetricValue", "SalesEvidence", "ChannelEvidence", "CampaignSales")),
     *(("data", name) for name in ("Metric", "Sales")),
 ]
 
@@ -60,7 +60,7 @@ class SessionStore:
                 return Intent.parse(vars(report.continuation))
             if any(result["evidence_id"] == ledger.latest for result in ledger.monthly_cache.values()):
                 return None
-        if ledger.planned_tools:
+        if ledger.planned_tools or ledger.window or ledger.daily_result or ledger.fiscal_pending:
             return None
         payload = SessionStore.request(saved)
         return Intent.parse(payload["previous"]) if payload.get("previous") else None

@@ -16,8 +16,8 @@ from langgraph.types import Command, interrupt
 from langsmith import tracing_context
 
 from agent import IntentError, ModelError, Reply, ToolTrace, public_data_error
-from agent_tools import FINISH, MONTHLY, PLAN, ReportDraft, ReportReview, RequestTools, ToolState, requests_sales
-from campaign import COMPARE, SALES
+from agent_tools import (FINISH, MONTHLY, PLAN, SALES, WINDOW, ReportDraft, ReportReview, RequestTools, ToolState,
+                         requests_sales)
 
 
 class MessagesModel(BaseChatModel):
@@ -98,11 +98,7 @@ def _fallback(ledger: ToolState) -> Reply:
 
 
 def _available(ledger: ToolState) -> set[str]:
-    allowed = {PLAN, MONTHLY} | ledger.planned_tools
-    if ledger.window_id is None or ledger.scope_id is None:
-        allowed.discard(SALES)
-    if ledger.sales_id is None:
-        allowed.discard(COMPARE)
+    allowed = {PLAN, MONTHLY, WINDOW, SALES} | ledger.planned_tools
     if ledger.latest is None or ledger.pending_report:
         allowed.discard(FINISH)
     else:
@@ -127,6 +123,7 @@ def run_react(
     resume: bool = False,
     decision: bool | None = None,
     requires_approval: bool = False,
+    legacy_resume: bool = False,
 ) -> Reply:
     def error_message(call, message: str) -> ToolMessage:
         return ToolMessage(json.dumps({"status": "not_executed", "reason": message}, ensure_ascii=False),
@@ -194,23 +191,37 @@ def run_react(
                     break
             if not used_tools and not (business_text(question) or actuals):
                 return {"reply": Reply("complete", text), "jump_to": "end"}
-            return {"messages": [HumanMessage("先查证业务事实，再用报告工具提交已核验结果。")], "jump_to": "model"}
+            instruction = ("业务问题不直接交付自由文本。多步查询先单独展示计划；先按原问或合理默认确定比较关系，"
+                           "确实无法确定才澄清。已查证的结论通过报告工具提交。")
+            previous = state["messages"][-2]
+            if isinstance(previous, HumanMessage) and previous.content == instruction:
+                reply = (fallback(state, ledger) if ledger.latest is not None
+                         else Reply("needs_input", "未能确认查证步骤，尚未读取实绩。若要比较，请明确本期及比较基期。"))
+                return {"reply": reply, "jump_to": "end"}
+            return {"messages": [HumanMessage(instruction)], "jump_to": "model"}
 
         arguments = {call["name"]: call["args"] for call in message.tool_calls}
         actions = {name: args for name, args in arguments.items() if name != PLAN}
         tools.state = deepcopy(ledger)
+        needs_approval = state["requires_approval"] and requests_sales(actions)
         try:
             tools.prepare_batch(arguments)
             if arguments.keys() - _available(ledger):
                 raise ValueError("本轮工具尚未开放；请先展示计划或取得所需证据。")
+            scope = tools.approval_scope(actions) if needs_approval else None
         except ValueError as exc:
             if actions:
                 trace_tools(state["turn"], actions, True)
             feedback = [error_message(call, public_data_error(tools.data, exc)) for call in message.tool_calls]
             return {"messages": feedback, "jump_to": "model"}
         pause = {"question": question, "calls": actions, "turn": state["turn"]}
+        if (resumed_approval is not None and resumed_approval["turn"] == state["turn"]
+                and resumed_approval.get("scope") != scope):
+            raise IntentError("待批的查数范围已变化，原审批不再有效。请用 /new 重新提问。")
         # Re-enter an existing interrupt even if this exact batch is exempt under the current policy.
-        if state["requires_approval"] and (requests_sales(actions) or pause == resumed_approval):
+        if needs_approval or pause == resumed_approval:
+            if scope is not None:
+                pause["scope"] = scope
             decision = interrupt(pause)
             if decision is not True:
                 feedback = [error_message(call, "用户拒绝执行该批工具。") for call in message.tool_calls]
@@ -261,6 +272,9 @@ def run_react(
                             else:
                                 raise ValueError(review.issue or "报告未通过范围或证据审核，请修正后再提交。")
                 result = {"status": "report_reviewed" if update.get("reply") == result.reply else "report_not_published"}
+            elif call["name"] == WINDOW and result["status"] == "needs_input":
+                clarification = tools.state.evidence[result["evidence_id"]]
+                update["reply"] = Reply("needs_input", clarification.render())
             message = ToolMessage(json.dumps(result, ensure_ascii=False), name=call["name"], tool_call_id=call["id"])
         except (IntentError, ValueError) as exc:
             message = error_message(call, public_data_error(tools.data, exc))
@@ -282,11 +296,14 @@ def run_react(
     if checkpoint is not None:
         config["configurable"] = {"thread_id": session_id}
     def approval_reply(pause: dict) -> Reply:
-        displayed = json.dumps(pause["calls"], ensure_ascii=False, indent=2)
+        details = {"calls": pause["calls"], "scope": pause["scope"]} if "scope" in pause else pause["calls"]
+        displayed = json.dumps(details, ensure_ascii=False, indent=2)
         return Reply("awaiting_approval", f"待审批的读取操作：\n{displayed}\n请用 /approve 批准，/deny 拒绝，或 /quit 保留待批状态。")
 
     if resume:
         saved = agent.get_state(config)
+        if legacy_resume and (saved.next or saved.interrupts):
+            raise IntentError("旧工具版本的未完成请求无法安全续跑，请用 /new 重新提问。")
         if saved.interrupts and decision is None:
             return approval_reply(saved.interrupts[0].value)
         if decision is not None and not saved.interrupts:
@@ -302,13 +319,20 @@ def run_react(
         input_state = Command(resume=decision) if decision is not None else None
     else:
         version = 0
+        previous_fiscal = None
         if checkpoint is not None:
             saved = agent.get_state(config)
             if saved.next:
                 raise IntentError("该会话有未完成的执行，请先 /resume。")
-            if saved.values.get("ledger") is not None:
-                version = saved.values["ledger"].version + 1
-        input_state = {"messages": [HumanMessage(initial_message)], "ledger": Ledger(version), "turn": 0,
+            if old_ledger := saved.values.get("ledger"):
+                version = old_ledger.version + 1
+                old = old_ledger.value
+                reply = saved.values.get("reply")
+                if (reply is not None and reply.status == "needs_input" and old.fiscal_pending
+                        and old.fiscal_pending.get("evidence_id") == old.latest):
+                    previous_fiscal = old.fiscal_pending
+        input_state = {"messages": [HumanMessage(initial_message)],
+                       "ledger": Ledger(version, ToolState(fiscal_pending=previous_fiscal)), "turn": 0,
                        "reviews": 0, "rejected_scope": frozenset(), "reply": None,
                        "approved_calls": frozenset(), "requires_approval": requires_approval}
     with tracing_context(enabled=False):

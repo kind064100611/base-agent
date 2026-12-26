@@ -2,12 +2,13 @@
 import csv
 from dataclasses import asdict, dataclass, replace
 from datetime import date
+from decimal import Decimal, ROUND_HALF_UP
 import os
 from pathlib import Path
 import re
-from typing import Callable, Protocol
+from typing import Callable, Protocol, Sequence
 
-from campaign import CAMPAIGN_TOOLS, CampaignPlan
+from campaign import CampaignPlan
 from data import METRIC_VERSION, SOURCE, DemoData, Metric, Sales, delta
 from query_scope import NEEDS_BASELINE, baseline, is_comparison, is_month
 
@@ -98,6 +99,14 @@ class MetricValue:
 
 
 @dataclass(frozen=True)
+class ChannelEvidence:
+    current: tuple[MetricValue, ...]
+    baseline: tuple[MetricValue, ...]
+    difference: tuple[MetricValue, ...]
+    contribution_pp: dict[str, str | None]
+
+
+@dataclass(frozen=True)
 class SalesEvidence:
     grain: str
     period: str
@@ -108,6 +117,8 @@ class SalesEvidence:
     baseline: tuple[MetricValue, ...] = ()
     store: str | None = None
     region: str | None = None
+    by_channel: dict[str, ChannelEvidence] | None = None
+    comparison: dict[str, str | bool] | None = None
 
 
 def metric_values(sales: Sales, metrics: tuple[Metric, ...]) -> tuple[MetricValue, ...]:
@@ -140,7 +151,8 @@ PlanPreview = Callable[[tuple[str, ...], bool], None]
 
 class Model(Protocol):
     def run(self, question: str, previous: dict | None, execute: Callable[[Intent], Report], *,
-            data: DemoData, trace_tools: ToolTrace, show_model_plan: PlanPreview) -> Reply: ...
+            data: DemoData, trace_tools: ToolTrace, show_model_plan: PlanPreview,
+            aliases: dict[str, str] | None = None) -> Reply: ...
 
 
 SALES_MESSAGES = {"not_launched": "该查询对象尚未上市", "not_listed": "所选范围未铺货",
@@ -302,6 +314,108 @@ def daily_report(data: DemoData, intent: Intent, aliases: dict[str, str]) -> Rep
     source = f"来源：合成日销售（{'、'.join(files)}）；指标口径：{METRIC_VERSION}（data/metrics.csv）。"
     return Report("complete", (f"{subject}｜{context}{period}｜全渠道", fmt_sales(sales, metrics) + "。"), (), source,
                   SalesEvidence("day", period, skus, "all", metric_values(sales, metrics)))
+
+
+def _channel_contributions(current: dict[str, Sales], baseline: dict[str, Sales], total_base: Sales,
+                           metrics: tuple[Metric, ...]) -> tuple[list[str], dict[str, ChannelEvidence]]:
+    facts, evidence = [], {}
+    labels = {"store": "门店渠道", "delivery": "外卖"}
+    for channel, sale in current.items():
+        prior = baseline[channel]
+        diff = Sales("ok", sale.period, sale.units - prior.units, sale.cents - prior.cents)
+        points, changes = {}, []
+        for metric in metrics:
+            change, denominator = metric.value(diff), metric.value(total_base)
+            pp = ((Decimal(change) * 100 / denominator).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+                  if denominator > 0 else None)
+            points[metric.name] = (f"{pp:+.2f}" if pp else "0.00") if pp is not None else None
+            contribution = f"，贡献 {points[metric.name]} 个百分点" if pp is not None else "（全渠道基期不为正，不算百分点）"
+            changes.append(f"{metric.name}差额 {metric.format(change, signed=True)} {metric.unit}{contribution}")
+        facts.append(f"{labels[channel]}：本期 {fmt_sales(sale, metrics)}；基期 {fmt_sales(prior, metrics)}；"
+                     + "；".join(changes) + "。")
+        evidence[channel] = ChannelEvidence(metric_values(sale, metrics), metric_values(prior, metrics),
+                                            metric_values(diff, metrics), points)
+    return facts, evidence
+
+
+def window_sales_report(data: DemoData, window: dict, skus: Sequence[str], metrics: tuple[Metric, ...], *,
+                        subject: str, region: str | None, channel: str, breakdown: bool,
+                        eligible_only: bool) -> Report:
+    def label(span: Sequence[str]) -> str:
+        name, first, last = span
+        dates = first if first == last else f"{first} 至 {last}"
+        return f"{name}（{dates}）" if name else dates
+
+    def load(span: Sequence[str]):
+        return data.daily_by_channel(date.fromisoformat(span[1]), date.fromisoformat(span[2]), tuple(skus), region=region)
+
+    def total(channels: dict[str, Sales]) -> Sales:
+        if channel != "all":
+            return channels[channel]
+        return Sales("ok", next(iter(channels.values())).period,
+                     sum(row.units for row in channels.values()), sum(row.cents for row in channels.values()))
+
+    current, baseline_window = window["current"], window.get("baseline")
+    kind = window["kind"]
+    period = label(current)
+    channel_label = {"all": "全渠道", "delivery": "外卖", "store": "门店渠道"}[channel]
+    scope = "｜".join(filter(None, (region, subject, channel_label)))
+    title = f"{scope}｜{'财务周 ' if kind == 'fiscal_week' else ''}{period}"
+    sources = [*window.get("sources", [])]
+    if eligible_only:
+        sources.append("data/delivery_products.csv")
+
+    def insufficient(exc: Exception) -> Report:
+        issue = campaign_failure(data, exc)
+        return Report(issue.status, (title,), issue.notes, "来源：" + "、".join(sources) if sources else "")
+
+    def launched(month: str) -> tuple[str, ...]:
+        return tuple(sku for sku in skus if data.products[sku].launch_month <= month)
+
+    current_skus = launched(current[2][:7])
+    if not current_skus:
+        return insufficient(CampaignIssue("insufficient_data", "所查商品在该时段尚未上市。"))
+    notes = [window["baseline_note"]] if window.get("baseline_note") else []
+    base, base_period = None, None
+    comparison = window.get("comparison")
+    contributions = None
+    try:
+        current_channels, files = load(current)
+    except (OSError, ValueError, csv.Error) as exc:
+        return insufficient(exc)
+    actuals = total(current_channels)
+    sources.extend(files)
+    facts = [title, fmt_sales(actuals, metrics) + "。"]
+    if eligible_only:
+        facts.append(f"外卖商品：{'、'.join(current_skus)}（外卖渠道）。")
+    if baseline_window is not None:
+        try:
+            if launched(baseline_window[1][:7]) != current_skus:
+                raise CampaignIssue("insufficient_data", "两期没有相同且完整的上市商品范围。")
+            base_channels, base_files = load(baseline_window)
+        except (OSError, ValueError, csv.Error) as exc:
+            if breakdown:
+                return insufficient(exc)
+            notes.append(f"无法完成所请求的对比：{campaign_failure(data, exc).notes[0]}")
+        else:
+            sources.extend(base_files)
+            base, base_period = total(base_channels), label(baseline_window)
+            if comparison and comparison["inferred"]:
+                relation = {"previous_period": "前一个可比周期（环比）", "previous_year": "去年可比周期（同比）",
+                            "explicit": "所列基期"}[comparison["relation"]]
+                facts.append(f"比较口径：原问未明示基期，按{relation}比较。")
+            facts.append(f"基期 {base_period}：{fmt_sales(base, metrics)}。")
+            facts.append(f"{channel_label}变化：" + "；".join(delta(m.value(actuals), m.value(base), m) for m in metrics) + "。")
+            if breakdown:
+                rows, contributions = _channel_contributions(current_channels, base_channels, base, metrics)
+                facts.extend(rows)
+                notes.extend(("各渠道贡献百分点＝该渠道差额 ÷ 全渠道基期总量 × 100；这是对变化的拆解，不是渠道自身增幅或下滑原因。",
+                              "仅有销售实绩，缺少促销、客流等证据，无法确认经营原因。"))
+    source = f"来源：合成日销售（{'、'.join(dict.fromkeys(sources))}）；指标口径：{METRIC_VERSION}（data/metrics.csv）。"
+    evidence = SalesEvidence(kind if kind != "campaign" else "day", period, current_skus, channel,
+                             metric_values(actuals, metrics), base_period, metric_values(base, metrics) if base else (),
+                             region=region, by_channel=contributions, comparison=comparison)
+    return Report("partial" if notes else "complete", tuple(facts), tuple(notes), source, evidence)
 
 
 def build_report(data: DemoData, intent: Intent, aliases: dict[str, str]) -> Report:
@@ -493,13 +607,14 @@ class Agent:
 
         def trace_tools(turn: int, calls: dict[str, dict], rejected: bool) -> None:
             nonlocal next_intent
-            if not rejected and CAMPAIGN_TOOLS.intersection(calls):
+            if not rejected and {"resolve_sales_window", "get_delivery_products", "query_daily_sales"}.intersection(calls):
                 next_intent = None
             self.on_tool_round(turn, calls, rejected)
 
         try:
             reply = self.model.run(question, asdict(old) if old else None, execute,
-                                   data=self.data, trace_tools=trace_tools, show_model_plan=self.on_model_plan)
+                                   data=self.data, trace_tools=trace_tools, show_model_plan=self.on_model_plan,
+                                   aliases=self.aliases)
         except IntentError as exc:
             return Reply("needs_input", str(exc))
         except ModelError as exc:

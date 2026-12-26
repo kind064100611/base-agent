@@ -4,4 +4,5 @@ stores,门店,store_id,每家演示门店所属地区,关联 sales.store_id；�
 products,SKU,sku,名称、公共别名及上市月份,名称可重名；品类成员由 categories.csv 管理；上市前不计入覆盖。
 campaign_windows,活动 × 年份,event + year,单独登记各活动场次的起止日期,含首尾两天，不从月份或活动名字推算日期。
 delivery_products,外卖商品,sku,合成外卖实绩的商品查询范围,只汇总目录中的 SKU，不等同于活动促销商品清单。
-daily_sales,SKU × 自然日 × 实际渠道,sku + date + channel,合成日分区覆盖所有已上市 SKU 的门店与外卖渠道,零销量须显式记录；缺日或缺键不能按零。没有区域和单店维度；与月表为独立样例。
+fiscal_weeks,财务周,week,演示财务周编号与含首尾的七天窗口,不可重叠；没有登记就不推断日期。当前样例不是实际企业财务日历。
+daily_sales,SKU × 自然日 × 地区 × 实际渠道,sku + date + region + channel,合成日分区覆盖所有已上市 SKU 和地区的门店与外卖渠道,零销量须显式记录；缺日或缺键不能按零。没有单店维度；与月表为独立样例。
