@@ -11,6 +11,7 @@ from query_scope import is_month
 DEFAULT_DATA = Path(__file__).resolve().with_name("data")
 SOURCE = "合成营业数据 sales_demo@v1"
 METRIC_VERSION = "metrics@v1"
+DAILY_CHANNELS = ("store", "delivery")
 
 
 @dataclass(frozen=True)
@@ -81,7 +82,8 @@ def catalog_rows(path: Path, header: list[str], optional: tuple[str, ...] = ()):
 class DemoData:
     def __init__(self, data_dir: Path | None = None):
         root = self.root = data_dir if data_dir is not None else DEFAULT_DATA
-        self.db = sqlite3.connect(":memory:")
+        # The synchronous CLI waits for its one serialized ToolNode batch before using this connection again.
+        self.db = sqlite3.connect(":memory:", check_same_thread=False)
         self.periods: set[str] = set()
         try:
             self.products: dict[str, Product] = {}
@@ -180,6 +182,8 @@ class DemoData:
         """Public demo metadata for interpretation; no sales rows or personal aliases."""
         return {
             "monthly_files": sorted(self.periods),
+            "daily_files": sorted(file.stem for file in (self.root / "daily_sales").glob("*.csv")),
+            "daily_channels": DAILY_CHANNELS,
             "subjects": {label: sorted(targets) for label, targets in self.subjects.items()},
             "sku_launch_months": {sku: product.launch_month for sku, product in self.products.items()},
             "regions": self.regions,
@@ -216,26 +220,37 @@ class DemoData:
             skus.append(sku)
         return tuple(skus)
 
-    def delivery_sales(self, start: date, end: date, skus: tuple[str, ...]) -> tuple[Sales, tuple[str, ...]]:
-        """The daily files are sparse: a missing SKU in a present partition contributes zero."""
+    def daily_sales(self, start: date, end: date, skus: tuple[str, ...], *,
+                    channel: str | None = None) -> tuple[Sales, tuple[str, ...]]:
+        """The daily export declares all launched SKUs and both channels, with explicit zeros."""
+        if start > end or channel not in (None, *DAILY_CHANNELS):
+            raise ValueError("无效的日销售日期或渠道")
         scope, paths, units, cents = set(skus), [], 0, 0
         for offset in range((end - start).days + 1):
             day = start + timedelta(days=offset)
-            path = self.root / "delivery_sales" / f"{day}.csv"
+            path = self.root / "daily_sales" / f"{day}.csv"
+            expected = {(sku, key) for sku, item in self.products.items()
+                        if item.launch_month <= day.isoformat()[:7] for key in DAILY_CHANNELS}
             seen = set()
-            for where, (sku, raw_units, raw_cents) in csv_rows(path, ["sku", "units", "cents"]):
-                if sku not in self.products or sku in seen:
-                    raise ValueError(f"{where}: SKU 未登记或当日记录重复")
-                seen.add(sku)
+            for where, (sku, key, raw_units, raw_cents) in csv_rows(path, ["sku", "channel", "units", "cents"]):
+                if (sku, key) not in expected or (sku, key) in seen:
+                    raise ValueError(f"{where}: SKU/渠道不在当日覆盖范围或记录重复")
+                seen.add((sku, key))
                 try:
                     day_units, day_cents = int(raw_units), int(raw_cents)
                 except ValueError as exc:
                     raise ValueError(f"{where}: 销量和金额（分）必须是整数") from exc
-                if sku in scope:
+                if sku in scope and (channel is None or channel == key):
                     units += day_units
                     cents += day_cents
-            paths.append(f"data/delivery_sales/{day}.csv")
+            if missing := expected - seen:
+                sku, key = min(missing)
+                raise ValueError(f"{path}: 日销售缺记录（{sku}/{key}），不能按零处理")
+            paths.append(f"data/daily_sales/{day}.csv")
         return Sales("ok", f"{start} 至 {end}", units, cents), tuple(paths)
+
+    def delivery_sales(self, start: date, end: date, skus: tuple[str, ...]) -> tuple[Sales, tuple[str, ...]]:
+        return self.daily_sales(start, end, skus, channel="delivery")
 
     def _load_month(self, file: Path, stores: dict[str, str]) -> None:
         period = file.stem

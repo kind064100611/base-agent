@@ -2,6 +2,7 @@
 import argparse
 import csv
 from datetime import date
+import json
 import os
 import shlex
 import sqlite3
@@ -126,6 +127,21 @@ def main() -> None:
         model = Gateway(args.model, catalog=data.intent_catalog()) if args.model and not args.offline else None
         agent = Agent(model, data)
         agent.on_plan = lambda plan: print(plan.render(), flush=True)
+        tool_rounds: list[int] = []
+
+        def show_model_plan(steps: tuple[str, ...], updated: bool) -> None:
+            heading = "[更新执行计划]" if updated else "[执行计划]"
+            print("\n".join([heading, *(f"{i}. {step}" for i, step in enumerate(steps, 1))]), flush=True)
+
+        def show_tool_round(turn: int, calls: dict[str, dict], rejected: bool) -> None:
+            tool_rounds.append(len(calls))
+            suffix = "（本批未执行）" if rejected else ""
+            lines = [f"[模型第 {turn} 轮] {len(calls)} 个工具请求{suffix}"]
+            lines.extend(f"  {name} {json.dumps(params, ensure_ascii=False)}" for name, params in calls.items())
+            print("\n".join(lines), flush=True)
+
+        agent.on_model_plan = show_model_plan
+        agent.on_tool_round = show_tool_round
         print(f"合成营业数据｜{'自然语言 + 离线命令' if model else '离线命令'}｜/help 查看用法")
         while True:
             try:
@@ -137,6 +153,7 @@ def main() -> None:
                 return
             if not question:
                 continue
+            tool_rounds.clear()
             try:
                 if question == "/retry" or not question.startswith("/"):
                     print("正在处理，可按 Ctrl+C 中断。", flush=True)
@@ -148,6 +165,8 @@ def main() -> None:
                 continue
             except ValueError as exc:
                 reply = Reply("needs_input", str(exc))
+            if tool_rounds:
+                print(f"[工具汇总] {len(tool_rounds)} 轮提交工具，共 {sum(tool_rounds)} 个请求。")
             print(f"[{reply.status}]\n{reply.text}")
     finally:
         data.db.close()

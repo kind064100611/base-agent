@@ -1,0 +1,236 @@
+"""LangChain's agent loop with a plan-only phase and application evidence checks."""
+from collections.abc import Callable
+from copy import deepcopy
+from dataclasses import dataclass, field
+import json
+from typing import Annotated, Any
+
+from langchain.agents import AgentState, create_agent
+from langchain.agents.middleware import ModelResponse, after_model, before_model, wrap_model_call, wrap_tool_call
+from langchain_core.language_models.chat_models import BaseChatModel
+from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, SystemMessage, ToolMessage
+from langchain_core.outputs import ChatGeneration, ChatResult
+from langgraph.types import Command
+from langsmith import tracing_context
+
+from agent import IntentError, ModelError, Reply, ToolTrace, public_data_error
+from agent_tools import FINISH, MONTHLY, PLAN, ReportDraft, ReportReview, RequestTools, ToolState
+from campaign import COMPARE, SALES
+
+
+class MessagesModel(BaseChatModel):
+    """Translate LangChain messages at the already authorized local proxy boundary."""
+
+    request_model: Callable[[str, list[dict], list[dict]], object]
+    decode_calls: Callable[[list], dict[str, tuple[str, dict]]]
+    definitions: dict[str, dict]
+
+    @property
+    def _llm_type(self) -> str:
+        return "local-messages-proxy"
+
+    def bind_tools(self, tools, *, tool_choice=None, **kwargs):
+        return self.bind(tool_definitions=[self.definitions[tool.name] for tool in tools], **kwargs)
+
+    def _generate(self, messages: list[BaseMessage], stop=None, run_manager=None, **kwargs: Any) -> ChatResult:
+        system = "\n".join(message.text for message in messages if isinstance(message, SystemMessage))
+        wire: list[dict] = []
+        for message in messages:
+            if isinstance(message, SystemMessage):
+                continue
+            if isinstance(message, ToolMessage):
+                result = {"type": "tool_result", "tool_use_id": message.tool_call_id,
+                          "content": message.content, "is_error": message.status == "error"}
+                if wire and wire[-1]["role"] == "user" and isinstance(wire[-1]["content"], list):
+                    wire[-1]["content"].append(result)
+                else:
+                    wire.append({"role": "user", "content": [result]})
+            elif isinstance(message, AIMessage):
+                wire.append({"role": "assistant", "content": message.additional_kwargs["wire_content"]})
+            elif isinstance(message, HumanMessage):
+                wire.append({"role": "user", "content": message.content})
+            else:
+                raise ModelError("代理收到不支持的消息类型。")
+        result = self.request_model(system, wire, kwargs.get("tool_definitions", []))
+        stop_reason, content = getattr(result, "stop_reason", None), getattr(result, "content", None)
+        if stop_reason not in ("end_turn", "tool_use") or not isinstance(content, list):
+            raise ModelError("模型未返回完整回复，本轮没有新的工具被执行。", True)
+        calls = self.decode_calls(content) if stop_reason == "tool_use" else {}
+        text = "\n".join(block.text for block in content if getattr(block, "type", None) == "text").strip()
+        message = AIMessage(content=text, additional_kwargs={"wire_content": content},
+                            tool_calls=[{"name": name, "id": call_id, "args": args}
+                                        for name, (call_id, args) in calls.items()])
+        return ChatResult(generations=[ChatGeneration(message=message)])
+
+
+@dataclass(frozen=True)
+class Ledger:
+    version: int = 0
+    value: ToolState = field(default_factory=ToolState)
+
+
+def latest_ledger(left: Ledger, right: Ledger) -> Ledger:
+    # ToolNode may commit both results from the independent lookup batch in one step.
+    return right if right.version >= left.version else left
+
+
+class ReActState(AgentState):
+    ledger: Annotated[Ledger, latest_ledger]
+    turn: int
+    reviews: int
+    rejected_scope: frozenset[str]
+    reply: Reply | None
+
+
+def _fallback(ledger: ToolState) -> Reply:
+    if ledger.latest is None:
+        raise IntentError("未取得可用于回答的证据。可以缩小查询范围，或用 /retry 重试。")
+    report = ledger.evidence[ledger.latest]
+    status = "partial" if report.status == "complete" else report.status
+    return Reply(status, "模型未完成报告。以下仅为实际查证的结果，未确认是否完整回答原问。\n" + report.render())
+
+
+def _available(ledger: ToolState) -> set[str]:
+    allowed = {PLAN, MONTHLY} | ledger.planned_tools
+    if ledger.window_id is None or ledger.scope_id is None:
+        allowed.discard(SALES)
+    if ledger.sales_id is None:
+        allowed.discard(COMPARE)
+    if ledger.latest is None or ledger.pending_report:
+        allowed.discard(FINISH)
+    else:
+        allowed.add(FINISH)
+    return allowed
+
+
+def run_react(
+    *,
+    question: str,
+    system: str,
+    initial_message: str,
+    request_model: Callable[[str, list[dict], list[dict]], object],
+    decode_calls: Callable[[list], dict[str, tuple[str, dict]]],
+    business_text: Callable[[str], bool],
+    review_report: Callable[[ReportDraft], ReportReview],
+    tools: RequestTools,
+    trace_tools: ToolTrace,
+    max_rounds: int,
+) -> Reply:
+    def error_message(call, message: str) -> ToolMessage:
+        return ToolMessage(json.dumps({"status": "not_executed", "reason": message}, ensure_ascii=False),
+                           name=call["name"], tool_call_id=call["id"], status="error")
+
+    def fallback(state: ReActState, ledger: ToolState) -> Reply:
+        if ledger.latest in state["rejected_scope"]:
+            return Reply("needs_input", "已查询的数据范围未通过报告核对，未用其他范围的数字作答。")
+        return _fallback(ledger)
+
+    @before_model(state_schema=ReActState, can_jump_to=["end"])
+    def budget(state: ReActState, runtime):
+        if state["reply"] is not None:
+            return {"jump_to": "end"}
+        if state["turn"] + state["reviews"] >= max_rounds:
+            return {"reply": fallback(state, state["ledger"].value), "jump_to": "end"}
+        return {"turn": state["turn"] + 1}
+
+    @wrap_model_call(state_schema=ReActState)
+    def stage(request, handler):
+        ledger = request.state["ledger"].value
+        allowed = _available(ledger)
+        offered = [tool for tool in request.tools if tool.name in allowed]
+        last = request.messages[-1]
+        if ledger.planned_tools and isinstance(last, ToolMessage) and last.name == PLAN and last.status != "error":
+            system = request.system_message.text if request.system_message else ""
+            request = request.override(system_message=SystemMessage(
+                system + "\n公开执行计划已展示，不需要用户确认。本轮请调用计划的第一批查证工具。"))
+        try:
+            return handler(request.override(tools=offered))
+        except (ModelError, IntentError):
+            if ledger.latest is None:
+                raise
+            return ModelResponse(result=[AIMessage(content="")])
+
+    # One worker per request serializes the independent lookups within their model round.
+    # Each successful call publishes a new ledger snapshot to the agent state.
+    revision = 0
+
+    @after_model(state_schema=ReActState, can_jump_to=["model", "end"])
+    def preflight(state: ReActState, runtime):
+        nonlocal revision
+        message = state["messages"][-1]
+        ledger = state["ledger"].value
+        if not message.tool_calls:
+            text = message.text.strip()
+            if not text:
+                if ledger.planned_tools and ledger.latest is None:
+                    return {"messages": [HumanMessage("计划已展示，无需确认，请继续执行查证。")], "jump_to": "model"}
+                return {"reply": fallback(state, ledger), "jump_to": "end"}
+            actuals = any(ch.isdecimal() for ch in text) and business_text(text)
+            used_tools = any(isinstance(item, ToolMessage) for item in state["messages"])
+            if not used_tools and not (business_text(question) or actuals):
+                return {"reply": Reply("complete", text), "jump_to": "end"}
+            return {"messages": [HumanMessage("先查证业务事实，再用报告工具提交已核验结果。")], "jump_to": "model"}
+
+        arguments = {call["name"]: call["args"] for call in message.tool_calls}
+        actions = {name: args for name, args in arguments.items() if name != PLAN}
+        tools.state = deepcopy(ledger)
+        revision = state["ledger"].version
+        try:
+            tools.prepare_batch(arguments)
+            if arguments.keys() - _available(ledger):
+                raise ValueError("本轮工具尚未开放；请先展示计划或取得所需证据。")
+        except ValueError as exc:
+            if actions:
+                trace_tools(state["turn"], actions, True)
+            feedback = [error_message(call, public_data_error(tools.data, exc)) for call in message.tool_calls]
+            return {"messages": feedback, "jump_to": "model"}
+        if actions:
+            trace_tools(state["turn"], actions, False)
+        return None
+
+    @wrap_tool_call(state_schema=ReActState)
+    def execute(request, _handler):
+        nonlocal revision
+        call = request.tool_call
+        update = {}
+        try:
+            result = tools.invoke(call["name"], call["args"])
+            if isinstance(result, ReportDraft):
+                state = request.state
+                if state["rejected_scope"].intersection(result.evidence):
+                    raise ValueError("报告引用了已判定不符合原问的数据；请按原范围重新取数。")
+                if state["turn"] + state["reviews"] >= max_rounds:
+                    update["reply"] = fallback(state, tools.state)
+                else:
+                    update["reviews"] = state["reviews"] + 1
+                    try:
+                        review = review_report(result)
+                    except ModelError:
+                        update["reply"] = fallback(state, tools.state)
+                    else:
+                        if review.approved and review.scope_matches:
+                            update["reply"] = result.reply
+                        else:
+                            if not review.scope_matches:
+                                update["rejected_scope"] = state["rejected_scope"].union(result.evidence)
+                            if update["reviews"] >= 2:
+                                update["reply"] = fallback({**state, **update}, tools.state)
+                            else:
+                                raise ValueError(review.issue or "报告未通过范围或证据审核，请修正后再提交。")
+                result = {"status": "report_reviewed" if update.get("reply") == result.reply else "report_not_published"}
+            message = ToolMessage(json.dumps(result, ensure_ascii=False), name=call["name"], tool_call_id=call["id"])
+        except (IntentError, ValueError) as exc:
+            message = error_message(call, public_data_error(tools.data, exc))
+        revision += 1
+        update.update(messages=[message], ledger=Ledger(revision, deepcopy(tools.state)))
+        return Command(update=update)
+
+    model = MessagesModel(request_model=request_model, decode_calls=decode_calls,
+                          definitions={item["name"]: item for item in tools.definitions()})
+    agent = create_agent(model, tools=list(tools.tools.values()), system_prompt=system,
+                         middleware=[budget, stage, preflight, execute], state_schema=ReActState)
+    with tracing_context(enabled=False):
+        result = agent.invoke({"messages": [HumanMessage(initial_message)], "ledger": Ledger(), "turn": 0,
+                               "reviews": 0, "rejected_scope": frozenset(), "reply": None},
+                              config={"max_concurrency": 1, "recursion_limit": max_rounds * 4 + 4})
+    return result.get("reply") or fallback(result, result["ledger"].value)

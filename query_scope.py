@@ -1,5 +1,7 @@
 """Machine query values; this module never reads an utterance."""
 
+NEEDS_BASELINE = "needs_baseline"
+
 
 def is_month(value: str) -> bool:
     return (len(value) == 7 and value[4] == "-" and value.isascii()
@@ -8,7 +10,7 @@ def is_month(value: str) -> bool:
 
 
 def is_comparison(value: str) -> bool:
-    return value in ("none", "yoy", "mom") or is_month(value)
+    return value in ("none", "yoy", "mom", NEEDS_BASELINE) or is_month(value)
 
 
 def baseline(value: str, current: str) -> str:

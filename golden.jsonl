@@ -10,7 +10,7 @@
 {"question":"我们怎么算铺货率？","intent":{"kind":"definition","term":"铺货率"},"status":"insufficient_data","contains":["没找到这个定义"]}
 {"question":"某个新品卖得怎么样？","intent":{"kind":"actuals"},"status":"needs_input","contains":["请提供商品名称或 SKU"]}
 {"question":"晨光拿铁卖得怎么样？","intent":{"kind":"actuals","product":"晨光拿铁"},"status":"needs_input","contains":["哪个完整自然月"]}
-{"question":"晨光拿铁上月卖得怎么样？","intent":{"kind":"actuals","product":"晨光拿铁","period":"2026-06"},"status":"needs_input","contains":["净销量 16 件","160.00 元","去年同期、上月"]}
+{"question":"晨光拿铁上月卖得怎么样？","intent":{"kind":"actuals","product":"晨光拿铁","period":"2026-06"},"status":"complete","contains":["净销量 16 件","160.00 元"],"excludes":["需要和去年同期"]}
 {"question":"晨光 2026-06 和去年同期比","intent":{"kind":"actuals","product":"晨光","period":"2026-06","comparison":"yoy"},"status":"complete","contains":["2025-06","增长6 件","+60.00%"]}
 {"question":"华东 A01 2026年6月环比怎么样？","intent":{"kind":"actuals","product":"A01","period":"2026-06","comparison":"mom","region":"华东"},"status":"complete","contains":["净销量 12 件","净销量持平"]}
 {"question":"春日特饮 2026-06 净销量多少？","intent":{"kind":"actuals","product":"春日特饮","period":"2026-06","metrics":["净销量"]},"status":"needs_input","contains":["同名商品","S01、S02"]}

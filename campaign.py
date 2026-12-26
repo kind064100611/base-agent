@@ -1,4 +1,4 @@
-"""Typed inputs and display for the activity tools, before any fact lookup."""
+"""Validate campaign date references and display offline plans."""
 from dataclasses import dataclass
 import re
 
@@ -6,12 +6,11 @@ WINDOW = "get_campaign_window"
 PRODUCTS = "get_delivery_products"
 SALES = "query_delivery_sales"
 COMPARE = "compare_campaign_delivery"
-REQUIRED_TOOLS = frozenset({WINDOW, PRODUCTS, SALES})
-
+CAMPAIGN_TOOLS = frozenset({WINDOW, PRODUCTS, SALES, COMPARE})
 _YEAR_MENTION = re.compile(r"(?<![0-9])([0-9]{4})\s*年|今年|前年|去年(?!同期)")
 
 
-def _span(value: object, question: str) -> str:
+def activity_reference(value: str, question: str) -> str:
     if not isinstance(value, str) or not value.strip() or value not in question:
         raise ValueError("活动、年份和商品条件必须对应问题原话。")
     return value.strip()
@@ -29,12 +28,22 @@ def _year(text: str, now: int, *, current: int | None = None) -> int:
     raise ValueError("只支持明确的活动年份，例如 2025 年、去年，或按去年同一活动做同比。")
 
 
-def _labels(value: object) -> tuple[str, ...] | None:
-    if value is None:
-        return None
-    if not isinstance(value, list) or not value or any(not isinstance(item, str) or not item.strip() for item in value):
-        raise ValueError("无法确认活动计划里的商品或指标。")
-    return tuple(dict.fromkeys(value))
+def campaign_years(question: str, now: int, year_ref: str | None, comparison_ref: str | None) -> tuple[int, int | None]:
+    base_text = activity_reference(comparison_ref, question) if comparison_ref else None
+    if base_text is None and re.search(r"(?<!不)同比|(?:和|跟|比|较)\s*(?:去年|前年|[0-9]{4}\s*年)", question):
+        if not re.search(r"不(?:做|用|看)?(?:比较|对比|同比)", question):
+            raise ValueError("原话要求比较，请保留比较年份或同比表达。")
+    primary_text = question.replace(base_text, "", 1) if base_text else question
+    years = {_year(match[0], now) for match in _YEAR_MENTION.finditer(primary_text)}
+    if year_ref is not None:
+        years.add(_year(activity_reference(year_ref, primary_text), now))
+    if len(years) > 1:
+        raise ValueError("活动主期年份不明确，请指定要查哪一年的活动。")
+    year = next(iter(years), now)
+    base = _year(base_text, now, current=year) if base_text else None
+    if base is not None and not 1 <= base < year:
+        raise ValueError("活动比较年份必须早于本期。")
+    return year, base
 
 
 @dataclass(frozen=True)
@@ -44,31 +53,6 @@ class CampaignPlan:
     products: tuple[str, ...] | None = None
     metrics: tuple[str, ...] | None = None
     comparison_year: int | None = None
-
-    @classmethod
-    def parse(cls, calls: dict[str, dict], question: str, now: int) -> "CampaignPlan":
-        fields = {WINDOW: {"event", "year_ref"}, PRODUCTS: {"products"}, SALES: {"metrics"}, COMPARE: {"year_ref"}}
-        if (not REQUIRED_TOOLS <= calls.keys() <= fields.keys()
-                or any(params.keys() - fields[name] for name, params in calls.items())):
-            raise ValueError("活动计划须包含查日历、查外卖商品和查日销售三项工具，且不能混用月报条件。")
-        window = calls[WINDOW]
-        event = _span(window.get("event"), question)
-        products = _labels(calls[PRODUCTS].get("products"))
-        if products:
-            products = tuple(_span(label, question) for label in products)
-        metrics = _labels(calls[SALES].get("metrics"))
-        base_text = _span(calls[COMPARE].get("year_ref"), question) if COMPARE in calls else None
-        primary_text = question.replace(base_text, "", 1) if base_text else question
-        years = {_year(match[0], now) for match in _YEAR_MENTION.finditer(primary_text)}
-        if window.get("year_ref") is not None:
-            years.add(_year(_span(window["year_ref"], primary_text), now))
-        if len(years) > 1:
-            raise ValueError("活动主期年份不明确，请指定要查哪一年的活动。")
-        year = next(iter(years), now)
-        base = _year(base_text, now, current=year) if base_text else None
-        if base is not None and not 1 <= base < year:
-            raise ValueError("活动比较年份必须早于本期。")
-        return cls(event, year, products, metrics, base)
 
     def render(self) -> str:
         products = "、".join(self.products) if self.products else "外卖目录内全部商品"

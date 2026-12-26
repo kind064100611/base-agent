@@ -7,7 +7,7 @@ import os
 from pathlib import Path
 from shutil import copytree
 from tempfile import TemporaryDirectory
-from threading import Thread
+from threading import Thread, get_ident
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
@@ -15,9 +15,10 @@ from unittest.mock import Mock, patch
 import anthropic
 
 from agent import Agent, Intent, ModelError, Reply
+from agent_tools import FINISH, PLAN, ReportReview, RequestTools
 from campaign import COMPARE, PRODUCTS, SALES, WINDOW, CampaignPlan
 from data import DEFAULT_DATA, DemoData
-from gateway import FINISH, MAX_ROUNDS, Gateway
+from gateway import MAX_ROUNDS, Gateway
 from main import command, main
 
 CASES = [json.loads(line) for line in Path(__file__).with_name("golden.jsonl").read_text(encoding="utf-8").splitlines()]
@@ -27,8 +28,8 @@ def stub_model():
     """Test business execution without involving the Messages protocol."""
     model = Mock()
 
-    def run(question, previous, execute):
-        report = execute(model.interpret(question, previous)).report
+    def run(question, previous, execute, *, data, trace_tools, show_model_plan):
+        report = execute(model.interpret(question, previous))
         return Reply(report.status, report.render())
 
     model.run.side_effect = run
@@ -42,8 +43,26 @@ def tool_message(*calls):
     ])
 
 
-def finish(*ids):
-    return tool_message((FINISH, {"evidence_ids": list(ids)}))
+NARRATIVE = "以下是此次查询的结果和依据。"
+
+
+def finish(*ids, narrative=NARRATIVE):
+    return tool_message((FINISH, {"evidence_ids": list(ids), "narrative": narrative}))
+
+
+class FixtureGateway(Gateway):
+    """Use a fixed reviewer in tests of other agent-loop branches."""
+
+    def _review_report(self, question, today, draft, deadline):
+        return ReportReview(approved=True, scope_matches=True, issue="")
+
+
+def plan_call():
+    return PLAN, {"delivery_ref": "外卖", "steps": [
+        {"tools": [WINDOW, PRODUCTS], "action": "先对齐日期和外卖范围。"},
+        {"tools": [SALES], "action": "按核对过的范围查实绩。"},
+        {"tools": [FINISH], "action": "附上口径并报告结果。"},
+    ]}
 
 
 def text_message(text):
@@ -106,86 +125,257 @@ class DemoCLITest(unittest.TestCase):
             main()
 
         text = output.getvalue()
-        self.assertIn("[insufficient_data]\n立秋第一杯奶茶：", text)
-        self.assertIn("日级销售", text)
+        self.assertIn("[complete]\n全部商品｜立秋第一杯奶茶｜2026-08-07 至 2026-08-09｜全渠道", text)
+        self.assertIn("data/daily_sales/2026-08-09.csv", text)
         self.assertIn("[complete]\n净销量：", text)
         self.assertEqual(model.interpret.call_count, 2)
 
 
 class CampaignDeliveryTests(unittest.TestCase):
-    def test_natural_language_displays_plan_before_running_without_confirmation(self):
+    def test_natural_language_shows_model_plan_then_actual_tools_before_execution(self):
         data = DemoData()
         self.addCleanup(data.db.close)
         question = "秋奶活动期间，外卖卖了多少？"
         client = Mock()
         send = client.with_options.return_value.messages.create
-        send.side_effect = [tool_message((SALES, {}), (WINDOW, {"event": "秋奶"}), (PRODUCTS, {})), finish("e1")]
-        gateway = Gateway("test-model", client, catalog=data.intent_catalog(), today=lambda: date(2026, 12, 24))
+        gateway = FixtureGateway("test-model", client, catalog=data.intent_catalog(), today=lambda: date(2026, 12, 24))
         output = StringIO()
-        read_window = data.campaign_window
+        read_window, read_products = data.campaign_window, data.delivery_products
+        cli_thread = get_ident()
+        workers = set()
+
+        def check_first_round():
+            workers.add(get_ident())
+            text = output.getvalue()
+            plan = "[执行计划]\n1. 先对齐日期和外卖范围。\n2. 按核对过的范围查实绩。\n3. 附上口径并报告结果。"
+            self.assertIn(plan + "\n[模型第 2 轮] 2 个工具请求", text)
+            self.assertIn(f"  {PRODUCTS} {{}}", text)
+            self.assertIn(f'  {WINDOW} {{"event": "秋奶"}}', text)
+            self.assertNotIn(SALES, text)
+            self.assertNotIn(FINISH, text)
 
         def checked_window(event, year):
-            self.assertIn("执行计划（自动执行）", output.getvalue())
-            self.assertIn(f"3. [{SALES}] 读取活动期间的外卖日销售 CSV", output.getvalue())
-            self.assertNotIn("42 件", output.getvalue())
+            check_first_round()
             return read_window(event, year)
 
+        def checked_products():
+            check_first_round()
+            return read_products()
+
+        def respond(**request):
+            messages = request["messages"]
+            offered = {tool["name"] for tool in request["tools"]}
+            if send.call_count == 1:
+                self.assertEqual(json.loads(messages[0]["content"])["question"], question)
+                self.assertEqual(offered, {PLAN, "query_demo_data"})
+                return tool_message(plan_call())
+            calls, feedback = messages[-2]["content"], messages[-1]["content"]
+            self.assertEqual({item["tool_use_id"] for item in feedback}, {call.id for call in calls})
+            self.assertFalse(any(item["is_error"] for item in feedback))
+            if send.call_count == 2:
+                window.assert_not_called()
+                products.assert_not_called()
+                acknowledgement = json.loads(feedback[0]["content"])
+                self.assertEqual(acknowledgement["status"], "plan_displayed")
+                self.assertEqual(acknowledgement["steps"], plan_call()[1]["steps"])
+                self.assertTrue({WINDOW, PRODUCTS} <= offered)
+                self.assertNotIn(SALES, offered)
+                product_tool = next(tool for tool in request["tools"] if tool["name"] == PRODUCTS)
+                self.assertNotIn("window_id", product_tool["input_schema"]["properties"])
+                return tool_message((PRODUCTS, {}), (WINDOW, {"event": "秋奶"}))
+            if send.call_count == 3:
+                observed = {item["tool_use_id"]: json.loads(item["content"]) for item in feedback}
+                products_result, window_result = (observed[call.id] for call in calls)
+                self.assertEqual(products_result["skus"], ["MT01", "MT02"])
+                self.assertEqual(window_result["start_date"], "2026-08-07")
+                sales_tool = next(tool for tool in request["tools"] if tool["name"] == SALES)
+                self.assertEqual(sales_tool["input_schema"]["required"], ["window_id", "scope_id"])
+                self.assertNotIn("start_date", sales_tool["input_schema"]["properties"])
+                return tool_message((SALES, {"window_id": window_result["window_id"],
+                                             "scope_id": products_result["scope_id"]}))
+            observed = json.loads(feedback[0]["content"])
+            self.assertIn("42 件", "".join(observed["report"]["facts"]))
+            return finish(observed["evidence_id"])
+
+        send.side_effect = respond
         with (patch("sys.argv", ["main.py", "--model", "test-model"]),
               patch("main.Gateway", return_value=gateway), patch("main.DemoData", return_value=data),
               patch.object(data, "campaign_window", side_effect=checked_window) as window,
+              patch.object(data, "delivery_products", side_effect=checked_products) as products,
               patch.object(data, "sales_for") as monthly,
               patch("builtins.input", side_effect=[question, "/quit"]), redirect_stdout(output)):
             main()
         window.assert_called_once_with("立秋第一杯奶茶", 2026)
+        products.assert_called_once_with()
         monthly.assert_not_called()
-        messages = send.call_args.kwargs["messages"]
-        self.assertEqual(json.loads(messages[0]["content"])["question"], question)
-        self.assertEqual([message["role"] for message in messages], ["user", "assistant", "user"])
-        results = messages[-1]["content"]
-        self.assertEqual([result["tool_use_id"] for result in results], [call.id for call in messages[1]["content"]])
-        sales, calendar, products = [json.loads(result["content"]) for result in results]
-        self.assertEqual(sales["evidence_id"], "e1")
-        self.assertIn("42 件", sales["values"])
-        self.assertEqual(calendar["start_date"], "2026-08-07")
-        self.assertEqual(products["skus"], ["MT01", "MT02"])
-        self.assertIn("[complete]\n立秋第一杯奶茶｜外卖｜2026-08-07 至 2026-08-09", output.getvalue())
+        self.assertNotIn(cli_thread, workers)
+        self.assertEqual(send.call_count, 4)
+        self.assertIn(f"[模型第 3 轮] 1 个工具请求\n  {SALES}", output.getvalue())
+        self.assertIn(f'[模型第 4 轮] 1 个工具请求\n  {FINISH} {{"evidence_ids": ["e1"], "narrative": "{NARRATIVE}"}}', output.getvalue())
+        self.assertIn("[工具汇总] 3 轮提交工具，共 4 个请求。", output.getvalue())
+        self.assertNotIn("执行计划（自动执行）", output.getvalue())
+        self.assertIn(f"[complete]\n{NARRATIVE}", output.getvalue())
+        self.assertIn("立秋第一杯奶茶｜外卖｜2026-08-07 至 2026-08-09", output.getvalue())
         self.assertIn("净销量 42 件；净销售额 1,060.00 元", output.getvalue())
-        self.assertIn("data/delivery_sales/2026-08-09.csv", output.getvalue())
+        self.assertIn("data/daily_sales/2026-08-09.csv", output.getvalue())
 
-    def test_partial_model_plan_is_completed_before_any_asset_lookup(self):
+    def test_delivery_question_does_not_narrow_the_next_product_question(self):
         data = DemoData()
         self.addCleanup(data.db.close)
+        first = "秋奶活动期间，外卖卖了多少？"
+        second = "秋奶活动期间，晨光销售如何?"
         client = Mock()
         send = client.with_options.return_value.messages.create
-        agent = Agent(Gateway("test-model", client, today=lambda: date(2026, 12, 24)), data)
-        agent.on_plan = Mock()
-        first = tool_message((WINDOW, {"event": "秋奶"}))
-        second = tool_message((WINDOW, {"event": "秋奶"}), (PRODUCTS, {"products": ["芋泥奶茶"]}),
-                              (SALES, {"metrics": ["净销量"]}))
-        with patch.object(data, "campaign_window", wraps=data.campaign_window) as window:
-            def next_plan(**request):
-                if send.call_count < 3:
-                    window.assert_not_called()
-                    agent.on_plan.assert_not_called()
-                if send.call_count == 1:
-                    return first
-                if send.call_count == 2:
-                    failed = request["messages"][-1]["content"][0]
-                    self.assertEqual(failed["tool_use_id"], first.content[0].id)
-                    self.assertTrue(failed["is_error"])
-                    self.assertEqual(json.loads(failed["content"])["status"], "not_executed")
-                    return second
-                window.assert_called_once()
-                return finish("e1")
+        agent = Agent(FixtureGateway("test-model", client, catalog=data.intent_catalog(), today=lambda: date(2026, 12, 24)), data)
+        agent.on_model_plan = Mock()
 
-            send.side_effect = next_plan
-            reply = agent.ask("秋奶活动期间，外卖的芋泥奶茶净销量多少？")
-            window.assert_called_once()
-        agent.on_plan.assert_called_once()
-        self.assertEqual(send.call_count, 3)
+        def respond(**request):
+            messages = request["messages"]
+            payload = json.loads(messages[0]["content"])
+            if payload["question"] == first:
+                if len(messages) == 1:
+                    return tool_message(plan_call())
+                if len(messages) == 3:
+                    return tool_message((WINDOW, {"event": "秋奶"}), (PRODUCTS, {}))
+                if len(messages) == 5:
+                    observations = [json.loads(item["content"]) for item in messages[-1]["content"]]
+                    window = next(result["window_id"] for result in observations if "window_id" in result)
+                    products = next(result["scope_id"] for result in observations if "scope_id" in result)
+                    return tool_message((SALES, {"window_id": window, "scope_id": products}))
+                return finish("e1")
+            self.assertEqual(payload["question"], second)
+            self.assertIsNone(payload["previous"])
+            if len(messages) == 1:
+                # Even if the model repeats the first question's route, its channel quote is not in this question.
+                return tool_message(plan_call())
+            if len(messages) == 3:
+                rejected = messages[-1]["content"]
+                self.assertTrue(all(item["is_error"] for item in rejected))
+                self.assertIn("本轮明确的渠道依据", rejected[0]["content"])
+                return tool_message(("query_demo_data", {"kind": "actuals", "event": "秋奶", "product": "晨光"}))
+            return finish("e1")
+
+        send.side_effect = respond
+        with (patch.object(data, "campaign_window", wraps=data.campaign_window) as window,
+              patch.object(data, "delivery_products", wraps=data.delivery_products) as products,
+              patch.object(data, "delivery_sales", wraps=data.delivery_sales) as delivery,
+              patch.object(data, "sales_for", wraps=data.sales_for) as monthly):
+            first_reply = agent.ask(first)
+            second_reply = agent.ask(second)
+        self.assertEqual(first_reply.status, "complete", first_reply.text)
+        self.assertIn("净销量 42 件", first_reply.text)
+        self.assertEqual(second_reply.status, "complete", second_reply.text)
+        self.assertIn("晨光拿铁（A01）｜立秋第一杯奶茶｜2026-08-07 至 2026-08-09｜全渠道", second_reply.text)
+        self.assertIn("净销量 15 件", second_reply.text)
+        self.assertNotIn("不在外卖商品目录", second_reply.text)
+        agent.on_model_plan.assert_called_once()
+        self.assertEqual(window.call_count, 2)  # Both questions use the calendar; only the first uses delivery data.
+        products.assert_called_once()
+        delivery.assert_called_once()
+        monthly.assert_not_called()
+
+    @unittest.skipUnless(os.environ.get("BASE_AGENT_LIVE_EVAL") == "1", "requires explicit opt-in to model usage")
+    def test_live_consecutive_questions_preserve_channel_scope(self):
+        data = DemoData()
+        self.addCleanup(data.db.close)
+        gateway = Gateway(os.environ["BASE_AGENT_MODEL"], catalog=data.intent_catalog(), today=lambda: date(2026, 12, 25))
+        self.addCleanup(gateway.client.close)
+        agent = Agent(gateway, data)
+        executed = set()
+
+        def trace(turn, calls, rejected):
+            if not rejected:
+                executed.update(calls)
+
+        agent.on_tool_round = trace
+        first = agent.ask("秋奶活动期间，外卖卖了多少？")
+        self.assertEqual(first.status, "complete", first.text)
+        self.assertIn("净销量 42 件", first.text)
+        self.assertIn(SALES, executed)
+        executed.clear()
+        second = agent.ask("秋奶活动期间，晨光销售如何?")
+        self.assertEqual(second.status, "complete", second.text)
+        self.assertIn("晨光拿铁（A01）｜立秋第一杯奶茶｜2026-08-07 至 2026-08-09｜全渠道", second.text)
+        self.assertIn("净销量 15 件", second.text)
+        self.assertTrue({PRODUCTS, SALES, COMPARE}.isdisjoint(executed), executed)
+
+    def test_uncovered_tool_or_invalid_plan_does_not_start_lookup(self):
+        data = DemoData()
+        self.addCleanup(data.db.close)
+        shown = Mock()
+        t = RequestTools("秋奶活动期间，外卖卖了多少？", 2026, data, Mock(), shown)
+        window = {"event": "秋奶"}
+        with patch.object(data, "campaign_window") as read_window:
+            with self.assertRaisesRegex(ValueError, "单独一轮"):
+                t.prepare_batch({WINDOW: window})
+            bad_plan = plan_call()[1]
+            bad_plan["steps"][0]["action"] = "无效\x1b[31m动作"
+            with self.assertRaises(ValueError):
+                t.invoke(PLAN, bad_plan)
+            read_window.assert_not_called()
+        shown.assert_not_called()
+
+    def test_scope_handles_are_request_local_and_repeated_sales_are_not_executed_twice(self):
+        data = DemoData()
+        self.addCleanup(data.db.close)
+        question = "秋奶活动期间，外卖的芋泥奶茶净销量多少？"
+        tools = RequestTools(question, 2026, data, Mock())
+        self.assertEqual([tool.name for tool in tools.tools.values()], [tool.func.__name__ for tool in tools.tools.values()])
+        self.assertNotIn("_record", tools.tools)
+        scope = tools.invoke(PRODUCTS, {"products": ["芋泥奶茶"]})
+        self.assertIsNone(tools.state.window_id)
+        other = RequestTools(question, 2026, data, Mock())
+        with patch.object(data, "delivery_sales", wraps=data.delivery_sales) as daily:
+            with self.assertRaisesRegex(ValueError, "句柄"):
+                tools.invoke(SALES, {"window_id": "invented", "scope_id": scope["scope_id"]})
+            window = tools.invoke(WINDOW, {"event": "秋奶"})
+            with self.assertRaisesRegex(ValueError, "句柄"):
+                tools.invoke(SALES, {"window_id": window["window_id"], "scope_id": "invented"})
+            params = {"window_id": window["window_id"], "scope_id": scope["scope_id"], "metrics": ["净销量"]}
+            with self.assertRaisesRegex(ValueError, "句柄"):
+                other.invoke(SALES, params)
+            daily.assert_not_called()
+            first = tools.invoke(SALES, params)
+            self.assertEqual(tools.invoke(SALES, params), first)
+            daily.assert_called_once()
+        reply = tools.invoke(FINISH, {"evidence_ids": [first["evidence_id"]], "narrative": NARRATIVE}).reply
         self.assertEqual(reply.status, "complete", reply.text)
         self.assertIn("净销量 13 件", reply.text)
         self.assertNotIn("净销售额", reply.text)
+
+    def test_replacing_product_scope_invalidates_its_old_observation(self):
+        data = DemoData()
+        self.addCleanup(data.db.close)
+        question = "秋奶活动的芋泥奶茶和经典红茶奶茶外卖各卖了多少？"
+        t = RequestTools(question, 2026, data, Mock())
+        window = t.invoke(WINDOW, {"event": "秋奶"})
+        params = {"window_id": window["window_id"]}
+        first = t.invoke(PRODUCTS, {"products": ["芋泥奶茶"]})
+        old = t.invoke(SALES, {**params, "scope_id": first["scope_id"]})
+        other = t.invoke(PRODUCTS, {"products": ["经典红茶奶茶"]})
+        with self.assertRaisesRegex(ValueError, "句柄"):
+            t.invoke(SALES, {**params, "scope_id": first["scope_id"]})
+        current = t.invoke(SALES, {**params, "scope_id": other["scope_id"]})
+        with self.assertRaisesRegex(ValueError, "证据 ID"):
+            t.invoke(FINISH, {"evidence_ids": [old["evidence_id"], current["evidence_id"]], "narrative": NARRATIVE})
+
+    def test_changing_window_keeps_product_scope_but_invalidates_old_sales(self):
+        data = DemoData()
+        self.addCleanup(data.db.close)
+        data.event_names["另一活动"] = "另一活动"
+        tools = RequestTools("秋奶和另一活动的外卖卖了多少？", 2026, data, Mock())
+        with patch.object(data, "campaign_window", side_effect=[(date(2026, 8, 7),) * 2, (date(2026, 8, 8),) * 2]):
+            first = tools.invoke(WINDOW, {"event": "秋奶"})
+            products = tools.invoke(PRODUCTS, {})
+            args = {"window_id": first["window_id"], "scope_id": products["scope_id"]}
+            old = tools.invoke(SALES, args)
+            other = tools.invoke(WINDOW, {"event": "另一活动"})
+            with self.assertRaisesRegex(ValueError, "两个句柄"):
+                tools.invoke(SALES, args)
+            fresh = tools.invoke(SALES, {**args, "window_id": other["window_id"]})
+        self.assertIn("净销量 15 件", "".join(fresh["report"]["facts"]))
+        with self.assertRaisesRegex(ValueError, "证据 ID"):
+            tools.invoke(FINISH, {"evidence_ids": [old["evidence_id"], fresh["evidence_id"]], "narrative": NARRATIVE})
 
     def test_summary_uses_registered_window_and_delivery_catalog(self):
         with TemporaryDirectory() as directory:
@@ -206,20 +396,23 @@ class CampaignDeliveryTests(unittest.TestCase):
             self.assertEqual(absent.status, "insufficient_data")
             self.assertNotIn("净销量", absent.text)
 
-    def test_present_empty_day_counts_as_zero_but_missing_file_blocks_total(self):
+    def test_incomplete_daily_partition_and_missing_file_both_block_total(self):
         with TemporaryDirectory() as directory:
             root = Path(directory) / "data"
             copytree(DEFAULT_DATA, root)
             data = DemoData(root)
             self.addCleanup(data.db.close)
             agent = Agent(None, data)
-            daily = root / "delivery_sales" / "2026-08-09.csv"
-            daily.write_text("sku,units,cents\n", encoding="utf-8")
-            self.assertIn("净销量 35 件", command(agent, "/campaign 秋奶 2026").text)
+            daily = root / "daily_sales" / "2026-08-09.csv"
+            daily.write_text("sku,channel,units,cents\n", encoding="utf-8")
+            incomplete = command(agent, "/campaign 秋奶 2026")
+            self.assertEqual(incomplete.status, "insufficient_data")
+            self.assertIn("不能按零处理", incomplete.text)
+            self.assertNotIn("净销量", incomplete.text)
             daily.unlink()
             blocked = command(agent, "/campaign 秋奶 2026")
             self.assertEqual(blocked.status, "insufficient_data")
-            self.assertIn("缺少 data/delivery_sales/2026-08-09.csv", blocked.text)
+            self.assertIn("缺少 data/daily_sales/2026-08-09.csv", blocked.text)
             self.assertNotIn("净销量", blocked.text)
 
     def test_invalid_tools_or_year_conflict_do_not_run(self):
@@ -227,27 +420,61 @@ class CampaignDeliveryTests(unittest.TestCase):
         self.addCleanup(data.db.close)
         client = Mock()
         send = client.with_options.return_value.messages.create
-        agent = Agent(Gateway("test-model", client, today=lambda: date(2026, 12, 24)), data)
-        agent.on_plan = Mock()
+        agent = Agent(FixtureGateway("test-model", client, today=lambda: date(2026, 12, 24)), data)
+        agent.on_tool_round = Mock()
         window = (WINDOW, {"event": "秋奶"})
-        products, sales = (PRODUCTS, {}), (SALES, {})
-        cases = ((window, products), (window, products, sales, sales),
-                 (window, products, sales, ("query_demo_data", {"kind": "actuals"})),
-                 (window, (PRODUCTS, {"products": []}), sales),
-                 ((WINDOW, {"event": "秋奶", "year_ref": "今年"}), products, sales))
-        with patch.object(data, "campaign_window") as calendar:
+        guess = (SALES, {"window_id": "invented", "scope_id": "invented"})
+        plan = plan_call()
+        cases = ((window, (PRODUCTS, {"window_id": "invented"})),
+                 (guess,), (window, (PRODUCTS, {}), guess),
+                 (window, (PRODUCTS, {"products": []})),
+                 ((WINDOW, {"event": "秋奶", "year_ref": "今年"}),))
+        question = "2025 年秋奶活动期间，外卖卖了多少？"
+        abort = tool_message(("unknown", {}))
+        agent.on_model_plan = Mock()
+        with (patch.object(data, "campaign_window") as calendar,
+              patch.object(data, "delivery_products") as products,
+              patch.object(data, "delivery_sales") as sales):
+            mixed = tool_message(plan, window, (PRODUCTS, {}))
+            send.side_effect = [mixed, abort]
+            self.assertEqual(agent.ask(question).status, "needs_input")
+            feedback = send.call_args.kwargs["messages"][-1]["content"]
+            self.assertEqual({item["tool_use_id"] for item in feedback}, {call.id for call in mixed.content})
+            self.assertTrue(all(item["is_error"] for item in feedback))
+            agent.on_model_plan.assert_not_called()
             for calls in cases:
                 with self.subTest(calls=calls):
-                    send.return_value = tool_message(*calls)
-                    result = agent.ask("2025 年秋奶活动期间，外卖卖了多少？")
+                    send.side_effect = [tool_message(plan), tool_message(*calls), abort]
+                    result = agent.ask(question)
                     self.assertEqual(result.status, "needs_input", result.text)
-            agent.on_plan.assert_not_called()
+            self.assertTrue(agent.on_tool_round.call_args_list[0].args[2])
             calendar.assert_not_called()
-        send.side_effect = [tool_message(window, products, sales), finish("e1")]
+            products.assert_not_called()
+            sales.assert_not_called()
+        # A successful product lookup in the same batch must not erase a real calendar failure.
+        send.side_effect = [tool_message(plan), tool_message(window, (PRODUCTS, {})), finish("e1")]
         missing = agent.ask("2025 年秋奶活动期间，外卖卖了多少？")
         self.assertEqual(missing.status, "insufficient_data")
         self.assertIn("未登记 2025 年", missing.text)
         self.assertNotIn("42 件", missing.text)
+
+    def test_tool_errors_report_relative_data_paths(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory) / "data"
+            copytree(DEFAULT_DATA, root)
+            (root / "campaign_windows.csv").write_text("wrong_header\n", encoding="utf-8")
+            data = DemoData(root)
+            self.addCleanup(data.db.close)
+            client = Mock()
+            send = client.with_options.return_value.messages.create
+            send.side_effect = [tool_message(plan_call()), tool_message((WINDOW, {"event": "秋奶"})),
+                                tool_message(("unknown", {}))]
+            agent = Agent(FixtureGateway("test-model", client), data)
+            self.assertEqual(agent.ask("秋奶外卖卖了多少？").status, "needs_input")
+            outcome = send.call_args.kwargs["messages"][-1]["content"][0]
+            self.assertTrue(outcome["is_error"])
+            self.assertIn("data/campaign_windows.csv", outcome["content"])
+            self.assertNotIn(directory, outcome["content"])
 
     def test_requested_product_and_comparison_are_separate_tool_steps(self):
         with TemporaryDirectory() as directory:
@@ -256,24 +483,36 @@ class CampaignDeliveryTests(unittest.TestCase):
             calendar = root / "campaign_windows.csv"
             with calendar.open("a", encoding="utf-8") as handle:
                 handle.write("立秋第一杯奶茶,2025,2025-08-07,2025-08-07\n")
-            (root / "delivery_sales" / "2025-08-07.csv").write_text("sku,units,cents\nMT01,99,9900\nMT02,10,28000\n",
-                                                                   encoding="utf-8")
             data = DemoData(root)
+            rows = ["sku,channel,units,cents"]
+            for sku, product in data.products.items():
+                if product.launch_month <= "2025-08":
+                    units, cents = {"MT01": (99, 9900), "MT02": (10, 28000)}.get(sku, (0, 0))
+                    rows.extend([f"{sku},store,0,0", f"{sku},delivery,{units},{cents}"])
+            (root / "daily_sales" / "2025-08-07.csv").write_text("\n".join(rows) + "\n", encoding="utf-8")
             self.addCleanup(data.db.close)
-            agent = Agent(None, data)
-            agent.on_plan = Mock()
-            question = "今年秋奶外卖的芋泥奶茶净销量多少，和去年比？"
-            plan = CampaignPlan.parse({WINDOW: {"event": "秋奶", "year_ref": "今年"},
-                                       PRODUCTS: {"products": ["芋泥奶茶"]}, SALES: {"metrics": ["净销量"]},
-                                       COMPARE: {"year_ref": "去年"}}, question, 2026)
+            question = "2026 年秋奶外卖的芋泥奶茶净销量多少，和 2025 年比？"
+            t = RequestTools(question, 2026, data, Mock())
+            w = t.invoke(WINDOW, {"event": "秋奶", "year_ref": "2026 年", "comparison_ref": "2025 年"})
+            scope = t.invoke(PRODUCTS, {"products": ["芋泥奶茶"]})
             with patch.object(data, "delivery_sales", wraps=data.delivery_sales) as daily:
-                result = agent.submit_campaign(plan)
+                current = t.invoke(SALES, {"window_id": w["window_id"], "scope_id": scope["scope_id"],
+                                           "metrics": ["净销量"]})
+                self.assertEqual(current["status"], "partial")
+                with self.assertRaisesRegex(ValueError, "对比尚未执行"):
+                    t.invoke(FINISH, {"evidence_ids": [current["evidence_id"]], "narrative": NARRATIVE})
+                compared = t.invoke(COMPARE, {"sales_id": current["sales_id"]})
+                with self.assertRaisesRegex(ValueError, "证据 ID"):
+                    t.invoke(FINISH, {"evidence_ids": [current["evidence_id"], compared["evidence_id"]], "narrative": NARRATIVE})
+            result = t.invoke(FINISH, {"evidence_ids": [compared["evidence_id"]], "narrative": NARRATIVE}).reply
             self.assertEqual(result.status, "complete", result.text)
             self.assertIn("净销量 13 件", result.text)
             self.assertIn("基期 2025-08-07 至 2025-08-07（含首尾）：净销量 10 件", result.text)
             self.assertNotIn("净销售额", result.text)
             self.assertEqual([args.args[-1] for args in daily.call_args_list], [("MT02",), ("MT02",)])
-            self.assertIn(f"4. [{COMPARE}] 查 2025 年", agent.on_plan.call_args.args[0].render())
+            offline = Agent(None, data).submit_campaign(CampaignPlan("秋奶", 2026, ("芋泥奶茶",), ("净销量",), 2025))
+            self.assertEqual(result.status, offline.status)
+            self.assertTrue(result.text.endswith(offline.text))
 
     def test_case_insensitive_event_alias_rejects_two_different_targets(self):
         with TemporaryDirectory() as directory:
@@ -288,6 +527,36 @@ class CampaignDeliveryTests(unittest.TestCase):
             asset.write_text(original + "另一场活动,autumn,event,另一场活动。\n", encoding="utf-8")
             with self.assertRaisesRegex(ValueError, "不区分大小写"):
                 DemoData(root)
+
+
+class DailyDataTests(unittest.TestCase):
+    def setUp(self):
+        self.data = DemoData()
+        self.addCleanup(self.data.db.close)
+        self.agent = Agent(None, self.data)
+
+    def test_month_and_day_keep_the_requested_grain(self):
+        with patch.object(self.data, "daily_sales", wraps=self.data.daily_sales) as daily:
+            month = self.agent.submit(Intent("actuals", product="美式", period="2026-06"))
+            daily.assert_not_called()
+            day = self.agent.submit(Intent("actuals", product="美式", day="2026-06-07"))
+            daily.assert_called_once_with(date(2026, 6, 7), date(2026, 6, 7), ("CF01",))
+        self.assertIn("净销量 249 件", month.text)
+        self.assertIn("净销量 8 件", day.text)
+        self.assertNotIn("249", day.text)
+        missing = self.agent.submit(Intent("actuals", product="美式", day="2026-06-08"))
+        self.assertEqual(missing.status, "insufficient_data")
+        self.assertNotIn("净销量 0 件", missing.text)
+
+    def test_activity_product_all_channels_differs_from_delivery(self):
+        all_channels = self.agent.submit(Intent("actuals", product="芋泥", event="秋奶", event_year="2026"))
+        delivery = self.agent.submit_campaign(CampaignPlan("秋奶", 2026, ("芋泥",)))
+        self.assertIn("芋泥奶茶（MT02）", all_channels.text)
+        self.assertIn("全渠道", all_channels.text)
+        self.assertIn("净销量 28 件；净销售额 784.00 元", all_channels.text)
+        self.assertIn("净销量 13 件；净销售额 364.00 元", delivery.text)
+        self.assertIn("data/daily_sales/2026-08-07.csv", all_channels.text)
+        self.assertIn("data/daily_sales/2026-08-07.csv", delivery.text)
 
 
 class MonthlyDataTests(unittest.TestCase):
@@ -405,10 +674,15 @@ class SessionTests(unittest.TestCase):
 
     def test_actuals_then_comparison(self):
         self.model.interpret.side_effect = [
-            Intent("actuals", product="晨光拿铁", period="2026-06"),
+            Intent("actuals", product="晨光", period="2026-06"),
             Intent("actuals", inherit=("product", "period"), comparison="yoy"),
         ]
-        self.assertEqual(self.agent.ask("晨光拿铁上月卖得怎么样？").status, "needs_input")
+        with patch.object(self.data, "sales", wraps=self.data.sales) as sales:
+            current = self.agent.ask("6月的晨光销售如何？")
+            sales.assert_called_once_with("A01", "2026-06", None, store=None)
+        self.assertEqual(current.status, "complete")
+        self.assertIn("净销量 16 件；净销售额 160.00 元", current.text)
+        self.assertNotIn("需要和", current.text)
         result = self.agent.ask("和去年同期比")
         self.assertEqual(result.status, "complete")
         self.assertIn("2025-06", result.text)
@@ -420,7 +694,9 @@ class SessionTests(unittest.TestCase):
             Intent("actuals", inherit=("product",), period="2026-05"),
         ]
         self.assertEqual(self.agent.ask("A01 2026-06 环比情况").status, "complete")
-        self.assertEqual(self.agent.ask("换成 2026-05").status, "needs_input")
+        follow_up = self.agent.ask("换成 2026-05")
+        self.assertEqual(follow_up.status, "complete")
+        self.assertIn("比较基准：不比较", follow_up.text)
 
     def test_explicit_relative_comparison_is_recomputed_for_a_new_month(self):
         self.model.interpret.side_effect = [
@@ -446,7 +722,7 @@ class SessionTests(unittest.TestCase):
         self.model.interpret.side_effect = [ModelError("余额不足"), Intent("actuals", product="A01", period="2026-06")]
         self.assertEqual(self.agent.ask("A01 2026-06").status, "model_unavailable")
         self.data.sales.assert_not_called()
-        self.assertEqual(self.agent.retry().status, "needs_input")
+        self.assertEqual(self.agent.retry().status, "complete")
         self.data.sales.assert_called_once()
 
     def test_missing_requested_month_does_not_fall_back_to_a_different_year(self):
@@ -517,7 +793,12 @@ class GatewayTests(unittest.TestCase):
         self.client = Mock()
         self.send = self.client.with_options.return_value.messages.create
         self.delays = []
-        self.gateway = Gateway("test-model", self.client, clock=lambda: 0, sleep=self.delays.append, jitter=lambda: 0)
+        self.gateway = FixtureGateway("test-model", self.client, clock=lambda: 0, sleep=self.delays.append, jitter=lambda: 0)
+
+    def run_gateway(self, question, execute=None):
+        data = DemoData()
+        self.addCleanup(data.db.close)
+        return self.gateway.run(question, None, execute or Mock(), data=data, trace_tools=Mock())
 
     @staticmethod
     def message(params=None, stop="tool_use"):
@@ -536,7 +817,7 @@ class GatewayTests(unittest.TestCase):
         self.addCleanup(data.db.close)
         agent = Agent(self.gateway, data)
         proposal = self.message({"kind": "actuals", "product": "晨光", "period": "2026-06",
-                                 "inherit": ["product", "period", "period"]})
+                                 "comparison": "needs_baseline", "inherit": ["product", "period", "period"]})
         question = "6 月的晨光销售和之前月份比怎么样?"
         for previous in (None, Intent("actuals", product="CF01", period="2025-06", comparison="yoy")):
             with self.subTest(previous=previous):
@@ -567,7 +848,7 @@ class GatewayTests(unittest.TestCase):
 
     def test_soft_429_retries_once_with_same_model(self):
         self.send.side_effect = [self.rate_limit(delay="2"), text_message("你好！")]
-        self.gateway.run("你好", None, Mock())
+        self.run_gateway("你好")
         self.assertEqual(self.delays, [2])
         self.assertEqual(self.send.call_count, 2)
         self.assertTrue(all(c.kwargs["model"] == "test-model" for c in self.send.call_args_list))
@@ -579,23 +860,23 @@ class GatewayTests(unittest.TestCase):
                 self.send.reset_mock()
                 self.send.side_effect = self.rate_limit(code, delay)
                 with self.assertRaises(ModelError):
-                    self.gateway.run("新品卖得怎么样？", None, Mock())
+                    self.run_gateway("新品卖得怎么样？")
                 self.send.assert_called_once()
                 self.assertEqual(self.delays, [])
 
     def test_date_context_refreshes_on_each_question_in_the_same_gateway(self):
         self.gateway.today = Mock(side_effect=[date(2026, 12, 31), date(2027, 1, 1)])
         self.send.return_value = text_message("六月。")
-        self.gateway.run("六月", None, Mock())
-        self.gateway.run("六月", None, Mock())
+        self.run_gateway("六月")
+        self.run_gateway("六月")
         prompts = [request.kwargs["system"] for request in self.send.call_args_list]
-        self.assertIn("今年是 2026 年，当前月份是 2026-12", prompts[0])
-        self.assertIn("今年是 2027 年，当前月份是 2027-01", prompts[1])
+        self.assertIn("当前年月：2026-12", prompts[0])
+        self.assertIn("当前年月：2027-01", prompts[1])
 
     def test_connection_drop_is_retried_only_up_to_budget(self):
         self.send.side_effect = anthropic.APIConnectionError(request=None)
         with self.assertRaises(ModelError):
-            self.gateway.run("新品卖得怎么样？", None, Mock())
+            self.run_gateway("新品卖得怎么样？")
         self.assertEqual(self.send.call_count, 3)
         self.assertEqual(self.delays, [1, 2])
 
@@ -620,7 +901,7 @@ class GatewayTests(unittest.TestCase):
         execute = Mock()
         text = "你好！我可以帮你查询净销量。"
         self.send.return_value = text_message(text)
-        self.assertEqual(self.gateway.run("你好，你能做什么？", None, execute), Reply("complete", text))
+        self.assertEqual(self.run_gateway("你好，你能做什么？", execute), Reply("complete", text))
         self.send.assert_called_once()
         execute.assert_not_called()
 
@@ -669,6 +950,48 @@ class GatewayTests(unittest.TestCase):
         self.assertTrue(corrected["is_error"])
         self.assertIn("证据 ID", corrected["content"])
 
+    def test_independent_reviewer_rejects_wrong_narrative_then_allows_the_rewrite(self):
+        data = DemoData()
+        self.addCleanup(data.db.close)
+        gateway = Gateway("test-model", self.client)
+        query = self.message({"kind": "actuals", "product": "美式", "day": "2026-06-07", "metrics": ["净销量"]})
+        reject = tool_message(("review_report", {"approved": False, "scope_matches": True, "issue": "单位写成元了。"}))
+        approve = tool_message(("review_report", {"approved": True, "scope_matches": True, "issue": ""}))
+        self.send.side_effect = [query, finish("e1", narrative="当日净销量八元。"), reject,
+                                 finish("e1", narrative="当日美式净售八件。"), approve]
+        reply = Agent(gateway, data).ask("2026 年 6 月 7 日美式卖了多少？")
+        self.assertEqual(reply.status, "complete", reply.text)
+        self.assertTrue(reply.text.startswith("当日美式净售八件。"))
+        self.assertNotIn("八元", reply.text)
+        self.assertIn("单位写成元了", self.send.call_args_list[3].kwargs["messages"][-1]["content"][0]["content"])
+        self.assertEqual(self.send.call_count, 5)
+
+    def test_month_rejected_as_substitute_for_day_cannot_be_published_on_fallback(self):
+        data = DemoData()
+        self.addCleanup(data.db.close)
+        gateway = Gateway("test-model", self.client)
+        wrong = self.message({"kind": "actuals", "product": "美式", "period": "2026-06"})
+        reject = tool_message(("review_report", {"approved": False, "scope_matches": False, "issue": "用户问某日，不是整月。"}))
+        self.send.side_effect = [wrong, finish("e1", narrative="6 月 7 日卖了 249 件。"), reject,
+                                 finish("e1"), text_message("")]
+        reply = Agent(gateway, data).ask("2026 年 6 月 7 日美式卖了多少？")
+        self.assertEqual(reply.status, "needs_input", reply.text)
+        self.assertNotIn("249", reply.text)
+        self.assertIn("范围未通过", reply.text)
+        self.assertEqual(self.send.call_count, 5)
+
+    def test_audit_unavailable_never_publishes_unchecked_prose(self):
+        data = DemoData()
+        self.addCleanup(data.db.close)
+        gateway = Gateway("test-model", self.client, clock=lambda: 0)
+        gateway._review_report = Mock(side_effect=ModelError("审核超时", True))
+        query = self.message({"kind": "actuals", "product": "A01", "period": "2026-06"})
+        self.send.side_effect = [query, finish("e1", narrative="销量是 999 件。")]
+        reply = Agent(gateway, data).ask("A01 六月卖了多少？")
+        self.assertEqual(reply.status, "partial", reply.text)
+        self.assertNotIn("999", reply.text)
+        self.assertIn("净销量 16 件", reply.text)
+
     def test_repeated_queries_stop_at_round_limit_and_reuse_verified_data(self):
         data = DemoData()
         self.addCleanup(data.db.close)
@@ -682,6 +1005,27 @@ class GatewayTests(unittest.TestCase):
         self.assertEqual(result.status, "partial")
         self.assertIn("模型未完成报告", result.text)
         self.assertIn("净销量 16 件", result.text)
+
+    def test_elapsed_budget_after_tool_returns_verified_result_without_another_model_call(self):
+        data = DemoData()
+        self.addCleanup(data.db.close)
+        now = 0
+        self.gateway.clock = lambda: now
+        self.send.return_value = self.message({"kind": "actuals", "product": "A01", "period": "2026-06",
+                                               "comparison": "none"})
+        read_sales = data.sales
+
+        def finish_local_work(*args, **kwargs):
+            nonlocal now
+            result = read_sales(*args, **kwargs)
+            now = 31
+            return result
+
+        with patch.object(data, "sales", side_effect=finish_local_work):
+            reply = Agent(self.gateway, data).ask("A01 六月卖了多少？")
+        self.assertEqual(reply.status, "partial")
+        self.assertIn("净销量 16 件", reply.text)
+        self.send.assert_called_once()
 
     def test_malformed_follow_up_keeps_already_verified_results(self):
         data = DemoData()
@@ -719,16 +1063,21 @@ class GatewayTests(unittest.TestCase):
 class MessagesProtocolTest(unittest.TestCase):
     def test_sdk_and_agent_exchange_messages_over_loopback(self):
         requests = []
-        question = "A01 6 月卖了几杯？和前一个月比"
-        answer = {"kind": "actuals", "product": "A01", "period": "2026-06", "comparison": "mom", "metrics": ["净销量"]}
+        question = "6 月的晨光销量如何？"
+        answer = {"kind": "actuals", "product": "晨光", "period": "2026-06", "metrics": ["净销量"]}
 
         class Handler(BaseHTTPRequestHandler):
             def do_POST(self):
                 body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
                 requests.append((self.path, body, self.headers.get("Authorization"), self.headers.get("X-Api-Key")))
-                block = ({"type": "tool_use", "id": "toolu_test", "name": "query_demo_data", "input": answer}
-                         if len(requests) == 1 else
-                         {"type": "tool_use", "id": "toolu_report", "name": FINISH, "input": {"evidence_ids": ["e1"]}})
+                if len(requests) == 1:
+                    block = {"type": "tool_use", "id": "toolu_test", "name": "query_demo_data", "input": answer}
+                elif len(requests) == 2:
+                    block = {"type": "tool_use", "id": "toolu_report", "name": FINISH,
+                             "input": {"evidence_ids": ["e1"], "narrative": "晨光拿铁六月共售出十六件。"}}
+                else:
+                    block = {"type": "tool_use", "id": "toolu_review", "name": "review_report",
+                             "input": {"approved": True, "scope_matches": True, "issue": ""}}
                 wire = json.dumps({
                     "id": f"msg_test_{len(requests)}", "type": "message", "role": "assistant", "model": body["model"],
                     "content": [block],
@@ -754,6 +1103,7 @@ class MessagesProtocolTest(unittest.TestCase):
                                               "ANTHROPIC_AUTH_TOKEN": "must-not-forward"})):
                     model = Gateway("test-model", catalog=data.intent_catalog(), today=lambda: date(2026, 12, 24))
                     agent = Agent(model, data)
+                    agent.on_model_plan = Mock()
                     agent.set_alias("个人测试别名", "A01")
                     with model.client:
                         reply = agent.ask(question)
@@ -762,7 +1112,14 @@ class MessagesProtocolTest(unittest.TestCase):
                 server.shutdown()
                 thread.join()
         self.assertEqual([(path, auth, key) for path, _, auth, key in requests],
-                         [("/v1/messages", "Bearer test-only", "test-only")] * 2)
+                         [("/v1/messages", "Bearer test-only", "test-only")] * 3)
+        review = requests[2][1]
+        audit_payload = json.loads(review["messages"][0]["content"])
+        self.assertEqual([tool["name"] for tool in review["tools"]], ["review_report"])
+        self.assertEqual(audit_payload["question"], question)
+        self.assertEqual(audit_payload["evidence"]["e1"]["sales"]["current"][0]["integer"], 16)
+        self.assertIn("售出十六件", audit_payload["report"]["text"])
+        self.assertTrue(reply.text.startswith("晨光拿铁六月共售出十六件。"))
         messages = requests[1][1]["messages"]
         self.assertEqual([message["role"] for message in messages], ["user", "assistant", "user"])
         self.assertEqual(messages[1]["content"][0]["id"], "toolu_test")
@@ -770,8 +1127,9 @@ class MessagesProtocolTest(unittest.TestCase):
         self.assertEqual(observation["tool_use_id"], "toolu_test")
         self.assertIn("净销量 16 件", observation["content"])
         body = requests[0][1]
-        self.assertEqual([tool["name"] for tool in body["tools"]],
-                         ["query_demo_data", WINDOW, PRODUCTS, SALES, COMPARE, FINISH])
+        self.assertEqual([tool["name"] for tool in body["tools"]], [PLAN, "query_demo_data"])
+        self.assertIn(FINISH, [tool["name"] for tool in requests[1][1]["tools"]])
+        agent.on_model_plan.assert_not_called()
         self.assertFalse(body["tools"][0]["input_schema"]["additionalProperties"])
         content = body["messages"][0]["content"]
         payload = json.loads(content)
@@ -782,8 +1140,9 @@ class MessagesProtocolTest(unittest.TestCase):
         self.assertIn("净销量", payload["catalog"]["definitions"])
         self.assertNotIn("个人测试别名", content)
         self.assertNotIn("sales", payload["catalog"])
-        self.assertIn("今年是 2026 年，当前月份是 2026-12", requests[0][1]["system"])
-        self.assertIn("与 2026-05 相比", reply.text)
+        self.assertIn("当前年月：2026-12", body["system"])
+        self.assertNotIn(WINDOW, body["system"])
+        self.assertIn("比较基准：不比较", reply.text)
         self.assertIn("净销量 16 件", reply.text)
         self.assertNotIn("净销售额", reply.text)
         self.assertEqual(reply.status, "complete")
