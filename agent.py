@@ -8,7 +8,7 @@ import re
 from typing import Callable, Protocol, Sequence
 
 from campaign import CampaignPlan
-from data import METRIC_VERSION, SOURCE, DemoData, Metric, Sales, delta
+from data import METRIC_VERSION, SOURCE, DemoData, Metric, Sales, SourceCapabilityError, delta
 from query_scope import NEEDS_BASELINE, baseline, is_comparison, is_month
 
 
@@ -137,6 +137,7 @@ class Report:
     source: str
     sales: SalesEvidence | None = None
     continuation: Intent | None = None
+    source_selection: dict | None = None
 
     def render(self) -> str:
         return "\n".join(filter(None, (*self.facts, *self.notes, self.source)))
@@ -196,6 +197,8 @@ def public_data_error(data: DemoData, exc: Exception) -> str:
 def campaign_failure(data: DemoData, exc: Exception) -> Report:
     if isinstance(exc, CampaignIssue):
         return Report(exc.status, (), (str(exc),), "")
+    if isinstance(exc, SourceCapabilityError):
+        return Report("unsupported", (), (str(exc),), "")
     if isinstance(exc, FileNotFoundError):
         detail = f"缺少 data/{Path(exc.filename).relative_to(data.root)}，无法报告该期完整日级实绩。"
     else:
@@ -247,37 +250,29 @@ class CampaignSales:
     files: tuple[str, ...]
     comparison_year: int | None
 
-    def report(self, data: DemoData, *, compare: bool = False) -> Report:
+    def report(self, data: DemoData, selection: dict) -> Report:
         facts = [f"{self.event}｜外卖｜{self.sales.period}（含首尾）", fmt_sales(self.sales, self.metrics) + "。",
                  f"外卖商品：{'、'.join(self.skus)}（外卖渠道）。"]
         files, notes = tuple(self.files), ()
         base = None
         if self.comparison_year is not None:
-            if compare:
-                try:
-                    window = campaign_window(data, self.event, self.comparison_year)
-                    base, base_files = data.delivery_sales(*window, self.skus)
-                except (FileNotFoundError, ValueError) as exc:
-                    notes = (f"无法完成所请求的对比：{campaign_failure(data, exc).notes[0]}",)
-                else:
-                    files += base_files
-                    facts.append(f"基期 {base.period}（含首尾）：{fmt_sales(base, self.metrics)}。")
-                    change = "；".join(delta(metric.value(self.sales), metric.value(base), metric) for metric in self.metrics)
-                    facts.append(f"两期活动窗口比较：{change}。")
+            try:
+                window = campaign_window(data, self.event, self.comparison_year)
+                base, base_files = data.sales_reader(selection, "delivery")(*window, self.skus)
+            except (FileNotFoundError, ValueError) as exc:
+                notes = (f"无法完成所请求的对比：{campaign_failure(data, exc).notes[0]}",)
             else:
-                notes = (f"这是本期实绩，与 {self.comparison_year} 年的对比尚未执行。",)
+                files += base_files
+                facts.append(f"基期 {base.period}（含首尾）：{fmt_sales(base, self.metrics)}。")
+                change = "；".join(delta(metric.value(self.sales), metric.value(base), metric) for metric in self.metrics)
+                facts.append(f"两期活动窗口比较：{change}。")
         return Report("partial" if notes else "complete", tuple(facts), notes,
                       f"来源：合成演示数据（data/business_terms.csv、data/campaign_windows.csv、"
                       f"data/products.csv、data/delivery_products.csv、{'、'.join(files)}）；"
                       f"指标口径：{METRIC_VERSION}（data/metrics.csv）。",
                       SalesEvidence("day", self.sales.period, self.skus, "delivery", metric_values(self.sales, self.metrics),
-                                    base.period if base else None, metric_values(base, self.metrics) if base else ()))
-
-
-def campaign_sales(data: DemoData, event: str, window: tuple[date, date], skus: tuple[str, ...],
-                   metrics: tuple[Metric, ...], comparison_year: int | None) -> CampaignSales:
-    sales, files = data.delivery_sales(*window, skus)
-    return CampaignSales(event, skus, metrics, sales, files, comparison_year)
+                                    base.period if base else None, metric_values(base, self.metrics) if base else ()),
+                      source_selection=selection)
 
 
 def campaign_report(data: DemoData, plan: CampaignPlan, show_plan: Callable[[CampaignPlan], None]) -> Report:
@@ -286,16 +281,21 @@ def campaign_report(data: DemoData, plan: CampaignPlan, show_plan: Callable[[Cam
         metrics = campaign_metrics(data, plan.metrics)
         show_plan(replace(plan, event=event, metrics=tuple(metric.name for metric in metrics)))
         window = campaign_window(data, event, plan.year)
+        selection = data.select_sales_source("campaign", metrics, filters=("sku", "channel"),
+                                             compare=plan.comparison_year is not None)
         skus = campaign_skus(data, data.delivery_products(), plan.products)
-        return campaign_sales(data, event, window, skus, metrics, plan.comparison_year).report(data, compare=True)
+        sales, files = data.sales_reader(selection, "delivery")(*window, skus)
+        return CampaignSales(event, skus, metrics, sales, files, plan.comparison_year).report(data, selection)
     except (FileNotFoundError, ValueError) as exc:
         return campaign_failure(data, exc)
 
 
 def daily_report(data: DemoData, intent: Intent, aliases: dict[str, str]) -> Report:
+    selection = None
     try:
-        if intent.store is not None or intent.region not in (None, "all"):
-            raise CampaignIssue("unsupported", "当前日销售表没有门店或地区维度，未扩大为全区查询。")
+        region = None if intent.region in (None, "all") else intent.region
+        if region is not None and region not in data.regions:
+            raise CampaignIssue("needs_input", "请指定已登记的地区。")
         if intent.comparison not in (None, "none") or intent.kind == "why":
             raise CampaignIssue("unsupported", "这个日级查询尚不支持指定比较或原因分析，未擅自改成只查本期。")
         metrics = campaign_metrics(data, intent.metrics)
@@ -316,14 +316,19 @@ def daily_report(data: DemoData, intent: Intent, aliases: dict[str, str]) -> Rep
             first = last = date.fromisoformat(intent.day)
         if all(data.products[sku].launch_month > last.isoformat()[:7] for sku in skus):
             raise CampaignIssue("insufficient_data", "所查商品在该时段尚未上市。")
-        sales, files = data.daily_sales(first, last, skus)
+        filters = tuple(key for key, supplied in (("sku", intent.product), ("region", region), ("store", intent.store))
+                        if supplied)
+        selection = data.select_sales_source("campaign" if event else "day", metrics, filters=filters)
+        reader = data.sales_reader(selection, "daily")
+        sales, files = reader(first, last, skus, **({"region": region} if region else {}))
     except (FileNotFoundError, ValueError) as exc:
-        return campaign_failure(data, exc)
+        return replace(campaign_failure(data, exc), source_selection=selection)
     period = str(first) if first == last else sales.period
-    context = f"{event}｜" if event else ""
+    context = "".join(f"{value}｜" for value in (region, event) if value)
     source = f"来源：合成日销售（{'、'.join(files)}）；指标口径：{METRIC_VERSION}（data/metrics.csv）。"
     return Report("complete", (f"{subject}｜{context}{period}｜全渠道", fmt_sales(sales, metrics) + "。"), (), source,
-                  SalesEvidence("day", period, skus, "all", metric_values(sales, metrics)))
+                  SalesEvidence("day", period, skus, "all", metric_values(sales, metrics), region=region),
+                  source_selection=selection)
 
 
 def _channel_contributions(current: dict[str, Sales], baseline: dict[str, Sales], total_base: Sales,
@@ -350,14 +355,16 @@ def _channel_contributions(current: dict[str, Sales], baseline: dict[str, Sales]
 
 def window_sales_report(data: DemoData, window: dict, skus: Sequence[str], metrics: tuple[Metric, ...], *,
                         subject: str, region: str | None, channel: str, breakdown: bool,
-                        eligible_only: bool) -> Report:
+                        eligible_only: bool, source_selection: dict) -> Report:
     def label(span: Sequence[str]) -> str:
         name, first, last = span
         dates = first if first == last else f"{first} 至 {last}"
         return f"{name}（{dates}）" if name else dates
 
+    reader = data.sales_reader(source_selection, "channels")
+
     def load(span: Sequence[str]):
-        return data.daily_by_channel(date.fromisoformat(span[1]), date.fromisoformat(span[2]), tuple(skus), region=region)
+        return reader(date.fromisoformat(span[1]), date.fromisoformat(span[2]), tuple(skus), region=region)
 
     def total(channels: dict[str, Sales]) -> Sales:
         if channel != "all":
@@ -377,7 +384,8 @@ def window_sales_report(data: DemoData, window: dict, skus: Sequence[str], metri
 
     def insufficient(exc: Exception) -> Report:
         issue = campaign_failure(data, exc)
-        return Report(issue.status, (title,), issue.notes, "来源：" + "、".join(sources) if sources else "")
+        return Report(issue.status, (title,), issue.notes, "来源：" + "、".join(sources) if sources else "",
+                      source_selection=source_selection)
 
     def launched(month: str) -> tuple[str, ...]:
         return tuple(sku for sku in skus if data.products[sku].launch_month <= month)
@@ -425,7 +433,8 @@ def window_sales_report(data: DemoData, window: dict, skus: Sequence[str], metri
     evidence = SalesEvidence(kind if kind != "campaign" else "day", period, current_skus, channel,
                              metric_values(actuals, metrics), base_period, metric_values(base, metrics) if base else (),
                              region=region, by_channel=contributions, comparison=comparison)
-    return Report("partial" if notes else "complete", tuple(facts), tuple(notes), source, evidence)
+    return Report("partial" if notes else "complete", tuple(facts), tuple(notes), source, evidence,
+                  source_selection=source_selection)
 
 
 def build_report(data: DemoData, intent: Intent, aliases: dict[str, str]) -> Report:
@@ -492,32 +501,43 @@ def build_report(data: DemoData, intent: Intent, aliases: dict[str, str]) -> Rep
         return (f"来源：{SOURCE}（{files or '未找到对应月份文件'}）；"
                 f"指标口径：{METRIC_VERSION}（data/metrics.csv）{store_source}。")
 
+    filters = tuple(key for key, supplied in (("sku", target), ("region", region), ("store", store)) if supplied)
+    try:
+        selection = data.select_sales_source("month", metrics, filters=filters,
+                                             groups=("region",) if intent.kind == "why" and base_period else (),
+                                             compare=base_period is not None)
+    except SourceCapabilityError as exc:
+        return note(str(exc), "unsupported")
+    reader = data.sales_reader(selection, "category" if category else "monthly")
+
     def sales(period: str) -> Sales:
-        return (data.sales_for(data.categories[target], period, region, store=store) if category
-                else data.sales(target, period, region, store=store))
+        return reader(data.categories[target] if category else target, period, region, store=store)
+
+    def result(*args) -> Report:
+        return Report(*args, source_selection=selection)
 
     source = source_for(current_period)
     if current_period not in data.periods:
         coverage = f"{min(data.periods)} 至 {max(data.periods)}" if data.periods else "无"
-        return Report("insufficient_data", (title, contract), (f"没有该月份的文件，数据文件覆盖：{coverage}。",), source)
+        return result("insufficient_data", (title, contract), (f"没有该月份的文件，数据文件覆盖：{coverage}。",), source)
     current = sales(current_period)
     if current.status != "ok":
-        return Report("insufficient_data", (title, contract), (SALES_MESSAGES[current.status] + "，无法报告完整实绩。",), source)
+        return result("insufficient_data", (title, contract), (SALES_MESSAGES[current.status] + "，无法报告完整实绩。",), source)
     facts = [title, contract, fmt_sales(current, metrics) + "。"]
     skus = data.categories[target] if category else (target,)
     evidence = SalesEvidence("month", current_period, skus, "all", metric_values(current, metrics),
                              comparison_period=base_period, store=store, region=region)
     if comparison == NEEDS_BASELINE:
-        return Report("needs_input", tuple(facts), ("需要和去年同期、上月，还是某个指定月份比较？不比较也可以。",), source, evidence)
+        return result("needs_input", tuple(facts), ("需要和去年同期、上月，还是某个指定月份比较？不比较也可以。",), source, evidence)
     if comparison == "none":
         notes = ("未做比较，无法判断增减或解释变化。",) if intent.kind == "why" else ()
-        return Report("partial" if notes else "complete", tuple(facts), notes, source, evidence)
+        return result("partial" if notes else "complete", tuple(facts), notes, source, evidence)
     assert base_period is not None  # An explicit comparison was validated before either query.
     base = sales(base_period)
     source = source_for(current_period, base_period)
     extra, problem = comparison_facts(current, base, metrics, category)
     if problem:
-        return Report("partial", tuple(facts), (problem,), source, evidence)
+        return result("partial", tuple(facts), (problem,), source, evidence)
     evidence = replace(evidence, baseline=metric_values(base, metrics))
     facts.extend(extra)
     notes = ()
@@ -528,7 +548,7 @@ def build_report(data: DemoData, intent: Intent, aliases: dict[str, str]) -> Rep
             differences = "，".join(f"{m.name}差额 {m.format(values[m.measure] - prior[area][m.measure], signed=True)} {m.unit}" for m in metrics)
             facts.append(f"{area}：{differences}。")
         notes = (data.frameworks["why"][2],)
-    return Report("partial" if notes else "complete", tuple(facts), notes, source, evidence)
+    return result("partial" if notes else "complete", tuple(facts), notes, source, evidence)
 
 
 class Agent:

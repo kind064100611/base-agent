@@ -13,6 +13,37 @@ SOURCE = "合成营业数据 sales_demo@v1"
 METRIC_VERSION = "metrics@v1"
 DAILY_CHANNELS = ("store", "delivery")
 
+# Registered readers are static. The catalog can narrow, but cannot invent, their capabilities.
+SOURCE_READERS = {
+    "monthly_sql": {"monthly": "sales", "category": "sales_for"},
+    "daily_csv": {"channels": "daily_by_channel", "daily": "daily_sales", "delivery": "delivery_sales"},
+}
+SOURCE_SUPPORT = {
+    "monthly_sql": ("month", "month", "units|cents", "sku|region|store", "region", "month"),
+    "daily_csv": ("day", "day|campaign|fiscal_week", "units|cents", "sku|region|channel", "channel", "campaign|fiscal_week"),
+}
+SOURCE_FIELDS = ("periods", "measures", "filters", "groups", "comparisons")
+
+
+class SourceCapabilityError(ValueError):
+    """No unambiguous data source supports the complete query."""
+
+
+@dataclass(frozen=True)
+class SalesSource:
+    id: str
+    executor: str
+    grain: str
+    periods: tuple[str, ...]
+    measures: tuple[str, ...]
+    filters: tuple[str, ...]
+    groups: tuple[str, ...]
+    comparisons: tuple[str, ...]
+
+    def describe(self) -> dict:
+        return {"id": self.id, "executor": self.executor, "grain": self.grain,
+                **{field: list(getattr(self, field)) for field in SOURCE_FIELDS}}
+
 
 @dataclass(frozen=True)
 class Product:
@@ -96,6 +127,7 @@ class DemoData:
             self.definitions = {term: (definition, "data/definitions.csv") for _, (term, definition) in
                                 catalog_rows(root / "definitions.csv", ["term", "definition"])}
             self._load_knowledge(root)
+            self.sales_sources = self._load_sales_sources(root / "sales_sources.csv")
             self.db.executescript("""
                 CREATE TABLE store(id TEXT PRIMARY KEY, region TEXT NOT NULL);
                 CREATE TABLE sales(sku TEXT, period TEXT, store_id TEXT, listed INTEGER NOT NULL,
@@ -178,12 +210,45 @@ class DemoData:
         if self.frameworks.keys() != {"definition", "actuals", "why"}:
             raise ValueError(f"{frameworks}: 缺少或含有未知的分析框架")
 
+    def _load_sales_sources(self, path: Path) -> tuple[SalesSource, ...]:
+        sources = []
+        for where, (source, executor, grain, *fields) in catalog_rows(
+                path, ["source", "executor", "grain", *SOURCE_FIELDS], ("filters", "groups", "comparisons")):
+            support = SOURCE_SUPPORT.get(executor)
+            capabilities = tuple(split_labels(value) for value in fields)
+            if (not support or grain != support[0] or not capabilities[0] or not capabilities[1]
+                    or any(len(set(values)) != len(values) or set(values) - set(split_labels(allowed))
+                           for values, allowed in zip(capabilities, support[1:]))
+                    or set(capabilities[-1]) - set(capabilities[0])):
+                raise ValueError(f"{where}: 数据源能力超出已登记执行器的支持范围。")
+            sources.append(SalesSource(source, executor, grain, *capabilities))
+        return tuple(sources)
+
+    def select_sales_source(self, period: str, metrics: tuple[Metric, ...], *, filters: tuple[str, ...] = (),
+                            groups: tuple[str, ...] = (), compare: bool = False) -> dict:
+        required = {"periods": [period], "measures": sorted({metric.measure for metric in metrics}),
+                    "filters": list(filters), "groups": list(groups), "comparisons": [period] if compare else []}
+        matches = [source for source in self.sales_sources
+                   if all(set(values) <= set(getattr(source, field)) for field, values in required.items())]
+        if not matches:
+            dimensions = "、".join((*filters, *groups)) or "无"
+            raise SourceCapabilityError(f"没有数据源同时支持 {period} 时段、所选指标和维度（{dimensions}）"
+                                        + ("及两期比较" if compare else "") + "；不改用其他粒度或扩大范围。")
+        if len(matches) > 1:
+            raise SourceCapabilityError("有多个兼容来源，目录未指定唯一数据源：" + "、".join(source.id for source in matches))
+        source = matches[0]
+        return {"id": source.id, "executor": source.executor, "grain": source.grain, "required": required}
+
+    def sales_reader(self, selection: dict, view: str):
+        return getattr(self, SOURCE_READERS[selection["executor"]][view])
+
     def intent_catalog(self) -> dict:
         """Public demo metadata for interpretation; no sales rows or personal aliases."""
         return {
             "monthly_files": sorted(self.periods),
             "daily_files": sorted(file.stem for file in (self.root / "daily_sales").glob("*.csv")),
             "daily_channels": DAILY_CHANNELS,
+            "sales_sources": [source.describe() for source in self.sales_sources],
             "subjects": {label: sorted(targets) for label, targets in self.subjects.items()},
             "sku_launch_months": {sku: product.launch_month for sku, product in self.products.items()},
             "regions": self.regions,
@@ -266,10 +331,10 @@ class DemoData:
         return {key: Sales("ok", f"{start} 至 {end}", *totals[key]) for key in DAILY_CHANNELS}, tuple(paths)
 
     def daily_sales(self, start: date, end: date, skus: tuple[str, ...], *,
-                    channel: str | None = None) -> tuple[Sales, tuple[str, ...]]:
+                    channel: str | None = None, region: str | None = None) -> tuple[Sales, tuple[str, ...]]:
         if channel not in (None, *DAILY_CHANNELS):
             raise ValueError("无效的日销售渠道")
-        channels, paths = self.daily_by_channel(start, end, skus)
+        channels, paths = self.daily_by_channel(start, end, skus, region=region)
         if channel is not None:
             return channels[channel], paths
         return Sales("ok", f"{start} 至 {end}", sum(sale.units for sale in channels.values()),

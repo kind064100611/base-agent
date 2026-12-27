@@ -1,0 +1,3 @@
+source,executor,grain,periods,measures,filters,groups,comparisons
+sales,monthly_sql,month,month,units|cents,sku|region|store,region,month
+daily_sales,daily_csv,day,day|campaign|fiscal_week,units|cents,sku|region|channel,channel,campaign|fiscal_week

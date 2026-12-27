@@ -19,7 +19,7 @@ import anthropic
 from agent import Agent, Intent, ModelError, Reply
 from agent_tools import FINISH, MONTHLY, PLAN, PRODUCTS, SALES, WINDOW, ReportReview, RequestTools
 from campaign import CampaignPlan
-from data import DEFAULT_DATA, DemoData
+from data import DEFAULT_DATA, DemoData, SourceCapabilityError
 from gateway import MAX_ROUNDS, Gateway
 from main import command, main, session_command
 from react_agent import MeteredReview
@@ -642,6 +642,7 @@ class FiscalWeekTests(unittest.TestCase):
         for text in ("[执行轨迹]", "模型轮 1", "模型轮 4", "审核 1", "Token", "证据 e1", "下一步：结束",
                      "请求 resolve_sales_window", "回执 resolve_sales_window", "FY2026-W50", "FY2026-W51",
                      "请求 query_daily_sales", "回执 query_daily_sales", "-12.00 个百分点",
+                     '"source_selection": {"id": "daily_sales"', '"groups": ["channel"]',
                      "report_reviewed", "本轮状态：[partial]"):
             self.assertIn(text, trace.text)
         self.assertNotIn("早上好", trace.text)
@@ -880,10 +881,119 @@ class DailyDataTests(unittest.TestCase):
         self.assertIn("data/daily_sales/2026-08-07.csv", delivery.text)
 
 
+class SalesSourceTests(unittest.TestCase):
+    def with_catalog(self, change):
+        root = Path(self.enterContext(TemporaryDirectory())) / "data"
+        copytree(DEFAULT_DATA, root)
+        catalog = root / "sales_sources.csv"
+        catalog.write_text(change(catalog.read_text(encoding="utf-8")), encoding="utf-8")
+        data = DemoData(root)
+        self.addCleanup(data.db.close)
+        return data
+
+    def test_catalog_selects_registered_reader_and_records_the_selected_id(self):
+        data = self.with_catalog(lambda text: text.replace("sales,monthly_sql", "retail_month,monthly_sql"))
+        agent = Agent(None, data)
+        tools = RequestTools("E1 店 2026 年 6 月的晨光净销售额", 2026, data,
+                             lambda intent: agent.query_for_resume(intent, None))
+        with (patch.object(data, "sales", wraps=data.sales) as monthly,
+              patch.object(data, "daily_by_channel") as daily):
+            result = tools.invoke(MONTHLY, {"kind": "actuals", "product": "晨光", "period": "2026-06",
+                                            "store": "E1", "metrics": ["净销售额"]})
+        monthly.assert_called_once_with("A01", "2026-06", None, store="E1")
+        daily.assert_not_called()
+        self.assertEqual(result["status"], "complete")
+        self.assertEqual(result["report"]["source_selection"]["id"], "retail_month")
+        self.assertEqual(result["report"]["source_selection"]["required"]["measures"], ["cents"])
+        self.assertIn("retail_month", command(Agent(None, data), "/knowledge").text)
+        self.assertIn("retail_month", [source["id"] for source in data.intent_catalog()["sales_sources"]])
+
+    def test_disabled_daily_source_blocks_online_and_offline_reads(self):
+        data = self.with_catalog(lambda text: "\n".join(text.splitlines()[:2]) + "\n")
+        tools = RequestTools("2026-06-07 美式净销量", 2026, data, Mock())
+        with (patch.object(data, "daily_by_channel") as daily, patch.object(data, "sales") as monthly):
+            result = tools.invoke(SALES, {"day": "2026-06-07", "product": "美式", "metrics": ["净销量"]})
+            self.assertEqual(result["status"], "unsupported")
+            self.assertIn("没有数据源同时支持", result["report"]["notes"][0])
+            offline = Agent(None, data).submit_campaign(CampaignPlan("秋奶", 2026))
+            self.assertEqual(offline.status, "unsupported")
+        daily.assert_not_called()
+        monthly.assert_not_called()
+
+    def test_catalog_rejects_incompatible_combinations_without_falling_back(self):
+        data = DemoData()
+        self.addCleanup(data.db.close)
+        metrics = tuple(data.metrics.values())
+        for period, filters, groups in (("month", ("channel",), ()), ("fiscal_week", ("store",), ("channel",))):
+            with self.subTest(period=period), self.assertRaisesRegex(SourceCapabilityError, "没有数据源同时支持"):
+                data.select_sales_source(period, metrics, filters=filters, groups=groups, compare=True)
+        tools = RequestTools("E1 店 FY2026-W51 对比前一财务周外卖贡献", 2026, data, Mock(), today=date(2026, 12, 26))
+        window = tools.invoke(WINDOW, {"kind": "fiscal_week", "period": "FY2026-W51", "comparison": "previous_period"})
+        with patch.object(data, "daily_by_channel") as reads:
+            result = tools.invoke(SALES, {"window_id": window["window_id"], "store": "E1", "breakdown": True})
+        reads.assert_not_called()
+        self.assertEqual(result["status"], "unsupported")
+        self.assertIn("store", result["report"]["notes"][0])
+
+    def test_ambiguous_source_fails_and_catalog_cannot_invent_store_support(self):
+        data = self.with_catalog(lambda text: text + text.splitlines()[2].replace("daily_sales,", "daily_copy,", 1) + "\n")
+        tools = RequestTools("2026-06-07 美式净销量", 2026, data, Mock())
+        with patch.object(data, "daily_by_channel") as reads:
+            result = tools.invoke(SALES, {"day": "2026-06-07", "product": "美式"})
+        reads.assert_not_called()
+        self.assertEqual(result["status"], "unsupported")
+        self.assertIn("多个兼容来源", result["report"]["notes"][0])
+        with self.assertRaisesRegex(ValueError, "超出已登记执行器"):
+            self.with_catalog(lambda text: text.replace("sku|region|channel,", "sku|region|channel|store,"))
+
+    def test_catalog_selects_the_only_source_supporting_the_channel_filter(self):
+        data = self.with_catalog(lambda text: text.replace("sku|region|channel,", "sku|region,")
+                                 + text.splitlines()[2].replace("daily_sales,", "channel_sales,", 1) + "\n")
+        tools = RequestTools("2026-06-07 美式外卖净销量", 2026, data, Mock())
+        with patch.object(data, "daily_by_channel", wraps=data.daily_by_channel) as reads:
+            result = tools.invoke(SALES, {"day": "2026-06-07", "product": "美式", "channel": "delivery"})
+        reads.assert_called_once_with(date(2026, 6, 7), date(2026, 6, 7), ("CF01",), region=None)
+        self.assertEqual(result["status"], "complete")
+        self.assertEqual(result["report"]["source_selection"]["id"], "channel_sales")
+
+    def test_pending_daily_approval_cannot_authorize_a_different_source(self):
+        data = DemoData()
+        self.addCleanup(data.db.close)
+        replacement = self.with_catalog(lambda text: text.replace("daily_sales,daily_csv", "regional_daily,daily_csv"))
+        directory = Path(self.enterContext(TemporaryDirectory()))
+        store = SessionStore(directory / "sessions.sqlite3")
+        self.addCleanup(store.close)
+        client = Mock()
+        send = client.with_options.return_value.messages.create
+        send.return_value = tool_message((SALES, {"day": "2026-06-07", "product": "美式"}))
+        gateway = FixtureGateway("test-model", client)
+        gateway.sessions, gateway.session_id, gateway.requires_approval = store, "source-test", True
+        pending = Agent(gateway, data).ask("2026-06-07 美式卖了多少？")
+        self.assertEqual(pending.status, "awaiting_approval")
+        self.assertIn('"id": "daily_sales"', pending.text)
+        with patch.object(replacement, "daily_by_channel") as reads:
+            reply = session_command(Agent(gateway, replacement), gateway, "/approve")
+        reads.assert_not_called()
+        send.assert_called_once()
+        self.assertIn("原审批不再有效", reply.text)
+
+    def test_missing_partition_keeps_selected_source_without_switching(self):
+        data = DemoData()
+        self.addCleanup(data.db.close)
+        tools = RequestTools("2026-06-08 美式净销量", 2026, data, Mock())
+        with patch.object(data, "sales") as monthly:
+            result = tools.invoke(SALES, {"day": "2026-06-08", "product": "美式"})
+        monthly.assert_not_called()
+        self.assertEqual(result["status"], "insufficient_data")
+        self.assertEqual(result["report"]["source_selection"]["id"], "daily_sales")
+        self.assertNotIn("净销量 0 件", str(result["report"]))
+
+
 class MonthlyDataTests(unittest.TestCase):
     def test_new_month_loads_and_keeps_zero_unlisted_and_missing_distinct(self):
         with TemporaryDirectory() as directory:
             root = Path(directory)
+            (root / "sales_sources.csv").write_bytes((DEFAULT_DATA / "sales_sources.csv").read_bytes())
             (root / "stores.csv").write_text("store_id,region\nE1,华东\nS1,华北\n", encoding="utf-8-sig")
             (root / "regions.csv").write_text("region\n华东\n华北\n", encoding="utf-8")
             (root / "definitions.csv").write_text("term,definition\n新品,商品目录中的上市商品。\n", encoding="utf-8")

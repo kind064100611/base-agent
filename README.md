@@ -71,9 +71,11 @@ SDK 用本机代理的客户端 key（可设 `BASE_AGENT_PROXY_KEY`）。在线�
 | --- | --- |
 | 业务知识 | [`data/business_terms.csv`](data/business_terms.csv) 管正式术语、别名和适用边界；[`data/definitions.csv`](data/definitions.csv) 补充同比、环比等术语。秋奶是立秋消费节点，不是 SKU；只有月数据时不报告活动表现。 |
 | 指标库 | [`data/metrics.csv`](data/metrics.csv) 管指标 ID、名称、别名、对应的可加度量、单位和解释。定义和报告共用这份目录；新增非可加指标仍需实现计算及验证，不能只加一行文字。 |
-| 表指南 | [`data/table_guide.csv`](data/table_guide.csv) 管粒度、主键、覆盖与限制；[`data/products.csv`](data/products.csv)、[`data/categories.csv`](data/categories.csv)、[`data/stores.csv`](data/stores.csv) 和 [`data/regions.csv`](data/regions.csv) 提供查询对象与关联。 |
+| 表指南与能力目录 | [`data/table_guide.csv`](data/table_guide.csv) 说明粒度、主键和数据限制；[`data/sales_sources.csv`](data/sales_sources.csv) 声明可执行的数据源、时段、度量、筛选／拆解维度和比较能力。目录仅绑定已登记的固定读取器，不生成 SQL。商品、品类和门店等目录提供查询对象与关联。 |
 | 分析框架 | [`data/analysis_frameworks.csv`](data/analysis_frameworks.csv) 管解释、实绩、变化归因的步骤与边界；Python 执行固定分析，不把文本当作可执行指令。 |
 | 本次会话的个人词典 | `/alias 别名 SKU或品类`、`/aliases`、`/unalias 别名` 显式管理个人别名；不能覆盖公共口径、时间、地区或对象。会话结束不落盘。 |
+
+**选表先查能力，再查覆盖。** 模型提出业务条件，程序用同一份目录匹配全部条件。兼容来源不唯一或不存在就不读实绩：例如日表能拆财务周的渠道贡献，但不能查单店；月表有门店，也不能代替财务周。选中来源后如果缺分区，仍报数据不足，不换表凑数。模型目录和 `/knowledge` 展示同一份能力；`/trace` 的工具回执中可见 `source_selection`（选中来源、固定读取器以及匹配条件），实际使用的文件另列。待批的日销售请求也会核对选源是否仍一致；这不等同于冻结销售文件内容。
 
 [`data/sales/`](data/sales/) 每个 `YYYY-MM.csv` 使用 `sku,store_id,listed,units,cents`，主键为 SKU × 门店 × 自然月。新增数据是确定性构造的演示值，带有简单季节变化；原有四个月的原始记录、缺行和零销量样例保留。**有月份文件不代表所有查询都具备完整覆盖。** `listed=0` 表示未铺货，数量与金额均为 `0`；`listed=1,units=0,cents=0` 表示已铺货但零销量；已上市 SKU 在预期门店没有一行才是缺记录。金额用人民币分保存。
 

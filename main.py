@@ -76,6 +76,8 @@ def knowledge(data: DemoData) -> str:
     lines.append("【表使用指南】")
     for asset, (grain, keys, coverage, limits) in data.tables.items():
         lines.append(f"{asset}｜粒度：{grain}｜键：{keys}｜覆盖：{coverage}｜{limits}")
+    lines.append("【数据源能力目录】")
+    lines.extend(json.dumps(source.describe(), ensure_ascii=False) for source in data.sales_sources)
     lines.append("【分析框架】")
     lines.extend(f"{name}：{steps}。{limits}" for name, steps, limits in data.frameworks.values())
     return "\n".join(lines)

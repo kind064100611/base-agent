@@ -126,7 +126,8 @@ def render_trace(history: Iterable[StateSnapshot], question: str) -> Reply:
                 report = result.get("report") or {}
                 fields = ("status", "reason", "window_id", "current", "baseline", "scope_id", "skus", "evidence_id", "source")
                 summary = {field: result[field] for field in fields if field in result}
-                summary.update({field: report[field] for field in ("facts", "notes", "source") if report.get(field)})
+                summary.update({field: report[field] for field in ("facts", "notes", "source", "source_selection")
+                                if report.get(field)})
                 details.append(f"回执 {message.name} ({message.tool_call_id}) {inline(summary)}")
         step = metadata.get("step", "?")
         following = "、".join(snapshot.next) or "结束"

@@ -19,6 +19,7 @@ from langsmith import tracing_context
 from agent import IntentError, ModelBudgetExceeded, ModelError, Reply, ToolTrace, public_data_error
 from agent_tools import (FINISH, MONTHLY, PLAN, SALES, WINDOW, ReportDraft, ReportReview, RequestTools, ToolState,
                          requests_sales)
+from data import SourceCapabilityError
 from session import render_trace
 
 
@@ -259,6 +260,10 @@ def run_react(
             if arguments.keys() - _available(ledger):
                 raise ValueError("本轮工具尚未开放；请先展示计划或取得所需证据。")
             scope = tools.approval_scope(actions) if needs_approval else None
+        except SourceCapabilityError as exc:
+            trace_tools(state["turn"], actions, True)
+            return {"messages": [error_message(call, str(exc)) for call in message.tool_calls],
+                    "reply": Reply("unsupported", str(exc)), "jump_to": "end"}
         except ValueError as exc:
             if actions:
                 trace_tools(state["turn"], actions, True)

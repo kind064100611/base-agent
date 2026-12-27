@@ -15,7 +15,7 @@ from agent import (INHERIT_FIELDS, CampaignIssue, Intent, PlanPreview, Report, R
                    campaign_failure, campaign_metrics, campaign_skus, campaign_window, mentions_store,
                    public_data_error, window_sales_report)
 from campaign import PRODUCTS, activity_reference, campaign_years
-from data import DemoData
+from data import DemoData, SourceCapabilityError
 from query_scope import NEEDS_BASELINE
 
 MONTHLY = "query_demo_data"
@@ -85,7 +85,8 @@ class DailyArgs(Args):
     window_id: str | None = Field(None, description="本次时间工具已回传的句柄，不是周编号或活动名。")
     scope_id: str | None = Field(None, description="活动外卖适售商品句柄，活动外卖必须使用；不可代替成交渠道。")
     product: str | None = Field(None, description="原话中的商品、品类、SKU 或别名；未指定为全部商品。")
-    region: str | None = Field(None, description="明确指定的已登记地区；不指定为全区。日表不能按单店查询。")
+    region: str | None = Field(None, description="明确指定的已登记地区；不指定为全区。")
+    store: str | None = Field(None, description="明确指定的单店编号；保留需求，由数据源能力目录判断是否支持。")
     channel: Literal["all", "delivery", "store"] = Field("all", description="实际成交渠道；all 包含所有渠道。")
     metrics: Labels | None = Field(None, description="明确指定指标则保留；默认净销售额和净销量。")
     breakdown: bool = Field(False, description="对两期全渠道变化按渠道拆贡献。需要已经核验的两个时间窗口。")
@@ -236,7 +237,7 @@ class RequestTools:
         with tracing_context(enabled=False):
             try:
                 result = self.tools[name].invoke(arguments)
-            except CampaignIssue as exc:
+            except (CampaignIssue, SourceCapabilityError) as exc:
                 report = campaign_failure(self.data, exc)
                 if name == SALES:
                     self._discard_daily()
@@ -435,8 +436,8 @@ class RequestTools:
         return selected
 
     def daily_contract(self, args: DailyArgs) -> dict:
-        if args.unsupported or any(mentions_store(self.question, store) for store in self.data.stores):
-            raise CampaignIssue("unsupported", "日销售不支持所指定的限制或单店范围，不扩大查询。")
+        if args.unsupported:
+            raise CampaignIssue("unsupported", "不支持所指定的限制，不扩大查询。")
         if args.window_id is not None:
             window = self._get_window(args.window_id)
         else:
@@ -448,8 +449,7 @@ class RequestTools:
                           or {area for area in self.data.regions if area in inherited})
         if (args.region is not None and args.region not in self.data.regions) or (stated_regions and stated_regions != {args.region}):
             raise CampaignIssue("needs_input", "请保留原问指定的唯一地区，不能扩大为全区。")
-        if any(mentions_store(inherited, store) for store in self.data.stores):
-            raise CampaignIssue("unsupported", "上一问指定单店，但日销售没有单店维度。")
+        store_requested = args.store is not None or any(mentions_store(scope_text, store) for store in self.data.stores)
         campaign_delivery = window["kind"] == "campaign" and args.channel == "delivery"
         if campaign_delivery and not any(word in self.question for word in ("外卖", "外送")):
             raise CampaignIssue("needs_input", "活动时段不是渠道，只有本轮明确限定外卖才查活动外卖。")
@@ -484,8 +484,15 @@ class RequestTools:
         if labels is None and inherited:
             labels = [name for name in self.data.metric_names if name in inherited] or None
         metrics = campaign_metrics(self.data, tuple(labels) if labels else None)
+        filters = tuple(name for name, enabled in (("sku", args.product is not None or campaign_delivery),
+                                                   ("region", args.region is not None), ("store", store_requested),
+                                                   ("channel", args.channel != "all")) if enabled)
+        selection = self.data.select_sales_source(window["kind"], metrics, filters=filters,
+                                                  groups=("channel",) if args.breakdown else (),
+                                                  compare=bool(window.get("baseline") or window.get("baseline_note")))
         return {"window": window, "skus": skus, "subject": subject, "region": args.region, "channel": args.channel,
-                "metrics": [metric.name for metric in metrics], "breakdown": args.breakdown, "eligible_only": campaign_delivery}
+                "metrics": [metric.name for metric in metrics], "breakdown": args.breakdown, "eligible_only": campaign_delivery,
+                "source_selection": selection}
 
     def approval_scope(self, calls: dict[str, dict]) -> dict | None:
         if SALES not in calls:
