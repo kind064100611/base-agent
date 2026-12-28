@@ -21,6 +21,11 @@ from agent_tools import (FINISH, MONTHLY, PLAN, SALES, WINDOW, ReportDraft, Repo
                          requests_sales)
 from data import SourceCapabilityError
 from session import render_trace
+import tool_results as receipts
+
+
+ERROR_VALIDATOR = receipts.validator(receipts.ERROR_FEEDBACK)
+REPORT_FEEDBACK_VALIDATOR = receipts.validator(receipts.REPORT_FEEDBACK)
 
 
 def reported_tokens(response: object) -> int | None:
@@ -158,9 +163,11 @@ def run_react(
     legacy_resume: bool = False,
     trace_history: bool = False,
 ) -> Reply:
-    def error_message(call, message: str) -> ToolMessage:
-        return ToolMessage(json.dumps({"status": "not_executed", "reason": message}, ensure_ascii=False),
-                           name=call["name"], tool_call_id=call["id"], status="error")
+    def error_message(call, reason: str, *, failed: bool = False) -> ToolMessage:
+        content = receipts.validated_json(ERROR_VALIDATOR, {
+            "status": "error" if failed else "not_executed", "reason": reason or "工具未能完成调用。",
+        })
+        return ToolMessage(content, name=call["name"], tool_call_id=call["id"], status="error")
 
     def fallback(state: ReActState, ledger: ToolState) -> Reply:
         if ledger.latest in state["rejected_scope"]:
@@ -363,16 +370,18 @@ def run_react(
             elif call["name"] == WINDOW and result["status"] == "needs_input":
                 clarification = tools.state.evidence[result["evidence_id"]]
                 update["reply"] = Reply("needs_input", clarification.render())
-            message = ToolMessage(json.dumps(result, ensure_ascii=False), name=call["name"], tool_call_id=call["id"])
+            content = (receipts.validated_json(REPORT_FEEDBACK_VALIDATOR, result) if call["name"] == FINISH
+                       else json.dumps(result, ensure_ascii=False, allow_nan=False))
+            message = ToolMessage(content, name=call["name"], tool_call_id=call["id"])
         except (IntentError, ValueError) as exc:
             message = error_message(call, public_data_error(tools.data, exc))
         except GraphBubbleUp:
             raise
         except Exception as exc:
-            reason = f"工具 {call['name']} 执行异常（{type(exc).__name__}），本次未完成。"
+            detail = str(exc) if isinstance(exc, receipts.ToolResultError) else f"执行异常（{type(exc).__name__}）。"
+            reason = f"工具 {call['name']}：{detail} 本次未完成。"
             update["reply"] = stopped(state, tools.state, "error", reason)
-            message = ToolMessage(json.dumps({"status": "error", "reason": reason}, ensure_ascii=False),
-                                  name=call["name"], tool_call_id=call["id"], status="error")
+            message = error_message(call, reason, failed=True)
         batch_terminated = update.get("reply") is not None
         revision += 1
         update.update(messages=[message], ledger=Ledger(revision, deepcopy(tools.state)))

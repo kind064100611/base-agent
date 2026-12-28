@@ -1,4 +1,5 @@
 """LangChain tools and the verified state of one online request."""
+from copy import deepcopy
 from dataclasses import InitVar, asdict, dataclass, field
 from datetime import date, timedelta
 import csv
@@ -17,6 +18,7 @@ from agent import (INHERIT_FIELDS, CampaignIssue, Intent, PlanPreview, Report, R
 from campaign import PRODUCTS, activity_reference, campaign_years
 from data import DemoData, SourceCapabilityError
 from query_scope import NEEDS_BASELINE
+import tool_results as receipts
 
 MONTHLY = "query_demo_data"
 FINISH = "finish_report"
@@ -131,6 +133,24 @@ class PlanArgs(Args):
     delivery_ref: DeliveryRef | None = Field(None, description="计划使用适售目录时，提供用户明确限定外卖渠道的原话依据。")
 
 
+EVIDENCE_VALIDATOR = receipts.validator(receipts.EVIDENCE)
+DRAFT_VALIDATOR = receipts.validator(receipts.DRAFT)
+RESULT_VALIDATORS = {
+    PLAN: receipts.validator(receipts.obj(status={"const": "plan_displayed"}, requires_confirmation={"const": False},
+                                          steps={**receipts.array(PlanStep.model_json_schema(), 1), "maxItems": 6})),
+    MONTHLY: EVIDENCE_VALIDATOR,
+    SALES: receipts.validator(receipts.SALES_RESULT),
+    WINDOW: receipts.validator({"anyOf": [receipts.WINDOW, receipts.LIMITED_EVIDENCE]}),
+    PRODUCTS: receipts.validator({"anyOf": [receipts.PRODUCTS, receipts.LIMITED_EVIDENCE]}),
+}
+
+
+def report_payload(report: Report) -> dict:
+    payload = asdict(report)
+    payload.pop("continuation")
+    return payload
+
+
 @dataclass
 class ToolState:
     """Committed business observations carried between graph nodes, not tool or DB objects."""
@@ -234,23 +254,41 @@ class RequestTools:
                 "steps": [step.model_dump() for step in steps]}
 
     def invoke(self, name: str, arguments: dict) -> dict | ReportDraft:
-        with tracing_context(enabled=False):
-            try:
-                result = self.tools[name].invoke(arguments)
-            except (CampaignIssue, SourceCapabilityError) as exc:
-                report = campaign_failure(self.data, exc)
-                if name == SALES:
-                    self._discard_daily()
-                    result = self._record(report)
-                    self.state.daily_result = result
-                else:
-                    self._clear_error(name)
-                    result = self._record(report)
-                    if name in (WINDOW, PRODUCTS):
-                        self.state.prerequisite_errors[name] = result["evidence_id"]
-                return result
-            self._clear_error(name)
+        before = deepcopy(self.state)
+        try:
+            result = self._invoke(name, arguments)
+            if name == FINISH:
+                if not isinstance(result, ReportDraft):
+                    raise receipts.ToolResultError("报告工具没有返回草稿。")
+                receipts.validated_json(DRAFT_VALIDATOR, {"reply": asdict(result.reply), "evidence": {
+                    key: report_payload(report) for key, report in result.evidence.items()
+                }})
+            else:
+                receipts.validated_json(RESULT_VALIDATORS[name], result)
             return result
+        except receipts.ToolResultError:
+            # Do not publish evidence, cached results or handles written by an invalid tool call.
+            self.state = before
+            raise
+
+    def _invoke(self, name: str, arguments: dict) -> dict | ReportDraft:
+        try:
+            with tracing_context(enabled=False):
+                result = self.tools[name].invoke(arguments)
+        except (CampaignIssue, SourceCapabilityError) as exc:
+            report = campaign_failure(self.data, exc)
+            if name == SALES:
+                self._discard_daily()
+                result = self._record(report)
+                self.state.daily_result = result
+            else:
+                self._clear_error(name)
+                result = self._record(report)
+                if name in (WINDOW, PRODUCTS):
+                    self.state.prerequisite_errors[name] = result["evidence_id"]
+            return result
+        self._clear_error(name)
+        return result
 
     def _clear_error(self, name: str) -> None:
         if key := self.state.prerequisite_errors.pop(name, None):
@@ -263,13 +301,13 @@ class RequestTools:
 
     def _record(self, report: Report) -> dict:
         state = self.state
+        key = f"e{state.serial + 1}"
+        result = {"status": report.status, "evidence_id": key, "report": report_payload(report)}
+        receipts.validated_json(EVIDENCE_VALIDATOR, result)
         state.serial += 1
-        key = f"e{state.serial}"
         state.evidence[key] = report
         state.latest = key
-        payload = asdict(report)
-        payload.pop("continuation")
-        return {"status": report.status, "evidence_id": key, "report": payload}
+        return result
 
     def _discard_daily(self) -> None:
         if self.state.daily_result is not None:

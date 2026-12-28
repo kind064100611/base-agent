@@ -1,4 +1,5 @@
 from contextlib import redirect_stdout
+from dataclasses import replace
 from datetime import date
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from io import StringIO
@@ -16,7 +17,7 @@ from unittest.mock import Mock, patch
 
 import anthropic
 
-from agent import Agent, Intent, ModelError, Reply
+from agent import Agent, Intent, ModelError, Reply, build_report
 from agent_tools import FINISH, MONTHLY, PLAN, PRODUCTS, SALES, WINDOW, ReportReview, RequestTools
 from campaign import CampaignPlan
 from data import DEFAULT_DATA, DemoData, SourceCapabilityError
@@ -24,6 +25,7 @@ from gateway import MAX_ROUNDS, Gateway
 from main import command, main, session_command
 from react_agent import MeteredReview
 from session import SessionStore
+from tool_results import ToolResultError
 
 CASES = [json.loads(line) for line in Path(__file__).with_name("golden.jsonl").read_text(encoding="utf-8").splitlines()]
 
@@ -879,6 +881,77 @@ class DailyDataTests(unittest.TestCase):
         self.assertIn("净销量 13 件；净销售额 364.00 元", delivery.text)
         self.assertIn("data/daily_sales/2026-08-07.csv", all_channels.text)
         self.assertIn("data/daily_sales/2026-08-07.csv", delivery.text)
+
+
+class ToolResultTests(unittest.TestCase):
+    def setUp(self):
+        self.data = DemoData()
+        self.addCleanup(self.data.db.close)
+
+    def test_bad_nested_metric_is_not_added_to_evidence(self):
+        query = {"kind": "actuals", "product": "晨光", "period": "2026-06"}
+        report = build_report(self.data, Intent.parse(query), {})
+        metric = replace(report.sales.current[0], integer="16")
+        broken = replace(report, sales=replace(report.sales, current=(metric,)))
+        execute = Mock(side_effect=[broken, report])
+        tools = RequestTools("6 月晨光卖了多少？", 2026, self.data, execute)
+        with self.assertRaisesRegex(ToolResultError, r"report\.sales\.current\.0\.integer"):
+            tools.invoke(MONTHLY, query)
+        self.assertEqual(tools.state.evidence, {})
+        self.assertEqual(tools.state.monthly_cache, {})
+        self.assertEqual(tools.invoke(MONTHLY, query)["evidence_id"], "e1")
+
+    def test_tool_receipt_schemas_reject_missing_fields_bad_dates_and_wrong_shapes(self):
+        tools = RequestTools("秋奶外卖卖了多少？", 2026, self.data, Mock())
+        for tool, params, output in (
+            (PRODUCTS, {}, {"status": "ok", "skus": ["MT01"], "source": "data/delivery_products.csv"}),
+            (WINDOW, {"kind": "campaign", "event": "秋奶"}, {
+                "status": "ok", "window_id": "window_" + "0" * 32, "kind": "campaign",
+                "current": ["秋奶", "2026-08-40", "2026-08-09"], "baseline": None,
+                "baseline_note": None, "sources": ["data/campaign_windows.csv"], "comparison": None,
+            }),
+            (PLAN, {"steps": [{"tools": [WINDOW], "action": "查日期。"}]}, {
+                "status": "plan_displayed", "requires_confirmation": False, "steps": ["查日期。"],
+            }),
+            (SALES, {"day": "2026-06-07"}, {"status": "complete", "evidence_id": "e1", "report": {
+                "status": "complete", "facts": [], "notes": [], "source": "", "sales": None,
+            }}),
+            (FINISH, {"evidence_ids": ["e1"], "narrative": NARRATIVE}, {"status": "report_reviewed"}),
+        ):
+            with self.subTest(tool=tool), patch.object(type(tools.tools[tool]), "invoke", return_value=output):
+                with self.assertRaises(ToolResultError):
+                    tools.invoke(tool, params)
+
+    def test_invalid_tool_output_stops_graph_and_rolls_back_written_evidence(self):
+        directory = self.enterContext(TemporaryDirectory())
+        store = SessionStore(Path(directory) / "trace.sqlite3")
+        self.addCleanup(store.close)
+        client = Mock()
+        send = client.with_options.return_value.messages.create
+        send.return_value = tool_message((MONTHLY, {"kind": "actuals", "product": "晨光", "period": "2026-06"}))
+        gateway = FixtureGateway("test-model", client)
+        gateway.sessions, gateway.session_id = store, "bad-receipt"
+        original = RequestTools.query_demo_data
+
+        def query_demo_data(tools, **params):
+            receipt = original(tools, **params)
+            receipt.pop("evidence_id")
+            return receipt
+
+        with patch.object(RequestTools, MONTHLY, query_demo_data):
+            reply = Agent(gateway, self.data).ask("6 月晨光卖了多少？")
+        self.assertEqual(reply.status, "error", reply.text)
+        self.assertIn("JSON Schema", reply.text)
+        self.assertNotIn("净销量 16 件", reply.text)
+        send.assert_called_once()
+        state = store.latest().checkpoint["channel_values"]
+        self.assertEqual(state["ledger"].value.evidence, {})
+        self.assertEqual(state["ledger"].value.monthly_cache, {})
+        self.assertEqual(state["reply"], reply)
+        message = state["messages"][-1]
+        self.assertEqual(message.tool_call_id, f"call_{MONTHLY}_0")
+        self.assertEqual(message.status, "error")
+        self.assertEqual(json.loads(message.content)["status"], "error")
 
 
 class SalesSourceTests(unittest.TestCase):
