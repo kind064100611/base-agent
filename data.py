@@ -9,9 +9,10 @@ import sqlite3
 from query_scope import is_month
 
 DEFAULT_DATA = Path(__file__).resolve().with_name("data")
-SOURCE = "合成营业数据 sales_demo@v1"
+SOURCE = "合成营业数据 sales@v1"
 METRIC_VERSION = "metrics@v1"
 DAILY_CHANNELS = ("store", "delivery")
+DAILY_COLUMNS = ["sku", "product_name", "region", "delivery", "units", "cents"]
 
 # Registered readers are static. The catalog can narrow, but cannot invent, their capabilities.
 SOURCE_READERS = {
@@ -110,7 +111,7 @@ def catalog_rows(path: Path, header: list[str], optional: tuple[str, ...] = ()):
         raise ValueError(f"{path}: 没有记录")
 
 
-class DemoData:
+class BusinessData:
     def __init__(self, data_dir: Path | None = None):
         root = self.root = data_dir if data_dir is not None else DEFAULT_DATA
         # The synchronous CLI waits for its one serialized ToolNode batch before using this connection again.
@@ -161,7 +162,7 @@ class DemoData:
                 if label in self.metric_names:
                     raise ValueError(f"{where}: 指标名称或别名重复")
                 self.metric_names[label] = metric
-                text = definition if label == name else f"本 Demo 用{name}口径：{definition}"
+                text = definition if label == name else f"当前采用{name}口径：{definition}"
                 self.definitions[label] = (text, "data/metrics.csv")
             self.metrics[name] = metric
 
@@ -243,7 +244,7 @@ class DemoData:
         return getattr(self, SOURCE_READERS[selection["executor"]][view])
 
     def intent_catalog(self) -> dict:
-        """Public demo metadata for interpretation; no sales rows or personal aliases."""
+        """Public sales metadata for interpretation; no sales rows or personal aliases."""
         return {
             "monthly_files": sorted(self.periods),
             "daily_files": sorted(file.stem for file in (self.root / "daily_sales").glob("*.csv")),
@@ -312,11 +313,15 @@ class DemoData:
                         if item.launch_month <= day.isoformat()[:7]
                         for area in self.regions for channel in DAILY_CHANNELS}
             seen = set()
-            for where, (sku, area, channel, raw_units, raw_cents) in csv_rows(
-                    path, ["sku", "region", "channel", "units", "cents"]):
+            for where, (sku, product_name, area, delivery, raw_units, raw_cents) in csv_rows(path, DAILY_COLUMNS):
+                if delivery not in ("true", "false"):
+                    raise ValueError(f"{where}: delivery 必须为 true（外卖）或 false（门店）")
+                channel = "delivery" if delivery == "true" else "store"
                 key = sku, area, channel
                 if key not in expected or key in seen:
                     raise ValueError(f"{where}: SKU/地区/渠道不在当日覆盖范围或记录重复")
+                if product_name != self.products[sku].name:
+                    raise ValueError(f"{where}: 商品名与商品目录中的 SKU 不一致")
                 seen.add(key)
                 try:
                     day_units, day_cents = int(raw_units), int(raw_cents)

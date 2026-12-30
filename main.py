@@ -1,4 +1,4 @@
-"""Interactive synthetic sales demo, with an inference-free structured query path."""
+"""Interactive sales assistant, with an inference-free structured query path."""
 import argparse
 import csv
 from datetime import date
@@ -11,10 +11,14 @@ from uuid import uuid4
 
 from agent import Agent, Intent, IntentError, ModelError, Reply, model_error_reply
 from campaign import CampaignPlan
-from data import DemoData
+from data import BusinessData
 from gateway import MAX_MODEL_TOKENS, Gateway
 from query_scope import is_month
 from session import DEFAULT_SESSION_DB, SessionStore
+from support_rag import DATA_NOTICE, SupportKnowledge
+
+DEFAULT_MODEL = "anthropic/openai/gpt-6.2-sol"
+DEFAULT_CUSTOMER = "customer-alice"  # Local fixture identity, not OS authentication.
 
 HELP = """/sales 对象 YYYY-MM [地区=华东] [门店=E1] [指标=净销量] [对比=同比|环比|YYYY-MM] [分析=原因]
 /sales 不调用模型；对象可用 SKU、商品、品类或个人别名。含空格请加引号。
@@ -55,7 +59,7 @@ def parse_sales(text: str) -> Intent:
                   metrics=(metric,) if metric else None, store=fields.get("store"))
 
 
-def catalog(data: DemoData) -> str:
+def catalog(data: BusinessData) -> str:
     lines = [f"{len(data.products)} 个 SKU｜{len(data.categories)} 个品类｜{len(data.periods)} 个自然月文件"]
     if data.periods:
         lines.append(f"月份文件：{min(data.periods)} 至 {max(data.periods)}。有文件不代表每款商品覆盖完整。")
@@ -70,7 +74,7 @@ def catalog(data: DemoData) -> str:
     return "\n".join(lines)
 
 
-def knowledge(data: DemoData) -> str:
+def knowledge(data: BusinessData) -> str:
     lines = ["【业务术语】", *(f"{term}：{text}" for term, text in data.business_terms.items()), "【指标】"]
     lines.extend(f"{metric.name}：{metric.definition}" for metric in data.metrics.values())
     lines.append("【表使用指南】")
@@ -137,8 +141,11 @@ def session_command(agent: Agent, model: Gateway, text: str) -> Reply:
             return Reply("needs_input", "没有可恢复的会话。")
         key = saved.config["configurable"]["thread_id"]
         payload = store.request(saved)
+        model.validate_saved_session(saved)
         previous = Intent.parse(payload["previous"]) if payload.get("previous") else None
-    except (OSError, sqlite3.Error, ValueError, IntentError) as exc:
+    except IntentError as exc:
+        return Reply("needs_input", str(exc))
+    except (OSError, sqlite3.Error, ValueError) as exc:
         return Reply("error", f"读取会话检查点异常（{type(exc).__name__}），本次未完成。")
     if name == "/trace":
         return model.resume(payload, lambda action: agent.query_for_resume(action, previous), data=agent.data,
@@ -167,23 +174,37 @@ def session_command(agent: Agent, model: Gateway, text: str) -> Reply:
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="本地门店销售问数 Demo（合成数据）")
-    parser.add_argument("--model", default=os.environ.get("BASE_AGENT_MODEL"), help="本机代理返回的模型 ID；不设置可离线使用命令")
-    parser.add_argument("--offline", action="store_true", help="禁用模型，忽略 BASE_AGENT_MODEL")
+    parser = argparse.ArgumentParser(description="本地销售问数和客服 RAG（合成数据）")
+    parser.add_argument("--model", default=os.environ.get("BASE_AGENT_MODEL") or DEFAULT_MODEL,
+                        help=f"覆盖默认模型（{DEFAULT_MODEL}）")
+    parser.add_argument("--offline", action="store_true", help="只启用离线命令，不加载模型或客服身份")
     parser.add_argument("--session-db", type=Path, default=DEFAULT_SESSION_DB, help="本地会话检查点数据库")
+    parser.add_argument("--customer", help=f"覆盖默认本地客户身份（{DEFAULT_CUSTOMER}，不是登录认证）")
+    parser.add_argument("--rag-config", type=Path, help="本地 RAG 切片、召回和重排参数 JSON")
     parser.add_argument("--require-approval", action="store_true", help="在线查询经营实绩前暂停等待批准（默认自动执行）")
     parser.add_argument("--max-model-tokens", type=int, default=MAX_MODEL_TOKENS,
-                        help="每个问题的模型 token 累计上限（默认 %(default)s）")
+                        help="每个问题的模型 token 预算（不计缓存读取；默认 %(default)s）")
     args = parser.parse_args()
     if args.max_model_tokens <= 0:
         parser.error("--max-model-tokens 必须是正整数。")
+    online = bool(args.model and not args.offline)
+    if not online and (args.rag_config or args.customer):
+        parser.error("客服问答需要配置在线模型；离线检索请运行 support_rag.py。")
     try:
-        data = DemoData()
+        data = BusinessData()
     except (OSError, ValueError, csv.Error, sqlite3.Error) as exc:
-        parser.exit(1, f"[error]\n无法加载演示数据：{exc}\n")
-    sessions = None
+        parser.exit(1, f"[error]\n无法加载业务数据：{exc}\n")
+    sessions = support = model = None
     try:
-        model = Gateway(args.model, catalog=data.intent_catalog()) if args.model and not args.offline else None
+        if online:
+            customer = DEFAULT_CUSTOMER if args.customer is None else args.customer
+            try:
+                support = SupportKnowledge(args.rag_config)
+            except (OSError, ValueError) as exc:
+                parser.exit(1, f"[error]\n无法加载客服知识资料：{exc}\n")
+            if customer and not any(item.owner == customer for item in support.waybills.values()):
+                parser.error("客服数据中没有当前配置的客户身份。")
+            model = Gateway(args.model, catalog=data.intent_catalog(), support=support, customer=customer or None)
         if getattr(model, "sessions", False) is None:
             try:
                 sessions = SessionStore(args.session_db)
@@ -212,6 +233,8 @@ def main() -> None:
         agent.on_model_plan = show_model_plan
         agent.on_tool_round = show_tool_round
         print(f"合成营业数据｜{'自然语言 + 离线命令' if model else '离线命令'}｜/help 查看用法")
+        if support:
+            print(DATA_NOTICE + " 请勿输入真实运单号、手机号或地址。")
         awaiting_approval = False
         while True:
             try:
@@ -258,6 +281,8 @@ def main() -> None:
     finally:
         if sessions is not None:
             sessions.close()
+        if support is not None:
+            support.db.close()
         data.db.close()
 
 

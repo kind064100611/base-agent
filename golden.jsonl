@@ -2,7 +2,7 @@
 {"question":"给我解释净销售额","intent":{"kind":"definition","term":"净销售额"},"status":"complete","contains":["扣除退款","人民币"]}
 {"question":"同比怎么算？","intent":{"kind":"definition","term":"同比"},"status":"complete","contains":["去年同一期间","基期为零"]}
 {"question":"环比是怎么定义的？","intent":{"kind":"definition","term":"环比"},"status":"complete","contains":["上一个期间"]}
-{"question":"这里说的销售额是什么口径？","intent":{"kind":"definition","term":"销售额"},"status":"complete","contains":["本 Demo 用净销售额口径"]}
+{"question":"这里说的销售额是什么口径？","intent":{"kind":"definition","term":"销售额"},"status":"complete","contains":["当前采用净销售额口径"]}
 {"question":"你们的销量扣退货吗？","intent":{"kind":"definition","term":"销量"},"status":"complete","contains":["减退货件数"]}
 {"question":"毛利率是什么意思？","intent":{"kind":"definition","term":"毛利率"},"status":"insufficient_data","contains":["无法确认"]}
 {"question":"请解释净销量是什么，不要查具体商品","intent":{"kind":"definition","term":"净销量"},"status":"complete","contains":["单位为件"]}

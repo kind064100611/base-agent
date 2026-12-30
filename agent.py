@@ -8,7 +8,7 @@ import re
 from typing import Callable, Protocol, Sequence
 
 from campaign import CampaignPlan
-from data import METRIC_VERSION, SOURCE, DemoData, Metric, Sales, SourceCapabilityError, delta
+from data import METRIC_VERSION, SOURCE, BusinessData, Metric, Sales, SourceCapabilityError, delta
 from query_scope import NEEDS_BASELINE, baseline, is_comparison, is_month
 
 
@@ -138,6 +138,13 @@ class Report:
     sales: SalesEvidence | None = None
     continuation: Intent | None = None
     source_selection: dict | None = None
+    retrieval: dict | None = None
+    domain: str | None = None
+    waybill_number: str | None = None
+    waybill_revision: str | None = None
+    case_facts: dict | None = None
+    policy_basis: dict | None = None
+    case_check: dict | None = None
 
     def render(self) -> str:
         return "\n".join(filter(None, (*self.facts, *self.notes, self.source)))
@@ -162,7 +169,7 @@ PlanPreview = Callable[[tuple[str, ...], bool], None]
 
 class Model(Protocol):
     def run(self, question: str, previous: dict | None, execute: Callable[[Intent], Report], *,
-            data: DemoData, trace_tools: ToolTrace, show_model_plan: PlanPreview,
+            data: BusinessData, trace_tools: ToolTrace, show_model_plan: PlanPreview,
             aliases: dict[str, str] | None = None) -> Reply: ...
 
 
@@ -190,11 +197,11 @@ class CampaignIssue(ValueError):
         self.status = status
 
 
-def public_data_error(data: DemoData, exc: Exception) -> str:
+def public_data_error(data: BusinessData, exc: Exception) -> str:
     return str(exc).replace(f"{data.root.absolute()}{os.sep}", "data/")
 
 
-def campaign_failure(data: DemoData, exc: Exception) -> Report:
+def campaign_failure(data: BusinessData, exc: Exception) -> Report:
     if isinstance(exc, CampaignIssue):
         return Report(exc.status, (), (str(exc),), "")
     if isinstance(exc, SourceCapabilityError):
@@ -206,19 +213,19 @@ def campaign_failure(data: DemoData, exc: Exception) -> Report:
     return Report("insufficient_data", (), (detail,), "")
 
 
-def campaign_event(data: DemoData, label: str) -> str:
+def campaign_event(data: BusinessData, label: str) -> str:
     if event := data.event_names.get(label.casefold()):
         return event
     raise CampaignIssue("needs_input", "请指定已登记的活动，例如秋奶。")
 
 
-def campaign_window(data: DemoData, event: str, year: int) -> tuple[date, date]:
+def campaign_window(data: BusinessData, event: str, year: int) -> tuple[date, date]:
     if window := data.campaign_window(event, year):
         return window
     raise CampaignIssue("insufficient_data", f"活动日历未登记 {year} 年「{event}」的日期范围。")
 
 
-def campaign_skus(data: DemoData, catalogue: tuple[str, ...], products: tuple[str, ...] | None) -> tuple[str, ...]:
+def campaign_skus(data: BusinessData, catalogue: tuple[str, ...], products: tuple[str, ...] | None) -> tuple[str, ...]:
     if products is None:
         return catalogue
     selected = []
@@ -233,7 +240,7 @@ def campaign_skus(data: DemoData, catalogue: tuple[str, ...], products: tuple[st
     return tuple(dict.fromkeys(selected))
 
 
-def campaign_metrics(data: DemoData, labels: tuple[str, ...] | None) -> tuple[Metric, ...]:
+def campaign_metrics(data: BusinessData, labels: tuple[str, ...] | None) -> tuple[Metric, ...]:
     if labels is None:
         return tuple(data.metrics.values())
     if any(label not in data.metric_names for label in labels):
@@ -250,7 +257,7 @@ class CampaignSales:
     files: tuple[str, ...]
     comparison_year: int | None
 
-    def report(self, data: DemoData, selection: dict) -> Report:
+    def report(self, data: BusinessData, selection: dict) -> Report:
         facts = [f"{self.event}｜外卖｜{self.sales.period}（含首尾）", fmt_sales(self.sales, self.metrics) + "。",
                  f"外卖商品：{'、'.join(self.skus)}（外卖渠道）。"]
         files, notes = tuple(self.files), ()
@@ -267,7 +274,7 @@ class CampaignSales:
                 change = "；".join(delta(metric.value(self.sales), metric.value(base), metric) for metric in self.metrics)
                 facts.append(f"两期活动窗口比较：{change}。")
         return Report("partial" if notes else "complete", tuple(facts), notes,
-                      f"来源：合成演示数据（data/business_terms.csv、data/campaign_windows.csv、"
+                      f"来源：合成样例数据（data/business_terms.csv、data/campaign_windows.csv、"
                       f"data/products.csv、data/delivery_products.csv、{'、'.join(files)}）；"
                       f"指标口径：{METRIC_VERSION}（data/metrics.csv）。",
                       SalesEvidence("day", self.sales.period, self.skus, "delivery", metric_values(self.sales, self.metrics),
@@ -275,7 +282,7 @@ class CampaignSales:
                       source_selection=selection)
 
 
-def campaign_report(data: DemoData, plan: CampaignPlan, show_plan: Callable[[CampaignPlan], None]) -> Report:
+def campaign_report(data: BusinessData, plan: CampaignPlan, show_plan: Callable[[CampaignPlan], None]) -> Report:
     try:
         event = campaign_event(data, plan.event)
         metrics = campaign_metrics(data, plan.metrics)
@@ -290,7 +297,7 @@ def campaign_report(data: DemoData, plan: CampaignPlan, show_plan: Callable[[Cam
         return campaign_failure(data, exc)
 
 
-def daily_report(data: DemoData, intent: Intent, aliases: dict[str, str]) -> Report:
+def daily_report(data: BusinessData, intent: Intent, aliases: dict[str, str]) -> Report:
     selection = None
     try:
         region = None if intent.region in (None, "all") else intent.region
@@ -353,7 +360,7 @@ def _channel_contributions(current: dict[str, Sales], baseline: dict[str, Sales]
     return facts, evidence
 
 
-def window_sales_report(data: DemoData, window: dict, skus: Sequence[str], metrics: tuple[Metric, ...], *,
+def window_sales_report(data: BusinessData, window: dict, skus: Sequence[str], metrics: tuple[Metric, ...], *,
                         subject: str, region: str | None, channel: str, breakdown: bool,
                         eligible_only: bool, source_selection: dict) -> Report:
     def label(span: Sequence[str]) -> str:
@@ -437,7 +444,7 @@ def window_sales_report(data: DemoData, window: dict, skus: Sequence[str], metri
                   source_selection=source_selection)
 
 
-def build_report(data: DemoData, intent: Intent, aliases: dict[str, str]) -> Report:
+def build_report(data: BusinessData, intent: Intent, aliases: dict[str, str]) -> Report:
     def note(text: str, status: str = "needs_input") -> Report:
         return Report(status, (), (text,), "")
     if intent.kind == "clarify":
@@ -470,7 +477,7 @@ def build_report(data: DemoData, intent: Intent, aliases: dict[str, str]) -> Rep
         return note("找到多个同名商品或品类，请选择：" + "、".join(sorted(candidates)) + "。" if candidates else
                     "没找到这款商品或品类，请核对名称或提供 SKU。")
     if intent.region not in (None, "all", *data.regions):
-        return note(f"这个地区不在 Demo 范围内，请选择{'、'.join(data.regions)}或全部区域。")
+        return note(f"这个地区不在当前业务范围内，请选择{'、'.join(data.regions)}或全部区域。")
     region = intent.region if intent.region in data.regions else None
     store = data.store_id(intent.store) if intent.store is not None else None
     if intent.store is not None and store is None:
@@ -552,7 +559,7 @@ def build_report(data: DemoData, intent: Intent, aliases: dict[str, str]) -> Rep
 
 
 class Agent:
-    def __init__(self, model: Model | None, data: DemoData):
+    def __init__(self, model: Model | None, data: BusinessData):
         self.model, self.data = model, data
         self.previous: Intent | None = None
         self.pending: str | None = None

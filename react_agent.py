@@ -17,9 +17,10 @@ from langgraph.types import Command, interrupt
 from langsmith import tracing_context
 
 from agent import IntentError, ModelBudgetExceeded, ModelError, Reply, ToolTrace, public_data_error
-from agent_tools import (FINISH, MONTHLY, PLAN, SALES, WINDOW, ReportDraft, ReportReview, RequestTools, ToolState,
-                         requests_sales)
+from agent_tools import (FINISH, MY_WAYBILLS, PLAN, WAYBILL, WINDOW, ReportDraft, ReportReview,
+                         RequestTools, ToolState, requests_sales)
 from data import SourceCapabilityError
+from rag_models import RAGSetupError
 from session import render_trace
 import tool_results as receipts
 
@@ -28,21 +29,24 @@ ERROR_VALIDATOR = receipts.validator(receipts.ERROR_FEEDBACK)
 REPORT_FEEDBACK_VALIDATOR = receipts.validator(receipts.REPORT_FEEDBACK)
 
 
-def reported_tokens(response: object) -> int | None:
+def reported_usage(response: object) -> tuple[int | None, int]:
+    """Return (budget tokens, cache-read tokens) from the proxy's Messages usage."""
     usage = getattr(response, "usage", None)
     counts = (getattr(usage, "input_tokens", None), getattr(usage, "output_tokens", None),
               getattr(usage, "cache_creation_input_tokens", None), getattr(usage, "cache_read_input_tokens", None))
     if any(type(value) is not int or value < 0 for value in counts[:2]):
-        return None
+        return None, 0
     if any(value is not None and (type(value) is not int or value < 0) for value in counts[2:]):
-        return None
-    return sum(value for value in counts if value is not None)
+        return None, 0
+    # The Messages counters for uncached input, cache writes and cache reads are disjoint.
+    return sum(value for value in counts[:3] if value is not None), counts[3] or 0
 
 
 @dataclass(frozen=True)
 class MeteredReview:
     review: ReportReview | None
     tokens: int | None
+    cache_read_tokens: int = 0
 
 
 class MessagesModel(BaseChatModel):
@@ -75,11 +79,21 @@ class MessagesModel(BaseChatModel):
             elif isinstance(message, AIMessage):
                 wire.append({"role": "assistant", "content": message.additional_kwargs["wire_content"]})
             elif isinstance(message, HumanMessage):
-                wire.append({"role": "user", "content": message.content})
+                content = message.content
+                if isinstance(content, str) and '"_customer"' in content:
+                    try:
+                        payload = json.loads(content)
+                    except ValueError:
+                        payload = None
+                    if isinstance(payload, dict) and "_customer" in payload:
+                        payload.pop("_customer")
+                        content = json.dumps(payload, ensure_ascii=False)
+                wire.append({"role": "user", "content": content})
             else:
                 raise ModelError("代理收到不支持的消息类型。")
         result = self.request_model(system, wire, kwargs.get("tool_definitions", []))
-        tokens = reported_tokens(result)
+        tokens, cache_reads = reported_usage(result)
+        usage = {"reported_tokens": tokens, "reported_cache_reads": cache_reads}
         try:
             stop_reason, content = getattr(result, "stop_reason", None), getattr(result, "content", None)
             if stop_reason not in ("end_turn", "tool_use") or not isinstance(content, list):
@@ -89,14 +103,14 @@ class MessagesModel(BaseChatModel):
             # Preserve the wire form, but keep token accounting local to graph state.
             wire_content = [block.model_dump(mode="json", exclude_none=True) if hasattr(block, "model_dump")
                             else vars(block).copy() for block in content]
-            message = AIMessage(content=text, additional_kwargs={"wire_content": wire_content, "reported_tokens": tokens},
+            message = AIMessage(content=text, additional_kwargs={"wire_content": wire_content, **usage},
                                 tool_calls=[{"name": name, "id": call_id, "args": args}
                                             for name, (call_id, args) in calls.items()])
         except ModelError as exc:
             # Malformed responses still consumed tokens; save the receipt, not their tool requests.
             text = "模型未返回可执行结果。"
             message = AIMessage(content=text, additional_kwargs={
-                "wire_content": [{"type": "text", "text": text}], "reported_tokens": tokens,
+                "wire_content": [{"type": "text", "text": text}], **usage,
                 "response_error": str(exc), "error_status": "error",
             })
         return ChatResult(generations=[ChatGeneration(message=message)])
@@ -118,6 +132,7 @@ class ReActState(AgentState):
     turn: int
     reviews: int
     model_tokens: int
+    cache_read_tokens: int
     model_token_limit: int
     rejected_scope: frozenset[str]
     reply: Reply | None
@@ -129,17 +144,10 @@ def _fallback(ledger: ToolState) -> Reply:
     if ledger.latest is None:
         raise IntentError("未取得可用于回答的证据。可以缩小查询范围，或用 /retry 重试。")
     report = ledger.evidence[ledger.latest]
+    if report.case_check is not None:
+        return Reply("partial", "个案核查结论未完成交付审核，暂不发布。")
     status = "partial" if report.status == "complete" else report.status
     return Reply(status, "模型未完成报告。以下仅为实际查证的结果，未确认是否完整回答原问。\n" + report.render())
-
-
-def _available(ledger: ToolState) -> set[str]:
-    allowed = {PLAN, MONTHLY, WINDOW, SALES} | ledger.planned_tools
-    if ledger.latest is None or ledger.pending_report:
-        allowed.discard(FINISH)
-    else:
-        allowed.add(FINISH)
-    return allowed
 
 
 def run_react(
@@ -172,18 +180,40 @@ def run_react(
     def fallback(state: ReActState, ledger: ToolState) -> Reply:
         if ledger.latest in state["rejected_scope"]:
             return Reply("needs_input", "已查询的数据范围未通过报告核对，未用其他范围的数字作答。")
+        if ledger.latest is not None:
+            try:
+                tools.validate_evidence({ledger.latest: ledger.evidence[ledger.latest]}, ledger=ledger)
+            except ValueError:
+                return Reply("needs_input", "上次查证的依据已失效，需重新查证；未发布旧内容。")
         return _fallback(ledger)
 
     def stopped(state: ReActState, ledger: ToolState, status: str, reason: str) -> Reply:
         if ledger.latest is None or ledger.latest in state["rejected_scope"]:
             return Reply(status, reason)
-        return Reply(status, reason + "\n\n中断前已核验（不是完整报告）：\n" + ledger.evidence[ledger.latest].render())
+        report = ledger.evidence[ledger.latest]
+        try:
+            tools.validate_evidence({ledger.latest: report}, ledger=ledger)
+        except ValueError:
+            return Reply(status, reason + " 此前依据已失效，未发布旧内容。")
+        if report.case_check is not None:
+            return Reply(status, reason + " 个案核查结论未完成交付审核，暂不发布。")
+        return Reply(status, reason + "\n\n中断前已核验（不是完整报告）：\n" + report.render())
 
     def stop_for_tokens(state: ReActState, ledger: ToolState, used: int | None) -> Reply:
         if used is None:
             return stopped(state, ledger, "error", "代理未返回可用的 token 用量，本次未完成。")
         return stopped(state, ledger, "budget_exhausted",
                        f"已达到模型 token 上限（{used:,} / {state['model_token_limit']:,}），本轮已结束。")
+
+    def reserves_report_review(ledger: ToolState) -> bool:
+        return tools.is_case_request(ledger) or ledger.request_intent in ("waybill", "support_info")
+
+    def offered_tools(state: ReActState) -> set[str]:
+        ledger = state["ledger"].value
+        allowed = tools.available(ledger)
+        if reserves_report_review(ledger) and state["turn"] + state["reviews"] >= max_rounds - 1:
+            return allowed & {FINISH}
+        return allowed
 
     @before_model(state_schema=ReActState, can_jump_to=["end"])
     def budget(state: ReActState, runtime):
@@ -192,22 +222,37 @@ def run_react(
         if state["model_tokens"] >= state["model_token_limit"]:
             return {"reply": stop_for_tokens(state, state["ledger"].value, state["model_tokens"]), "jump_to": "end"}
         used_rounds = state["turn"] + state["reviews"]
+        ledger = state["ledger"].value
         if used_rounds >= max_rounds:
-            reply = stopped(state, state["ledger"].value, "budget_exhausted",
+            reply = stopped(state, ledger, "budget_exhausted",
                             f"已达到模型轮次上限（{used_rounds} / {max_rounds}），本轮已结束。")
             return {"reply": reply, "jump_to": "end"}
+        if reserves_report_review(ledger) and (used_rounds >= max_rounds - 1
+                or (used_rounds == max_rounds - 2 and FINISH not in tools.available(ledger))):
+            reply = stopped(state, ledger, "budget_exhausted", "剩余预算不足以提交并审核有效报告。")
+            return {"reply": reply, "jump_to": "end"}
         return {"turn": state["turn"] + 1}
+
+    def case_plan_instruction(ledger: ToolState) -> str:
+        allowed = "、".join(sorted(tools.case_plan_tools(ledger)))
+        return f"请按已加载的规则编写本轮可执行的计划。本轮可规划的工具：{allowed}。依赖下一轮用户补充信息的动作不要列入本轮工具计划。"
 
     @wrap_model_call(state_schema=ReActState)
     def stage(request, handler):
         ledger = request.state["ledger"].value
-        allowed = _available(ledger)
+        allowed = offered_tools(request.state)
         offered = [tool for tool in request.tools if tool.name in allowed]
         last = request.messages[-1]
-        if ledger.planned_tools and isinstance(last, ToolMessage) and last.name == PLAN and last.status != "error":
+        instruction = None
+        if tools.is_case_request(ledger) and ledger.loaded_business_rule is not None and not ledger.planned_tools:
+            instruction = case_plan_instruction(ledger)
+        elif ledger.planned_tools and isinstance(last, ToolMessage) and last.name == PLAN and last.status != "error":
+            next_action = ("根据已有证据选择下一项查证动作。" if tools.is_case_request(ledger)
+                           else "本轮请调用计划的第一批查证工具。")
+            instruction = "公开执行计划已展示，不需要用户确认。" + next_action
+        if instruction is not None:
             system = request.system_message.text if request.system_message else ""
-            request = request.override(system_message=SystemMessage(
-                system + "\n公开执行计划已展示，不需要用户确认。本轮请调用计划的第一批查证工具。"))
+            request = request.override(system_message=SystemMessage(system + "\n" + instruction))
         try:
             return handler(request.override(tools=offered))
         except ModelError as exc:
@@ -230,31 +275,77 @@ def run_react(
     batch_terminated = False
     tool_lock = threading.Lock()
 
+    def review_direct_reply(state: ReActState, reply: Reply) -> dict:
+        ledger = state["ledger"].value
+        used_rounds = state["turn"] + state["reviews"]
+        if used_rounds >= max_rounds:
+            return {"reply": stopped(state, ledger, "budget_exhausted", "没有剩余轮次审核直接答复。")}
+        update = {"reviews": state["reviews"] + 1}
+        try:
+            audited = review_report(ReportDraft(reply, {}))
+        except ModelBudgetExceeded as exc:
+            return {**update, "reply": stopped(state, ledger, "budget_exhausted", str(exc))}
+        except ModelError as exc:
+            return {**update, "reply": stopped(state, ledger, "error", f"答复审核失败：{exc}")}
+        used = state["model_tokens"] + (audited.tokens or 0)
+        update["model_tokens"] = used
+        update["cache_read_tokens"] = state.get("cache_read_tokens", 0) + audited.cache_read_tokens
+        if audited.tokens is None or used >= state["model_token_limit"]:
+            return {**update, "reply": stop_for_tokens(state, ledger, None if audited.tokens is None else used)}
+        if audited.review is None:
+            return {**update, "reply": Reply("error", "答复审核未返回有效结果，未发布。")}
+        if audited.review.approved and audited.review.scope_matches:
+            return {**update, "reply": reply}
+        return {**update, "reply": Reply("needs_input", "这个问题需要先核实业务范围和证据。请明确查询对象或单号再继续。")}
+
     def dispatch(state: ReActState):
         message = state["messages"][-1]
         ledger = state["ledger"].value
         if not message.tool_calls:
             text = message.text.strip()
-            if not text:
-                if ledger.planned_tools and ledger.latest is None:
-                    return {"messages": [HumanMessage("计划已展示，无需确认，请继续执行查证。")], "jump_to": "model"}
-                return {"reply": fallback(state, ledger), "jump_to": "end"}
-            actuals = any(ch.isdecimal() for ch in text) and business_text(text)
-            used_tools = False
-            for item in reversed(state["messages"]):
-                if isinstance(item, HumanMessage) and item.content == initial_message:
-                    break  # Earlier turns' tool calls do not prevent a direct answer in this turn.
-                if isinstance(item, ToolMessage):
-                    used_tools = True
-                    break
-            if not used_tools and not (business_text(question) or actuals):
-                return {"reply": Reply("complete", text), "jump_to": "end"}
-            instruction = ("业务问题不直接交付自由文本。多步查询先单独展示计划；先按原问或合理默认确定比较关系，"
-                           "确实无法确定才澄清。已查证的结论通过报告工具提交。")
+            instruction = "业务问题须先用工具查证，多步先展示计划，再用报告工具提交。缺关键信息才澄清。"
+            if tools.support is not None:
+                intent = ledger.request_intent
+                if intent is None:
+                    instruction = "请先调用 route_request，用结构化字段声明本轮意图。"
+                elif intent in ("general", "unmatched_business", "clarify"):
+                    if not text:
+                        raise IntentError("模型未生成可用答复，可以用 /retry 重试。")
+                    if intent == "unmatched_business":
+                        reply = Reply("draft", "本轮未匹配到已登记的业务规则。以下仅为待审核草案，未登记、未执行。\n\n" + text)
+                    else:
+                        reply = Reply("complete" if intent == "general" else "needs_input", text)
+                    return {**review_direct_reply(state, reply), "jump_to": "end"}
+                elif not ledger.planned_tools:
+                    instruction = "先加载本轮对应的规则文档，再提交查证计划。不能直接承诺结果。"
+            else:
+                if not text and not (ledger.planned_tools and ledger.latest is None):
+                    return {"reply": fallback(state, ledger), "jump_to": "end"}
+                used_tools = False
+                for item in reversed(state["messages"]):
+                    if isinstance(item, HumanMessage) and item.content == initial_message:
+                        break
+                    if isinstance(item, ToolMessage):
+                        used_tools = True
+                        break
+                if (text and not used_tools and not business_text(question)
+                        and not (any(ch.isdecimal() for ch in text) and business_text(text))):
+                    return {"reply": Reply("complete", text), "jump_to": "end"}
+            if ledger.latest is None:
+                if tools.is_case_request(ledger) and ledger.loaded_business_rule is not None and not ledger.planned_tools:
+                    instruction = case_plan_instruction(ledger)
+                elif ledger.planned_tools:
+                    instruction = "计划已展示，无需确认，请继续执行查证。"
             previous = state["messages"][-2]
             if isinstance(previous, HumanMessage) and previous.content == instruction:
-                reply = (fallback(state, ledger) if ledger.latest is not None
-                         else Reply("needs_input", "未能确认查证步骤，尚未读取实绩。若要比较，请明确本期及比较基期。"))
+                if ledger.latest is not None:
+                    reply = fallback(state, ledger)
+                elif tools.awaiting_case_selection(ledger):
+                    reply = Reply("needs_input", "本轮未能列出你名下的运单，尚未核查。请重试，或提供要核查的运单号。")
+                elif tools.is_case_request(ledger):
+                    reply = Reply("needs_input", "本轮未能查证该票运单，暂不能判断核查结果。请重试。")
+                else:
+                    reply = Reply("needs_input", "未取得可核验证据。请明确要查询的事项和范围；若要比较，请明确比较基期。")
                 return {"reply": reply, "jump_to": "end"}
             return {"messages": [HumanMessage(instruction)], "jump_to": "model"}
 
@@ -264,8 +355,8 @@ def run_react(
         needs_approval = state["requires_approval"] and requests_sales(actions)
         try:
             tools.prepare_batch(arguments)
-            if arguments.keys() - _available(ledger):
-                raise ValueError("本轮工具尚未开放；请先展示计划或取得所需证据。")
+            if arguments.keys() - offered_tools(state):
+                raise ValueError("本轮工具未开放，或已进入只允许提交报告的收尾轮。")
             scope = tools.approval_scope(actions) if needs_approval else None
         except SourceCapabilityError as exc:
             trace_tools(state["turn"], actions, True)
@@ -300,16 +391,19 @@ def run_react(
         # The model message is durable before approval; replay recomputes this charge until the node commits it.
         charged = message.additional_kwargs.get("reported_tokens", 0)
         used = state["model_tokens"] + (charged or 0)
+        usage = {"model_tokens": used, "cache_read_tokens": (
+            state.get("cache_read_tokens", 0) + message.additional_kwargs.get("reported_cache_reads", 0)
+        )}
         if problem := message.additional_kwargs.get("response_error"):
             status = message.additional_kwargs["error_status"]
             reason = f"模型调用异常，本次未完成：{problem}" if status == "error" else problem
-            return {"model_tokens": used, "reply": stopped(state, ledger, status, reason), "jump_to": "end"}
+            return {**usage, "reply": stopped(state, ledger, status, reason), "jump_to": "end"}
         if charged is None or used >= state["model_token_limit"]:
             reply = stop_for_tokens(state, ledger, used if charged is not None else None)
-            return {"model_tokens": used, "reply": reply, "jump_to": "end", "messages": [
+            return {**usage, "reply": reply, "jump_to": "end", "messages": [
                 error_message(call, "无法继续本轮模型调用，未执行此工具。") for call in message.tool_calls
             ]}
-        return {**dispatch(state), "model_tokens": used}
+        return {**usage, **dispatch({**state, **usage})}
 
     def execute_approved(request):
         nonlocal revision, batch_key, batch_terminated
@@ -351,6 +445,7 @@ def run_react(
                     else:
                         used = state["model_tokens"] + (audited.tokens or 0)
                         update["model_tokens"] = used
+                        update["cache_read_tokens"] = state.get("cache_read_tokens", 0) + audited.cache_read_tokens
                         review = audited.review
                         if review is not None and not review.scope_matches:
                             update["rejected_scope"] = state["rejected_scope"].union(result.evidence)
@@ -361,13 +456,15 @@ def run_react(
                         elif used >= state["model_token_limit"]:
                             update["reply"] = stop_for_tokens({**state, **update}, tools.state, used)
                         elif review.approved and review.scope_matches:
+                            tools.validate_draft(result)
+                            tools.remember_case_selection(result.reply)
                             update["reply"] = result.reply
                         elif update["reviews"] >= 2:
                             update["reply"] = fallback({**state, **update}, tools.state)
                         else:
                             raise ValueError(review.issue or "报告未通过范围或证据审核，请修正后再提交。")
                 result = {"status": "report_reviewed" if update.get("reply") == result.reply else "report_not_published"}
-            elif call["name"] == WINDOW and result["status"] == "needs_input":
+            elif call["name"] in (WINDOW, WAYBILL, MY_WAYBILLS) and result["status"] == "needs_input":
                 clarification = tools.state.evidence[result["evidence_id"]]
                 update["reply"] = Reply("needs_input", clarification.render())
             content = (receipts.validated_json(REPORT_FEEDBACK_VALIDATOR, result) if call["name"] == FINISH
@@ -378,7 +475,8 @@ def run_react(
         except GraphBubbleUp:
             raise
         except Exception as exc:
-            detail = str(exc) if isinstance(exc, receipts.ToolResultError) else f"执行异常（{type(exc).__name__}）。"
+            detail = (str(exc) if isinstance(exc, (receipts.ToolResultError, RAGSetupError))
+                      else f"执行异常（{type(exc).__name__}）。")
             reason = f"工具 {call['name']}：{detail} 本次未完成。"
             update["reply"] = stopped(state, tools.state, "error", reason)
             message = error_message(call, reason, failed=True)
@@ -410,8 +508,11 @@ def run_react(
 
     if resume:
         saved = agent.get_state(config)
-        if legacy_resume and (saved.next or saved.interrupts):
-            raise IntentError("旧工具版本的未完成请求无法安全续跑，请用 /new 重新提问。")
+        if saved.next or saved.interrupts:
+            if legacy_resume:
+                raise IntentError("旧工具版本的未完成请求无法安全续跑，请用 /new 重新提问。")
+            if "model_tokens" in saved.values and "cache_read_tokens" not in saved.values:
+                raise IntentError("旧请求的用量未区分缓存读取，无法按新预算续跑，请用 /new 重新提问。")
         if saved.interrupts and decision is None:
             return approval_reply(saved.interrupts[0].value)
         if decision is not None and not saved.interrupts:
@@ -428,6 +529,7 @@ def run_react(
     else:
         version = 0
         previous_fiscal = None
+        pending_case = None
         if checkpoint is not None:
             saved = agent.get_state(config)
             if saved.next:
@@ -436,12 +538,13 @@ def run_react(
                 version = old_ledger.version + 1
                 old = old_ledger.value
                 reply = saved.values.get("reply")
-                if (reply is not None and reply.status == "needs_input" and old.fiscal_pending
-                        and old.fiscal_pending.get("evidence_id") == old.latest):
-                    previous_fiscal = old.fiscal_pending
+                if reply is not None and reply.status == "needs_input":
+                    if old.fiscal_pending and old.fiscal_pending.get("evidence_id") == old.latest:
+                        previous_fiscal = old.fiscal_pending
+                    pending_case = tools.resume_case_selection(old)
         input_state = {"messages": [HumanMessage(initial_message)],
-                       "ledger": Ledger(version, ToolState(fiscal_pending=previous_fiscal)), "turn": 0,
-                       "reviews": 0, "model_tokens": 0, "model_token_limit": model_token_limit,
+                       "ledger": Ledger(version, ToolState(fiscal_pending=previous_fiscal, pending_case=pending_case)), "turn": 0,
+                       "reviews": 0, "model_tokens": 0, "cache_read_tokens": 0, "model_token_limit": model_token_limit,
                        "rejected_scope": frozenset(), "reply": None,
                        "approved_calls": frozenset(), "requires_approval": requires_approval}
     with tracing_context(enabled=False):

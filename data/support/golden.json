@@ -1,0 +1,18 @@
+[
+  {"collection":"policy","date":"2026-12-28","query":"保价包裹破损要提供什么材料","doc":"damage-v2","heading":"破损申报材料与处理边界"},
+  {"collection":"policy","date":"2026-12-28","query":"托寄物毁损要提供哪些凭证","doc":"damage-v2","heading":"破损申报材料与处理边界"},
+  {"collection":"policy","date":"2026-12-28","query":"包装拆开发现包裹破了，必须有录像吗","doc":"damage-v2"},
+  {"collection":"policy","date":"2026-05-19","query":"破损理赔申请需要开箱录像吗","doc":"damage-v1"},
+  {"collection":"policy","date":"2026-12-28","query":"中转没更新多久算丢件","doc":"lost"},
+  {"collection":"policy","date":"2026-12-28","query":"显示签收了却没有拿到，代收怎么核对","doc":"signed"},
+  {"collection":"help","date":"2026-12-28","query":"我填错地址了，已投递还能改收货地址吗","doc":"help-address"},
+  {"collection":"policy","date":"2026-12-28","query":"运单已经发出，还在运输途中，即使寄件人同意也能改地址吗","doc":"address-change-policy","heading":"发出前改址"},
+  {"collection":"help","date":"2026-12-28","query":"在哪看快递到哪了和最后扫描时间","doc":"help-tracking"},
+  {"collection":"help","date":"2026-12-28","query":"售后怎么上传照片凭证","doc":"help-claim"},
+  {"collection":"help","date":"2026-12-28","query":"站点自提取件码过期无法用，怎么办","doc":"pickup-help","heading":"取件码失效怎么处理"},
+  {"collection":"help","date":"2026-12-28","query":"生成了面单能不能证明已经揽收","doc":"scan-help","heading":"面单已生成但未揽收"},
+  {"collection":"policy","date":"2026-12-28","query":"不认可理赔处理结论，复核需要什么","doc":"appeal-policy","heading":"第三条：对处理结论有异议"},
+  {"collection":"policy","date":"2026-12-28","query":"超过约定时限能自动得到赔偿吗","doc":"delay-policy","heading":"第一条 延误理赔（合成规则）"},
+  {"collection":"help","date":"2026-12-28","query":"朝鲜半岛气温","doc":null},
+  {"collection":"policy","date":"2026-12-28","query":"国际航空禁止寄递锂电池","doc":null}
+]

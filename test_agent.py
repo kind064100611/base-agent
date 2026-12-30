@@ -17,14 +17,19 @@ from unittest.mock import Mock, patch
 
 import anthropic
 
-from agent import Agent, Intent, ModelError, Reply, build_report
-from agent_tools import FINISH, MONTHLY, PLAN, PRODUCTS, SALES, WINDOW, ReportReview, RequestTools
+from agent import Agent, Intent, ModelBudgetExceeded, ModelError, Reply, build_report
+from agent_tools import (CASE_CHECK, FINISH, MONTHLY, MY_WAYBILLS, PLAN, PRODUCTS, ROUTE, SALES, SUPPORT_SEARCH,
+                         WAYBILL, WINDOW, BUSINESS_RULE, ReportReview, RequestTools, ToolState)
 from campaign import CampaignPlan
-from data import DEFAULT_DATA, DemoData, SourceCapabilityError
+from data import DAILY_COLUMNS, DEFAULT_DATA, BusinessData, SourceCapabilityError
 from gateway import MAX_ROUNDS, Gateway
 from main import command, main, session_command
 from react_agent import MeteredReview
 from session import SessionStore
+from support_chunks import parse_sections
+from rag_models import MODEL_TOKEN_LIMIT, NeuralSearch
+from support_rag import DATA_NOTICE, ROOT as SUPPORT_ROOT, SupportKnowledge, chunks
+from tokenizers import Tokenizer, models, pre_tokenizers
 from tool_results import ToolResultError
 
 CASES = [json.loads(line) for line in Path(__file__).with_name("golden.jsonl").read_text(encoding="utf-8").splitlines()]
@@ -74,13 +79,13 @@ def plan_call():
 def add_campaign_baseline(data):
     with (data.root / "campaign_windows.csv").open("a", encoding="utf-8") as handle:
         handle.write("立秋第一杯奶茶,2025,2025-08-07,2025-08-07\n")
-    rows = ["sku,region,channel,units,cents"]
+    rows = [",".join(DAILY_COLUMNS)]
     for sku, product in data.products.items():
         if product.launch_month <= "2025-08":
             for region in data.regions:
                 units, cents = ({"MT01": (99, 9900), "MT02": (10, 28000)}.get(sku, (0, 0))
                                 if region == "华东" else (0, 0))
-                rows.extend([f"{sku},{region},store,0,0", f"{sku},{region},delivery,{units},{cents}"])
+                rows.extend([f"{sku},{product.name},{region},false,0,0", f"{sku},{product.name},{region},true,{units},{cents}"])
     (data.root / "daily_sales" / "2025-08-07.csv").write_text("\n".join(rows) + "\n", encoding="utf-8")
 
 
@@ -90,7 +95,7 @@ def text_message(text):
 
 
 def check_case(test, model, case):
-    data = DemoData()
+    data = BusinessData()
     try:
         reply = Agent(model, data).ask(case["question"])
     finally:
@@ -114,7 +119,7 @@ class GoldenTests(unittest.TestCase):
     @unittest.skipUnless(os.environ.get("BASE_AGENT_LIVE_EVAL") == "1", "requires explicit opt-in to model usage")
     def test_live_model_on_same_questions(self):
         # The golden expectations are tied to the June 2026 sample and its comparisons.
-        data = DemoData()
+        data = BusinessData()
         self.addCleanup(data.db.close)
         model = Gateway(os.environ["BASE_AGENT_MODEL"], catalog=data.intent_catalog(), today=lambda: date(2026, 7, 1))
         for case in CASES:
@@ -122,9 +127,27 @@ class GoldenTests(unittest.TestCase):
                 check_case(self, model, case)
 
 
-class DemoCLITest(unittest.TestCase):
+class BusinessCLITest(unittest.TestCase):
+    def test_startup_without_arguments_uses_the_default_model_and_customer(self):
+        with (patch.dict(os.environ, {"BASE_AGENT_MODEL": ""}),
+              patch("sys.argv", ["main.py"]),
+              patch("main.Gateway", return_value=stub_model()) as gateway,
+              patch("builtins.input", return_value="/quit"), redirect_stdout(StringIO())):
+            main()
+        gateway.assert_called_once()
+        self.assertEqual(gateway.call_args.args[0], "anthropic/openai/gpt-6.2-sol")
+        self.assertEqual(gateway.call_args.kwargs["customer"], "customer-alice")
+
+    def test_offline_does_not_load_the_default_customer_or_model(self):
+        with (patch("sys.argv", ["main.py", "--offline"]),
+              patch("main.Gateway") as gateway, patch("main.SupportKnowledge") as support,
+              patch("builtins.input", return_value="/quit"), redirect_stdout(StringIO())):
+            main()
+        gateway.assert_not_called()
+        support.assert_not_called()
+
     def test_event_question_shows_progress_and_allows_next_question(self):
-        data = DemoData()
+        data = BusinessData()
         self.addCleanup(data.db.close)
         output = StringIO()
         model = stub_model()
@@ -139,7 +162,7 @@ class DemoCLITest(unittest.TestCase):
         model.interpret.side_effect = interpret
         with (patch("sys.argv", ["main.py", "--model", "test-model"]),
               patch("main.Gateway", return_value=model),
-              patch("main.DemoData", return_value=data),
+              patch("main.BusinessData", return_value=data),
               patch("builtins.input", side_effect=["今年秋奶卖得怎么样？", "净销量是什么意思？", "/quit"]),
               redirect_stdout(output)):
             main()
@@ -158,14 +181,14 @@ class CampaignDeliveryTests(unittest.TestCase):
         send.side_effect = [tool_message(plan_call()),
                             tool_message((WINDOW, {"kind": "campaign", "event": "秋奶"}), (PRODUCTS, {}))]
         gateway = FixtureGateway("test-model", client, today=lambda: date(2026, 12, 24))
-        data = DemoData()
+        data = BusinessData()
         output = StringIO()
         with TemporaryDirectory() as directory:
             db = Path(directory) / "sessions.sqlite3"
             with (patch.object(data, "campaign_window", side_effect=PermissionError("mock disk error")) as calendar,
                   patch.object(data, "delivery_products", side_effect=PermissionError("mock disk error")) as products,
                   patch.object(data, "daily_by_channel") as sales,
-                  patch("main.Gateway", return_value=gateway), patch("main.DemoData", return_value=data),
+                  patch("main.Gateway", return_value=gateway), patch("main.BusinessData", return_value=data),
                   patch("sys.argv", ["main.py", "--model", "test-model", "--session-db", str(db)]),
                   patch("builtins.input", side_effect=["秋奶活动期间，外卖卖了多少？", "/quit"]),
                   redirect_stdout(output)):
@@ -187,7 +210,7 @@ class CampaignDeliveryTests(unittest.TestCase):
         self.assertNotIn("[partial]", output.getvalue())
 
     def test_natural_language_shows_model_plan_then_actual_tools_before_execution(self):
-        data = DemoData()
+        data = BusinessData()
         self.addCleanup(data.db.close)
         question = "秋奶活动期间，外卖卖了多少？"
         client = Mock()
@@ -253,7 +276,7 @@ class CampaignDeliveryTests(unittest.TestCase):
         send.side_effect = respond
         with (TemporaryDirectory() as session_dir,
               patch("sys.argv", ["main.py", "--model", "test-model", "--session-db", str(Path(session_dir) / "test.sqlite3")]),
-              patch("main.Gateway", return_value=gateway), patch("main.DemoData", return_value=data),
+              patch("main.Gateway", return_value=gateway), patch("main.BusinessData", return_value=data),
               patch.object(data, "campaign_window", side_effect=checked_window) as window,
               patch.object(data, "delivery_products", side_effect=checked_products) as products,
               patch.object(data, "sales_for") as monthly,
@@ -274,7 +297,7 @@ class CampaignDeliveryTests(unittest.TestCase):
         self.assertIn("data/daily_sales/2026-08-09.csv", output.getvalue())
 
     def test_delivery_question_does_not_narrow_the_next_product_question(self):
-        data = DemoData()
+        data = BusinessData()
         self.addCleanup(data.db.close)
         first = "秋奶活动期间，外卖卖了多少？"
         second = "秋奶活动期间，晨光销售如何?"
@@ -333,7 +356,7 @@ class CampaignDeliveryTests(unittest.TestCase):
 
     @unittest.skipUnless(os.environ.get("BASE_AGENT_LIVE_EVAL") == "1", "requires explicit opt-in to model usage")
     def test_live_consecutive_questions_preserve_channel_scope(self):
-        data = DemoData()
+        data = BusinessData()
         self.addCleanup(data.db.close)
         gateway = Gateway(os.environ["BASE_AGENT_MODEL"], catalog=data.intent_catalog(), today=lambda: date(2026, 12, 25))
         self.addCleanup(gateway.client.close)
@@ -358,7 +381,7 @@ class CampaignDeliveryTests(unittest.TestCase):
         self.assertNotIn(PRODUCTS, executed)
 
     def test_uncovered_tool_or_invalid_plan_does_not_start_lookup(self):
-        data = DemoData()
+        data = BusinessData()
         self.addCleanup(data.db.close)
         shown = Mock()
         t = RequestTools("秋奶活动期间，外卖卖了多少？", 2026, data, Mock(), shown)
@@ -374,7 +397,7 @@ class CampaignDeliveryTests(unittest.TestCase):
         shown.assert_not_called()
 
     def test_scope_handles_are_request_local_and_repeated_sales_are_not_executed_twice(self):
-        data = DemoData()
+        data = BusinessData()
         self.addCleanup(data.db.close)
         question = "秋奶活动期间，外卖的芋泥奶茶净销量多少？"
         tools = RequestTools(question, 2026, data, Mock())
@@ -402,7 +425,7 @@ class CampaignDeliveryTests(unittest.TestCase):
         self.assertNotIn("净销售额", reply.text)
 
     def test_replacing_product_scope_invalidates_its_old_observation(self):
-        data = DemoData()
+        data = BusinessData()
         self.addCleanup(data.db.close)
         question = "秋奶活动的芋泥奶茶和经典红茶奶茶外卖各卖了多少？"
         t = RequestTools(question, 2026, data, Mock())
@@ -418,7 +441,7 @@ class CampaignDeliveryTests(unittest.TestCase):
             t.invoke(FINISH, {"evidence_ids": [old["evidence_id"], current["evidence_id"]], "narrative": NARRATIVE})
 
     def test_changing_window_keeps_product_scope_but_invalidates_old_sales(self):
-        data = DemoData()
+        data = BusinessData()
         self.addCleanup(data.db.close)
         data.event_names["另一活动"] = "另一活动"
         tools = RequestTools("秋奶和另一活动的外卖卖了多少？", 2026, data, Mock())
@@ -439,7 +462,7 @@ class CampaignDeliveryTests(unittest.TestCase):
         with TemporaryDirectory() as directory:
             root = Path(directory) / "data"
             copytree(DEFAULT_DATA, root)
-            data = DemoData(root)
+            data = BusinessData(root)
             self.addCleanup(data.db.close)
             agent = Agent(None, data)
             campaign = "/campaign 秋奶 2026"
@@ -458,11 +481,11 @@ class CampaignDeliveryTests(unittest.TestCase):
         with TemporaryDirectory() as directory:
             root = Path(directory) / "data"
             copytree(DEFAULT_DATA, root)
-            data = DemoData(root)
+            data = BusinessData(root)
             self.addCleanup(data.db.close)
             agent = Agent(None, data)
             daily = root / "daily_sales" / "2026-08-09.csv"
-            daily.write_text("sku,region,channel,units,cents\n", encoding="utf-8")
+            daily.write_text(",".join(DAILY_COLUMNS) + "\n", encoding="utf-8")
             incomplete = command(agent, "/campaign 秋奶 2026")
             self.assertEqual(incomplete.status, "insufficient_data")
             self.assertIn("不能按零处理", incomplete.text)
@@ -474,7 +497,7 @@ class CampaignDeliveryTests(unittest.TestCase):
             self.assertNotIn("净销量", blocked.text)
 
     def test_invalid_tools_or_year_conflict_do_not_run(self):
-        data = DemoData()
+        data = BusinessData()
         self.addCleanup(data.db.close)
         client = Mock()
         send = client.with_options.return_value.messages.create
@@ -521,7 +544,7 @@ class CampaignDeliveryTests(unittest.TestCase):
             root = Path(directory) / "data"
             copytree(DEFAULT_DATA, root)
             (root / "campaign_windows.csv").write_text("wrong_header\n", encoding="utf-8")
-            data = DemoData(root)
+            data = BusinessData(root)
             self.addCleanup(data.db.close)
             client = Mock()
             send = client.with_options.return_value.messages.create
@@ -538,7 +561,7 @@ class CampaignDeliveryTests(unittest.TestCase):
         with TemporaryDirectory() as directory:
             root = Path(directory) / "data"
             copytree(DEFAULT_DATA, root)
-            data = DemoData(root)
+            data = BusinessData(root)
             self.addCleanup(data.db.close)
             add_campaign_baseline(data)
             question = "2026 年秋奶外卖的芋泥奶茶净销量多少，和 2025 年比？"
@@ -577,12 +600,12 @@ class CampaignDeliveryTests(unittest.TestCase):
             asset = root / "business_terms.csv"
             original = asset.read_text(encoding="utf-8").replace("秋奶|", "秋奶|AUTUMN|", 1)
             asset.write_text(original, encoding="utf-8")
-            data = DemoData(root)
+            data = BusinessData(root)
             self.addCleanup(data.db.close)
             self.assertEqual(command(Agent(None, data), "/campaign autumn 2026").status, "complete")
             asset.write_text(original + "另一场活动,autumn,event,另一场活动。\n", encoding="utf-8")
             with self.assertRaisesRegex(ValueError, "不区分大小写"):
-                DemoData(root)
+                BusinessData(root)
 
 
 class FiscalWeekTests(unittest.TestCase):
@@ -592,7 +615,7 @@ class FiscalWeekTests(unittest.TestCase):
     SALES_ARGS = {"region": "华东", "breakdown": True}
 
     def setUp(self):
-        self.data = DemoData()
+        self.data = BusinessData()
         self.addCleanup(self.data.db.close)
         self.client = Mock()
         self.gateway = Gateway("test-model", self.client, today=lambda: self.TODAY, clock=lambda: 0)
@@ -729,7 +752,7 @@ class FiscalWeekTests(unittest.TestCase):
 
         def check_calendar():
             self.agent.on_model_plan.assert_called_once()
-            return DemoData.fiscal_weeks(self.data)
+            return BusinessData.fiscal_weeks(self.data)
 
         with (patch.object(self.data, "fiscal_weeks", side_effect=check_calendar) as calendar,
               patch.object(self.data, "daily_by_channel") as reads):
@@ -843,7 +866,7 @@ class FiscalWeekTests(unittest.TestCase):
             partition = root / "daily_sales" / "2026-12-23.csv"
             lines = partition.read_text(encoding="utf-8").splitlines()
             partition.write_text("\n".join(lines[:1] + lines[2:]) + "\n", encoding="utf-8")
-            data = DemoData(root)
+            data = BusinessData(root)
             self.addCleanup(data.db.close)
             tools = RequestTools(self.QUESTION, 2026, data, Mock(), today=self.TODAY)
             scope = tools.invoke(WINDOW, self.ARGS)
@@ -855,7 +878,7 @@ class FiscalWeekTests(unittest.TestCase):
 
 class DailyDataTests(unittest.TestCase):
     def setUp(self):
-        self.data = DemoData()
+        self.data = BusinessData()
         self.addCleanup(self.data.db.close)
         self.agent = Agent(None, self.data)
 
@@ -872,6 +895,36 @@ class DailyDataTests(unittest.TestCase):
         self.assertEqual(missing.status, "insufficient_data")
         self.assertNotIn("净销量 0 件", missing.text)
 
+    def test_june_delivery_has_nonzero_sales_and_keeps_full_channel_totals(self):
+        day = date(2026, 6, 7)
+        skus = tuple(self.data.products)
+        channels, _ = self.data.daily_by_channel(day, day, skus)
+        self.assertEqual((channels["delivery"].units, channels["delivery"].cents), (29, 54_100))
+        all_sales, _ = self.data.daily_sales(day, day, skus)
+        self.assertEqual((all_sales.units, all_sales.cents), (76, 138_620))
+        tools = RequestTools("2026年 6月7日，外卖卖了多少？", 2026, self.data, Mock())
+        result = tools.invoke(SALES, {"day": "2026-06-07", "channel": "delivery"})
+        self.assertEqual(result["status"], "complete")
+        self.assertIn("净销量 29 件；净销售额 541.00 元", result["report"]["facts"][-1])
+
+    def test_daily_reader_rejects_invalid_delivery_flag_or_mislabeled_sku(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory) / "data"
+            copytree(DEFAULT_DATA, root)
+            data = BusinessData(root)
+            self.addCleanup(data.db.close)
+            path = root / "daily_sales" / "2026-06-07.csv"
+            original = path.read_text(encoding="utf-8")
+            row = "A01,晨光拿铁,华东,false"
+            self.assertIn(row, original)
+            for replacement, error in (("A01,其他商品,华东,false", "商品名与商品目录"),
+                                       ("A01,晨光拿铁,华东,delivery", "delivery 必须为")):
+                with self.subTest(replacement=replacement):
+                    path.write_text(original.replace(row, replacement, 1), encoding="utf-8")
+                    day = date(2026, 6, 7)
+                    with self.assertRaisesRegex(ValueError, error):
+                        data.daily_by_channel(day, day, ("A01",))
+
     def test_activity_product_all_channels_differs_from_delivery(self):
         all_channels = self.agent.submit(Intent("actuals", product="芋泥", event="秋奶", event_year="2026"))
         delivery = self.agent.submit_campaign(CampaignPlan("秋奶", 2026, ("芋泥",)))
@@ -885,7 +938,7 @@ class DailyDataTests(unittest.TestCase):
 
 class ToolResultTests(unittest.TestCase):
     def setUp(self):
-        self.data = DemoData()
+        self.data = BusinessData()
         self.addCleanup(self.data.db.close)
 
     def test_bad_nested_metric_is_not_added_to_evidence(self):
@@ -931,14 +984,14 @@ class ToolResultTests(unittest.TestCase):
         send.return_value = tool_message((MONTHLY, {"kind": "actuals", "product": "晨光", "period": "2026-06"}))
         gateway = FixtureGateway("test-model", client)
         gateway.sessions, gateway.session_id = store, "bad-receipt"
-        original = RequestTools.query_demo_data
+        original = RequestTools.query_sales_data
 
-        def query_demo_data(tools, **params):
+        def query_sales_data(tools, **params):
             receipt = original(tools, **params)
             receipt.pop("evidence_id")
             return receipt
 
-        with patch.object(RequestTools, MONTHLY, query_demo_data):
+        with patch.object(RequestTools, MONTHLY, query_sales_data):
             reply = Agent(gateway, self.data).ask("6 月晨光卖了多少？")
         self.assertEqual(reply.status, "error", reply.text)
         self.assertIn("JSON Schema", reply.text)
@@ -954,13 +1007,966 @@ class ToolResultTests(unittest.TestCase):
         self.assertEqual(json.loads(message.content)["status"], "error")
 
 
+class FixtureNeuralSearch:
+    """A deterministic test double. SQLite indexing and filtering are not mocked."""
+    @staticmethod
+    def offsets(text):
+        return [(i, i + 1) for i, char in enumerate(text) if not char.isspace()]
+
+    @staticmethod
+    def embed(texts, *, query=False):
+        return [[1, 0] if "破损" in text or "保价" in text else [0, 1] for text in texts]
+
+    @staticmethod
+    def rerank(query, passages):
+        if "锂电池" in query:
+            return [0.01] * len(passages)
+        expected = {"保价包裹破损要提供什么材料": "破损申报材料", "破损开箱录像": "历史申报材料",
+                    "地址写错改地址": "变更寄递地址", "蓝鲸校验": "蓝鲸寄件档案校验",
+                    "遗失核查": "遗失", "在途改址": "改址", "只核对保价金额": "保价与金额"}.get(query)
+        return [0.9 if expected and expected in passage else 0.01 for passage in passages]
+
+
+class SupportRAGTests(unittest.TestCase):
+    TODAY = date(2026, 12, 28)
+
+    def setUp(self):
+        self.kb = SupportKnowledge(models=FixtureNeuralSearch())
+        self.addCleanup(self.kb.db.close)
+        self.data = BusinessData()
+        self.addCleanup(self.data.db.close)
+
+    def test_real_recall_filters_versions_and_reranker_changes_first_result(self):
+        query = "保价包裹破损要提供什么材料"
+        newest = self.kb.search("policy", query, self.TODAY)
+        hit = newest["matches"][0]
+        self.assertEqual((hit["document_id"], hit["title_path"][-1]), ("damage-v2", "破损申报材料与处理边界"))
+        common = {"chunk_id", "document_id", "document_version", "parent_id", "title_path", "source_uri", "effective_at",
+                  "expires_at", "tenant_id", "acl", "language", "content_type", "checksum"}
+        candidate = next(row for row in newest["candidates"] if row["chunk_id"] == hit["chunk_id"])
+        self.assertEqual({key: candidate[key] for key in common}, {key: hit[key] for key in common})
+        self.assertTrue(any(hit["vector_rank"] is not None for hit in newest["candidates"]))
+        self.assertTrue(any(hit["lexical_rank"] is not None for hit in newest["candidates"]))
+        self.assertIn("并非必填", newest["matches"][0]["text"])
+        self.assertFalse(any(hit["document_id"] == "damage-v1" for hit in newest["candidates"]))
+        historical = self.kb.search("policy", "破损开箱录像", date(2026, 5, 19))
+        self.assertEqual(historical["matches"][0]["document_version"], "v1")
+        self.assertFalse(self.kb.search("policy", "国际航空禁止寄递锂电池", self.TODAY)["matches"])
+
+    def test_config_changes_chunk_sizes_and_number_of_results(self):
+        directory = Path(self.enterContext(TemporaryDirectory()))
+        config = directory / "rag.json"
+        config.write_text('{"help":{"size":75,"overlap":5},"recall_k":2,"top_k":1}', encoding="utf-8")
+        models = FixtureNeuralSearch()
+        kb = SupportKnowledge(config, models=models)
+        self.addCleanup(kb.db.close)
+        result = kb.search("help", "地址写错改地址", self.TODAY)
+        self.kb.search("help", "地址写错改地址", self.TODAY)
+        self.assertTrue(all(len(models.offsets(kb.passage(part.id))) <= 75 for part in kb.chunks.values()
+                            if part.doc.collection == "help"))
+        policy_texts = lambda knowledge: {key: part.text for key, part in knowledge.chunks.items()
+                                         if part.doc.collection == "policy"}
+        self.assertEqual(policy_texts(kb), policy_texts(self.kb))
+        self.assertEqual(len(result["matches"]), 1)
+        self.assertLessEqual(len(result["candidates"]), 2)
+        self.assertGreater(len(kb.chunks), len(self.kb.chunks))
+
+    def test_parent_and_chunk_ids_survive_an_unrelated_insert(self):
+        doc = self.kb.documents[0]
+        config, offsets = self.kb.config.policy, FixtureNeuralSearch.offsets
+        original = list(chunks(doc, config, offsets))
+        inserted = doc.sections[0].model_copy(update={"heading": "补充说明", "body": "不改变原条款。"})
+        updated = doc.model_copy(update={"sections": (inserted, *doc.sections)})
+        self.assertEqual([(part.id, part.parent_id) for part in original],
+                         [(part.id, part.parent_id) for part in list(chunks(updated, config, offsets))[1:]])
+
+    def test_inline_plain_text_clauses_keep_their_bodies(self):
+        _, sections = parse_sections("第一条：以核验回执为准。\n第二条：不公开联系方式", ".txt")
+        self.assertEqual([(section.heading, section.body) for section in sections],
+                         [("第一条", "以核验回执为准。"), ("第二条", "不公开联系方式")])
+
+    def test_waybill_requires_the_id_from_current_question(self):
+        tools = RequestTools("WB-1003 的运单状态？", 2026, self.data, Mock(), support=self.kb, customer="customer-alice")
+        with self.assertRaisesRegex(ValueError, "明确提供"):
+            tools.invoke(ROUTE, {"intent": "waybill", "waybill_number": "WB-1001"})
+        tools.invoke(ROUTE, {"intent": "waybill", "waybill_number": "wb-1003"})
+        with self.assertRaisesRegex(ValueError, "明确提供"):
+            tools.invoke(WAYBILL, {"number": "WB-1001"})
+        actual = tools.invoke(WAYBILL, {"number": "WB-1003"})
+        self.assertIn("包装破损", "".join(actual["report"]["facts"]))
+        self.assertIn("已保价", "".join(actual["report"]["facts"]))
+        absent = RequestTools("WB-1002 到哪里了？", 2026, self.data, Mock(), support=self.kb, customer="customer-alice")
+        absent.invoke(ROUTE, {"intent": "waybill", "waybill_number": "WB-1002"})
+        self.assertEqual(absent.invoke(WAYBILL, {"number": "WB-1002"})["status"], "insufficient_data")
+
+    @staticmethod
+    def case_plan(*actions):
+        names = (WAYBILL, SUPPORT_SEARCH, CASE_CHECK, FINISH) if len(actions) == 4 else (MY_WAYBILLS, FINISH)
+        return {"steps": [{"tools": [name], "action": action} for name, action in zip(names, actions, strict=True)]}
+
+    @staticmethod
+    def damage_assessments():
+        return [
+            {"check": "declared_value_checked", "decision": "met", "reason": "保价状态已核实。"},
+            {"check": "value_verified", "decision": "met", "reason": "有价值凭证和货值金额。"},
+            {"check": "damage_verified", "decision": "met", "reason": "有破损凭证。"},
+            {"check": "delivery_proof_if_signed", "decision": "met", "reason": "仍在途，签收条件不适用。"},
+        ]
+
+    def test_tool_registration_is_independent_of_injected_knowledge(self):
+        with_kb = RequestTools("你好", 2026, self.data, Mock(), support=self.kb)
+        without_kb = RequestTools("你好", 2026, self.data, Mock())
+        self.assertEqual(with_kb.definitions(), without_kb.definitions())
+        self.assertTrue({ROUTE, BUSINESS_RULE, WAYBILL, MY_WAYBILLS, SUPPORT_SEARCH, CASE_CHECK} <= with_kb.tools.keys())
+        self.assertEqual(with_kb.available(with_kb.state), {ROUTE})
+
+    def test_agent_uses_rule_then_plan_then_same_case_evidence_and_audits_with_trace(self):
+        directory = Path(self.enterContext(TemporaryDirectory()))
+        store = SessionStore(directory / "support.sqlite3")
+        self.addCleanup(store.close)
+        client = Mock()
+        gateway = Gateway("test-model", client, today=lambda: self.TODAY, support=self.kb, customer="customer-alice")
+        gateway.session_id, gateway.sessions = "support-turn", store
+        send = client.with_options.return_value.messages.create
+        send.side_effect = [
+            tool_message((ROUTE, {"intent": "claim", "waybill_number": "WB-1003"})),
+            tool_message((BUSINESS_RULE, {"rule_id": "claim"})),
+            tool_message((PLAN, self.case_plan("核对运单。", "查破损适用条款。", "核验凭证。", "报告核查结果。"))),
+            tool_message((WAYBILL, {"number": "WB-1003"})),
+            tool_message((SUPPORT_SEARCH, {"collection": "policy", "queries": ["保价包裹破损要提供什么材料"], "waybill_evidence": "e1"})),
+            tool_message((CASE_CHECK, {"waybill_evidence": "e1", "policy_evidence_ids": ["e2"], "assessments": self.damage_assessments()})),
+            finish("e1", "e2", "e3", narrative="这笔已支付 500 元。"),
+            tool_message(("review_report", {"approved": True, "scope_matches": True, "issue": ""})),
+        ]
+        agent = Agent(gateway, self.data)
+        reply = agent.ask("请核查 WB-1003 破损能不能获赔。")
+        self.assertEqual(reply.status, "complete", reply.text)
+        self.assertIn(DATA_NOTICE, reply.text)
+        self.assertIn("damage-v2:", reply.text)
+        self.assertIn("本次未提交申请或付款", reply.text)
+        self.assertIn("128.00 元，不是核定赔付金额", reply.text)
+        self.assertNotIn("已支付 500 元", reply.text)
+        offered = [{tool["name"] for tool in call.kwargs["tools"]} for call in send.call_args_list]
+        self.assertEqual(offered[:3], [{ROUTE}, {BUSINESS_RULE}, {PLAN}])
+        self.assertNotIn("customer-alice", json.dumps(send.call_args_list[0].kwargs["messages"]))
+        audit = send.call_args.kwargs
+        audited = json.loads(audit["messages"][0]["content"])
+        self.assertEqual(audited["business_rule"]["rule"]["id"], "claim")
+        evidence = audited["evidence"]
+        self.assertEqual(evidence["e2"]["retrieval"]["matches"][0]["document_version"], "v2")
+        self.assertEqual(evidence["e3"]["case_check"]["outcome"], "ready")
+        self.assertEqual(evidence["e3"]["case_check"]["rule_id"], "claim")
+        self.assertEqual(evidence["e3"]["case_check"]["assessments"], self.damage_assessments())
+        self.assertTrue(evidence["e1"]["case_facts"]["proofs_present"]["damage_proof"])
+        self.assertEqual(evidence["e1"]["case_facts"]["value_cents"], 12_800)
+        trace = session_command(agent, gateway, "/trace")
+        for detail in ("intent", "rule_source", "rerank_score", "recall_rank", "case_check"):
+            self.assertIn(detail, trace.text)
+        self.assertEqual(send.call_count, 8)
+
+    def test_mixed_formats_and_acl_are_enforced_before_both_retrieval_paths(self):
+        denied = self.kb.search("help", "蓝鲸校验", self.TODAY, customer="customer-bob")
+        allowed = self.kb.search("help", "蓝鲸校验", self.TODAY, customer="customer-alice")
+        self.assertFalse(any(hit["document_id"] == "private-help" for hit in denied["candidates"]))
+        match = allowed["matches"][0]
+        self.assertEqual((match["document_id"], match["acl"]), ("private-help", "customer-alice"))
+        self.assertTrue(match["source_uri"].endswith(".md"))
+        self.assertEqual(len(match["document_hash"]), 64)
+        self.assertEqual(len(match["checksum"]), 64)
+        self.assertEqual({chunk.doc.mime_type for chunk in self.kb.chunks.values()},
+                         {"application/json", "text/markdown", "text/html", "text/plain", "text/x-python"})
+        code = next(part for part in self.kb.chunks.values()
+                    if part.doc.id == "receipt-code" and part.heading_path[-1] == "scan_public_label")
+        self.assertEqual(code.heading_path[-2:], ("ScanHelp", "scan_public_label"))
+        self.assertEqual(code.metadata()["content_type"], "example")
+
+    def test_own_waybills_requires_visible_plan_and_no_single_lookup(self):
+        client = Mock()
+        gateway = FixtureGateway("test-model", client, support=self.kb, customer="customer-alice")
+        send = client.with_options.return_value.messages.create
+        send.side_effect = [tool_message((ROUTE, {"intent": "waybill"})), tool_message((MY_WAYBILLS, {})),
+                            tool_message((BUSINESS_RULE, {"rule_id": "waybill"})),
+                            tool_message((PLAN, {"steps": [{"tools": [MY_WAYBILLS], "action": "查询当前客户名下运单。"}]})),
+                            tool_message((MY_WAYBILLS, {})), finish("e1", narrative="当前客户有三票运单。")]
+        result = Agent(gateway, self.data).ask("我名下有哪些运单？")
+        self.assertEqual(result.status, "complete", result.text)
+        self.assertIn("WB-1001", result.text)
+        self.assertIn("WB-1003", result.text)
+        self.assertIn("WB-1005｜物流显示已签收；客户反馈未收到货，签收凭证待核验", result.text)
+        self.assertNotIn("WB-1002", result.text)
+        self.assertNotIn("WB-1004", result.text)
+        self.assertNotIn(WAYBILL, {tool["name"] for tool in send.call_args_list[0].kwargs["tools"]})
+        self.assertIn("先匹配规则", send.call_args_list[2].kwargs["messages"][-1]["content"][0]["content"])
+        self.assertEqual(send.call_count, 6)
+
+    def test_support_and_monthly_sales_share_a_thread_but_not_evidence(self):
+        db = Path(self.enterContext(TemporaryDirectory())) / "unified.sqlite3"
+        store = SessionStore(db)
+        self.addCleanup(store.close)
+        client = Mock()
+        gateway = FixtureGateway("test-model", client, support=self.kb, customer="customer-alice", today=lambda: self.TODAY)
+        gateway.sessions, gateway.session_id = store, "unified"
+        send = client.with_options.return_value.messages.create
+        send.side_effect = [
+            tool_message((ROUTE, {"intent": "waybill", "waybill_number": "WB-1003"})),
+            tool_message((BUSINESS_RULE, {"rule_id": "waybill"})),
+            tool_message((PLAN, {"steps": [{"tools": [WAYBILL], "action": "核对运单状态。"}]})),
+            tool_message((WAYBILL, {"number": "WB-1003"})), finish("e1"),
+            tool_message((ROUTE, {"intent": "sales"})),
+            tool_message((BUSINESS_RULE, {"rule_id": "sales"})),
+            tool_message((PLAN, {"steps": [{"tools": [MONTHLY], "action": "汇总晨光六月销售。"}]})),
+            tool_message((MONTHLY, {"kind": "actuals", "product": "晨光", "period": "2026-06"})), finish("e1"),
+        ]
+        agent = Agent(gateway, self.data)
+        self.assertIn("包装破损", agent.ask("WB-1003 到哪了？").text)
+        sales = agent.ask("六月晨光卖了多少？")
+        self.assertIn("净销量 16 件", sales.text)
+        self.assertNotIn("WB-1003", sales.text)
+        self.assertNotIn(DATA_NOTICE, sales.text)
+        self.assertEqual([{tool["name"] for tool in call.kwargs["tools"]} for call in send.call_args_list[5:9]],
+                         [{ROUTE}, {BUSINESS_RULE}, {PLAN}, {PLAN, MONTHLY}])
+        self.assertEqual(len(store.history(store.get("unified"))), 2)
+        gateway.customer = "customer-bob"
+        self.assertIn("不属于", session_command(agent, gateway, "/resume").text)
+        self.assertIn("不属于", session_command(agent, gateway, "/trace").text)
+        self.assertIn("不属于", agent.ask("我名下有哪些运单？").text)
+        self.assertEqual(send.call_count, 10)
+
+    def test_sales_plan_and_audit_receive_the_same_rule_not_a_prompt_default(self):
+        client = Mock()
+        send = client.with_options.return_value.messages.create
+        gateway = Gateway("test-model", client, today=lambda: self.TODAY, support=self.kb)
+        steps = [
+            {"tools": [WINDOW], "action": "按销售规则核对比较窗口。"},
+            {"tools": [SALES], "action": "汇总两个窗口的数据。"},
+        ]
+        script = iter([
+            tool_message((ROUTE, {"intent": "sales"})),
+            tool_message((BUSINESS_RULE, {"rule_id": "claim"})),  # Valid rule ID, wrong intent.
+            tool_message((BUSINESS_RULE, {"rule_id": "sales"})),
+            tool_message((PLAN, {"steps": steps})),
+            tool_message((WINDOW, {"kind": "fiscal_week", "period": "上个财务周", "comparison": "previous_period",
+                                   "comparison_inferred": True, "require_comparison": True})),
+            None, finish("e1"), tool_message(("review_report", {"approved": True, "scope_matches": True, "issue": ""})),
+        ])
+
+        def respond(**request):
+            response = next(script)
+            if response is None:
+                window = json.loads(request["messages"][-1]["content"][0]["content"])
+                return tool_message((SALES, {"window_id": window["window_id"], "region": "华东", "breakdown": True}))
+            return response
+
+        send.side_effect = respond
+        reply = Agent(gateway, self.data).ask("华东上个财务周销售额为什么下滑？")
+        self.assertEqual(reply.status, "partial", reply.text)
+        self.assertIn("FY2026-W50", reply.text)
+        self.assertIn("原问未明示基期", reply.text)
+        wire = [call.kwargs for call in send.call_args_list]
+        self.assertTrue(all("前一个可比周期" not in call["system"] for call in wire))
+        catalog = json.loads(wire[0]["messages"][0]["content"])["business_rule_catalog"]
+        self.assertEqual(set(next(row for row in catalog if row["id"] == "sales")), {"id", "scope"})
+        self.assertEqual([{tool["name"] for tool in call["tools"]} for call in wire[:4]],
+                         [{ROUTE}, {BUSINESS_RULE}, {BUSINESS_RULE}, {PLAN}])
+        self.assertIn("意图一致", wire[2]["messages"][-1]["content"][0]["content"])
+        observed = json.loads(wire[3]["messages"][-1]["content"][0]["content"])
+        self.assertIn("前一个可比周期", "".join(observed["rule"]["requirements"]))
+        audited = json.loads(wire[-1]["messages"][0]["content"])
+        self.assertEqual(audited["business_rule"], observed)
+        self.assertEqual(audited["evidence"]["e1"]["sales"]["comparison"], {"relation": "previous_period", "inferred": True})
+
+    def test_unmatched_rule_draft_cannot_execute_or_register_a_rule(self):
+        store = SessionStore(Path(self.enterContext(TemporaryDirectory())) / "draft.sqlite3")
+        self.addCleanup(store.close)
+        client = Mock()
+        send = client.with_options.return_value.messages.create
+        gateway = Gateway("test-model", client, support=self.kb, today=lambda: self.TODAY)
+        gateway.session_id, gateway.sessions = "draft", store
+        approved = tool_message(("review_report", {"approved": True, "scope_matches": True, "issue": ""}))
+        send.side_effect = [
+            tool_message((ROUTE, {"intent": "unmatched_business"})),
+            text_message("库存调拨草案：先核验调出和调入仓、库存可用量与授权。"), approved,
+            tool_message((ROUTE, {"intent": "unmatched_business"})),
+            tool_message((MONTHLY, {"kind": "actuals", "period": "2026-06"})),
+            text_message("调拨仍需批准，不能按草案执行。"), approved,
+        ]
+        agent = Agent(gateway, self.data)
+        result = agent.ask("为跨仓调拨设个规则。")
+        self.assertEqual(result.status, "draft")
+        self.assertIn("未登记、未执行", result.text)
+        result = agent.ask("现在按刚才那条规则执行。")
+        self.assertEqual(result.status, "draft", result.text)
+        self.assertEqual(send.call_args_list[4].kwargs["tools"], [])
+        error = send.call_args_list[5].kwargs["messages"][-1]["content"][0]
+        self.assertEqual(json.loads(error["content"])["status"], "not_executed")
+        ledger = store.latest().checkpoint["channel_values"]["ledger"].value
+        self.assertIsNone(ledger.loaded_business_rule)
+        self.assertEqual(ledger.evidence, {})
+
+    def test_claim_without_a_number_lists_only_own_waybills_then_asks_user_to_choose(self):
+        client = Mock()
+        send = client.with_options.return_value.messages.create
+        gateway = FixtureGateway("test-model", client, today=lambda: self.TODAY, support=self.kb, customer="customer-alice")
+        send.side_effect = [
+            tool_message((ROUTE, {"intent": "claim"})), tool_message((BUSINESS_RULE, {"rule_id": "claim"})),
+            tool_message((PLAN, self.case_plan("列出我名下的运单。", "请选中一票后再核查材料。"))),
+            tool_message((MY_WAYBILLS, {})), finish("e1", narrative="我替你选择 WB-1003。"),
+        ]
+        reply = Agent(gateway, self.data).ask("我能拿到补偿吗？")
+        self.assertEqual(reply.status, "needs_input", reply.text)
+        self.assertIn("请回复要核查的一票", reply.text)
+        self.assertIn("WB-1001", reply.text)
+        self.assertIn("WB-1003", reply.text)
+        self.assertNotIn("WB-1002", reply.text)
+        self.assertNotIn("我替你选择", reply.text)
+        self.assertEqual([{tool["name"] for tool in call.kwargs["tools"]} for call in send.call_args_list],
+                         [{ROUTE}, {BUSINESS_RULE}, {PLAN}, {PLAN, MY_WAYBILLS}, {PLAN, MY_WAYBILLS, FINISH}])
+
+    def test_model_replans_overbroad_claim_and_automatically_lists_owned_waybills(self):
+        client = Mock()
+        send = client.with_options.return_value.messages.create
+        gateway = FixtureGateway("test-model", client, today=lambda: self.TODAY, support=self.kb, customer="customer-alice")
+        overbroad_plan = {"steps": [
+            {"tools": [MY_WAYBILLS], "action": "列出本人运单，请用户选择。"},
+            {"tools": [WAYBILL, SUPPORT_SEARCH], "action": "选定后查本票和适用政策。"},
+            {"tools": [CASE_CHECK, FINISH], "action": "取得证据后核查并报告。"},
+        ]}
+        revised = self.case_plan("查出当前客户的运单列表。", "用列表请用户确认是哪一票。")
+        send.side_effect = [
+            tool_message((ROUTE, {"intent": "claim", "waybill_number": None})),
+            tool_message((BUSINESS_RULE, {"rule_id": "claim"})),
+            tool_message((PLAN, overbroad_plan)), tool_message((PLAN, revised)),
+            tool_message((MY_WAYBILLS, {})), finish("e1"),
+        ]
+        agent = Agent(gateway, self.data)
+        agent.on_model_plan = Mock()
+        reply = agent.ask("我的货物丢了, 需要赔偿")
+        self.assertEqual(reply.status, "needs_input", reply.text)
+        self.assertIn("请回复要核查的一票运单号", reply.text)
+        self.assertIn("WB-1005", reply.text)
+        self.assertNotIn("WB-1002", reply.text)
+        self.assertNotIn("比较基期", reply.text)
+        agent.on_model_plan.assert_called_once_with(tuple(step["action"] for step in revised["steps"]), False)
+        self.assertIn("本轮可规划的工具：finish_report、list_my_waybills", send.call_args_list[2].kwargs["system"])
+        rejected = json.loads(send.call_args_list[3].kwargs["messages"][-1]["content"][0]["content"])
+        self.assertEqual(rejected["status"], "not_executed")
+        self.assertIn("请重新提交只在本轮执行的计划", rejected["reason"])
+        accepted = json.loads(send.call_args_list[4].kwargs["messages"][-1]["content"][0]["content"])
+        self.assertEqual(accepted["steps"], revised["steps"])
+        for call in send.call_args_list:
+            self.assertTrue({WAYBILL, SUPPORT_SEARCH, CASE_CHECK}.isdisjoint(tool["name"] for tool in call.kwargs["tools"]))
+
+    def test_case_plan_failure_does_not_ask_for_a_sales_baseline(self):
+        client = Mock()
+        send = client.with_options.return_value.messages.create
+        gateway = FixtureGateway("test-model", client, support=self.kb, customer="customer-alice")
+        send.side_effect = [
+            tool_message((ROUTE, {"intent": "claim"})), tool_message((BUSINESS_RULE, {"rule_id": "claim"})),
+            text_message("请先给单号。"), text_message("请先给单号。"),
+        ]
+        reply = Agent(gateway, self.data).ask("我的货物丢了, 需要赔偿")
+        self.assertEqual(reply.status, "needs_input", reply.text)
+        self.assertIn("本轮未能列出你名下的运单", reply.text)
+        self.assertNotIn("比较基期", reply.text)
+
+    def test_selected_identifier_ignores_surrounding_punctuation_not_new_intent(self):
+        previous = ToolState(pending_case={"rule_id": "claim", "question": "这票能理赔吗？"})
+        for reply in ("WB-1003", "WB-1003！？？", "『wb-1003』。！？", "（ WB-1003 ）……"):
+            with self.subTest(reply=reply):
+                tools = RequestTools(reply, self.TODAY.year, self.data, Mock(), today=self.TODAY, support=self.kb)
+                tools.state.pending_case = tools.resume_case_selection(previous)
+                result = tools.invoke(ROUTE, {"intent": "waybill"})
+                self.assertEqual((result["intent"], result["waybill_number"]), ("claim", "WB-1003"))
+        for new_request in ("WB-1003、WB-1001。", "请改址 WB-1003！"):
+            tools = RequestTools(new_request, self.TODAY.year, self.data, Mock(), today=self.TODAY, support=self.kb)
+            self.assertIsNone(tools.resume_case_selection(previous))
+
+    def test_punctuated_waybill_reply_resumes_the_reviewed_case_scope(self):
+        client = Mock()
+        send = client.with_options.return_value.messages.create
+        gateway = Gateway("test-model", client, today=lambda: self.TODAY, support=self.kb, customer="customer-alice")
+        store = SessionStore(Path(self.enterContext(TemporaryDirectory())) / "case.sqlite3")
+        self.addCleanup(store.close)
+        gateway.sessions, gateway.session_id = store, "case-selection"
+        approved = tool_message(("review_report", {"approved": True, "scope_matches": True, "issue": ""}))
+        send.side_effect = [
+            tool_message((ROUTE, {"intent": "claim"})), tool_message((BUSINESS_RULE, {"rule_id": "claim"})),
+            tool_message((PLAN, self.case_plan("列本人运单。", "请用户选一票。"))),
+            tool_message((MY_WAYBILLS, {})), finish("e1"), approved,
+            tool_message((ROUTE, {"intent": "waybill", "waybill_number": "WB-1003"})),
+            tool_message((BUSINESS_RULE, {"rule_id": "claim"})),
+            tool_message((PLAN, {"steps": [{"tools": [WAYBILL], "action": "查指定的赔偿运单。"}]})),
+            tool_message((WAYBILL, {"number": "WB-1003"})),
+            tool_message((SUPPORT_SEARCH, {"collection": "policy", "queries": ["保价包裹破损要提供什么材料"], "waybill_evidence": "e1"})),
+            tool_message((CASE_CHECK, {"waybill_evidence": "e1", "policy_evidence_ids": ["e2"], "assessments": self.damage_assessments()})),
+            finish("e1", "e2", "e3"), approved,
+        ]
+        agent = Agent(gateway, self.data)
+        original = "我能申请赔偿吗？"
+        self.assertEqual(agent.ask(original).status, "needs_input")
+        result = agent.ask("「WB-1003」。！？")
+        self.assertEqual(result.status, "complete", result.text)
+        self.assertIn("本次未提交申请或付款", result.text)
+        audit = json.loads(send.call_args.kwargs["messages"][0]["content"])
+        self.assertEqual(audit["continued_from"], original)
+        self.assertEqual(audit["evidence"]["e3"]["case_check"]["rule_id"], "claim")
+
+    def test_react_can_add_unplanned_lookups_and_retry_after_no_hit(self):
+        client = Mock()
+        send = client.with_options.return_value.messages.create
+        gateway = FixtureGateway("test-model", client, today=lambda: self.TODAY, support=self.kb, customer="customer-alice")
+        send.side_effect = [
+            tool_message((ROUTE, {"intent": "claim", "waybill_number": "WB-1003"})),
+            tool_message((BUSINESS_RULE, {"rule_id": "claim"})),
+            tool_message((PLAN, {"steps": [{"tools": [WAYBILL], "action": "先确认这票运单的案情。"}]})),
+            tool_message((WAYBILL, {"number": "WB-1003"})),
+            tool_message((SUPPORT_SEARCH, {"collection": "policy", "queries": ["补偿核查"], "waybill_evidence": "e1"})),
+            tool_message((SUPPORT_SEARCH, {"collection": "policy", "queries": ["保价包裹破损要提供什么材料"], "waybill_evidence": "e1"})),
+            tool_message((CASE_CHECK, {"waybill_evidence": "e1", "policy_evidence_ids": ["e3"], "assessments": self.damage_assessments()})),
+            finish("e1", "e3", "e4"),
+        ]
+        agent = Agent(gateway, self.data)
+        agent.on_model_plan = Mock()
+        reply = agent.ask("请帮忙确认 WB-1003 能不能申请补偿。")
+        self.assertEqual(reply.status, "complete", reply.text)
+        self.assertIn("本次未提交申请或付款", reply.text)
+        agent.on_model_plan.assert_called_once_with(("先确认这票运单的案情。",), False)
+        tool_result = send.call_args_list[5].kwargs["messages"][-1]["content"][0]
+        self.assertEqual(json.loads(tool_result["content"])["status"], "insufficient_data")
+        self.assertEqual(send.call_count, 8)
+
+    def test_support_search_caps_attempts_and_reserves_the_last_report_review(self):
+        client = Mock()
+        send = client.with_options.return_value.messages.create
+        gateway = Gateway("test-model", client, today=lambda: self.TODAY, support=self.kb, customer="customer-alice")
+        lookup = {"collection": "policy", "waybill_evidence": "e1", "queries": ["报案材料", "保价包裹破损要提供什么材料"]}
+        send.side_effect = [
+            tool_message((ROUTE, {"intent": "claim", "waybill_number": "WB-1003"})),
+            tool_message((BUSINESS_RULE, {"rule_id": "loss"})),
+            tool_message((BUSINESS_RULE, {"rule_id": "claim"})),
+            tool_message((PLAN, {"steps": [{"tools": [WAYBILL], "action": "核对运单。"}]})),
+            tool_message((WAYBILL, {"number": "WB-1003"})),
+            tool_message((SUPPORT_SEARCH, lookup)), tool_message((SUPPORT_SEARCH, lookup)),
+            tool_message((CASE_CHECK, {"waybill_evidence": "e1", "policy_evidence_ids": ["e2", "e3"],
+                                      "assessments": self.damage_assessments()})),
+            finish("e1", "e2", "e3", "e4"),
+            tool_message(("review_report", {"approved": True, "scope_matches": True, "issue": ""})),
+        ]
+        with patch.object(self.kb, "search_many", wraps=self.kb.search_many) as search:
+            result = Agent(gateway, self.data).ask("核查 WB-1003 能否补偿。")
+        self.assertEqual(result.status, "complete", result.text)
+        self.assertEqual(search.call_count, 2)
+        self.assertNotIn(SUPPORT_SEARCH, {tool["name"] for tool in send.call_args_list[7].kwargs["tools"]})
+        self.assertEqual([tool["name"] for tool in send.call_args_list[8].kwargs["tools"]], [FINISH])
+        self.assertEqual([tool["name"] for tool in send.call_args_list[9].kwargs["tools"]], ["review_report"])
+        tools = self.case_tools(self.kb)
+        tools.invoke(WAYBILL, {"number": "WB-1003"})
+        for _ in range(2):
+            tools.invoke(SUPPORT_SEARCH, lookup)
+        with self.assertRaisesRegex(ValueError, "检索已达上限"):
+            tools.invoke(SUPPORT_SEARCH, lookup)
+
+    def test_rule_requires_same_case_policy_and_reports_missing_or_blocked_evidence(self):
+        for flow, number, owner, query, topic, outcome, reason in (
+            ("claim", "WB-1002", "customer-bob", "保价包裹破损要提供什么材料", "damage", "missing", "签收证明"),
+            ("loss", "WB-1001", "customer-alice", "遗失核查", "lost", "missing", "人工确认遗失"),
+            ("address_change", "WB-1002", "customer-bob", "在途改址", "address-change", "blocked", "不支持改址"),
+            ("address_change", "WB-1003", "customer-alice", "在途改址", "address-change", "blocked", "已发出不能改址"),
+            ("address_change", "WB-1004", "customer-bob", "在途改址", "address-change", "ready", "没有修改运单地址"),
+        ):
+            with self.subTest(flow=flow, number=number):
+                preview = Mock()
+                tools = RequestTools(number, 2026, self.data, Mock(), preview, today=self.TODAY,
+                                     support=self.kb, customer=owner)
+                tools.invoke(ROUTE, {"intent": flow, "waybill_number": number})
+                plan = self.case_plan("查单", "查条款", "核验", "报告")
+                with self.assertRaisesRegex(ValueError, "先取得"):
+                    tools.invoke(PLAN, plan)
+                self.assertEqual(tools.available(tools.state), {BUSINESS_RULE})
+                wrong_flow = "loss" if flow != "loss" else "claim"
+                with self.assertRaisesRegex(ValueError, "意图一致"):
+                    tools.invoke(BUSINESS_RULE, {"rule_id": wrong_flow})
+                tools.invoke(BUSINESS_RULE, {"rule_id": flow})
+                with self.assertRaisesRegex(ValueError, "不能使用的工具"):
+                    tools.invoke(PLAN, {**plan, "steps": [{"tools": [MY_WAYBILLS], "action": "列出运单"}]})
+                preview.assert_not_called()
+                receipt = tools.invoke(PLAN, {**plan, "steps": plan["steps"][:1]})
+                self.assertEqual(receipt["rule_id"], flow)
+                self.assertIn("case_rules.json", receipt["rule_source"])
+                preview.assert_called_once_with(("查单",), False)
+                options = {"collection": "policy", "queries": [query], "waybill_evidence": "e1"}
+                with self.assertRaisesRegex(ValueError, "成功查询的单笔运单证据"):
+                    tools.invoke(SUPPORT_SEARCH, options)
+                tools.invoke(WAYBILL, {"number": number})
+                with self.assertRaisesRegex(ValueError, "不能替代"):
+                    tools.invoke(SUPPORT_SEARCH, {**options, "collection": "help"})
+                with self.assertRaisesRegex(ValueError, "不得覆盖"):
+                    tools.invoke(SUPPORT_SEARCH, {**options, "as_of": "2026-01-01"})
+                policy = tools.invoke(SUPPORT_SEARCH, options)["report"]["retrieval"]
+                self.assertEqual(policy["topic"], topic)
+                self.assertTrue(all(row["topic"] == topic for row in policy["candidates"]))
+                self.assertEqual(policy["as_of"], "2026-12-28")
+                if flow == "claim":
+                    assessments = self.damage_assessments()
+                    for entry in assessments[1:]:
+                        entry.update(decision="missing", reason="缺签收证明" if entry["check"] == "delivery_proof_if_signed" else "缺该项凭证")
+                elif flow == "loss":
+                    assessments = [{"check": "loss_verified", "decision": "missing", "reason": reason}]
+                else:
+                    assessments = [
+                        {"check": "not_dispatched", "decision": "met" if outcome == "ready" else "blocked",
+                         "reason": "尚待发出" if outcome == "ready" else reason},
+                        {"check": "sender_approval", "decision": "met" if outcome == "ready" else "missing",
+                         "reason": "核对寄件方同意记录"},
+                    ]
+                check = {"waybill_evidence": "e1", "policy_evidence_ids": ["e2"], "assessments": assessments}
+                with self.assertRaisesRegex(ValueError, "不能使用"):
+                    tools.invoke(CASE_CHECK, {**check, "policy_evidence_ids": ["e1"]})
+                with self.assertRaisesRegex(ValueError, "未完成"):
+                    tools.invoke(FINISH, {"evidence_ids": ["e1", "e2"], "narrative": "已完成"})
+                with self.assertRaisesRegex(ValueError, "缺项或重复"):
+                    tools.invoke(CASE_CHECK, {**check, "assessments": assessments + assessments[:1]})
+                result = tools.invoke(CASE_CHECK, check)
+                self.assertEqual(result["report"]["case_check"]["outcome"], outcome)
+                self.assertIn(reason, "".join(result["report"]["facts"]))
+                if outcome != "ready":
+                    self.assertEqual(result["status"], "partial")
+
+    def case_tools(self, kb, flow="claim", question="核查 WB-1003"):
+        tools = RequestTools(question, 2026, self.data, Mock(), today=self.TODAY, support=kb, customer="customer-alice")
+        tools.invoke(ROUTE, {"intent": flow, "waybill_number": "WB-1003"})
+        tools.invoke(BUSINESS_RULE, {"rule_id": flow})
+        tools.invoke(PLAN, {"steps": [{"tools": [WAYBILL], "action": "核对运单。"}]})
+        return tools
+
+    def test_multiple_waybill_references_prevent_an_automatic_single_lookup(self):
+        tools = RequestTools("WB-1001 与 WB-1003 哪票能补偿？", 2026, self.data, Mock(), today=self.TODAY,
+                             support=self.kb, customer="customer-alice")
+        route = tools.invoke(ROUTE, {"intent": "claim", "waybill_number": "WB-1003"})
+        self.assertIsNone(route["waybill_number"])
+        tools.invoke(BUSINESS_RULE, {"rule_id": "claim"})
+        tools.invoke(PLAN, self.case_plan("列本人运单。", "由用户确认要查哪票。"))
+        self.assertNotIn(WAYBILL, tools.available(tools.state))
+        with self.assertRaisesRegex(ValueError, "明确提供"):
+            tools.invoke(WAYBILL, {"number": "WB-1003"})
+
+    def test_explicit_policy_date_cannot_fall_back_to_today(self):
+        tools = RequestTools("2026-05-19 的破损理赔要求开箱录像吗？", 2026, self.data, Mock(), today=self.TODAY, support=self.kb)
+        with self.assertRaisesRegex(ValueError, "不能忽略"):
+            tools.invoke(ROUTE, {"intent": "support_info", "policy_dates": []})
+        tools.invoke(ROUTE, {"intent": "support_info", "policy_dates": ["2026-05-19"]})
+        tools.invoke(BUSINESS_RULE, {"rule_id": "support_info"})
+        tools.invoke(PLAN, {"steps": [{"tools": [SUPPORT_SEARCH], "action": "查指定日期的条款。"}]})
+        question = {"collection": "policy", "queries": ["破损开箱录像"]}
+        with patch.object(self.kb, "search_many", wraps=self.kb.search_many) as search:
+            with self.assertRaisesRegex(ValueError, "适用日期"):
+                tools.invoke(SUPPORT_SEARCH, {**question, "as_of": "2026-12-28"})
+            search.assert_not_called()
+            policy = tools.invoke(SUPPORT_SEARCH, question)
+            self.assertEqual(policy["report"]["retrieval"]["matches"][0]["document_id"], "damage-v1")
+
+    def test_case_requires_the_specific_clause_and_restores_split_parent_text(self):
+        config = Path(self.enterContext(TemporaryDirectory())) / "rag.json"
+        config.write_text('{"top_k":1,"policy":{"size":30}}')
+        kb = SupportKnowledge(config, models=FixtureNeuralSearch())
+        self.addCleanup(kb.db.close)
+        tools = self.case_tools(kb)
+        tools.invoke(WAYBILL, {"number": "WB-1003"})
+        search = {"collection": "policy", "waybill_evidence": "e1"}
+        wrong = tools.invoke(SUPPORT_SEARCH, {**search, "queries": ["只核对保价金额"]})
+        self.assertEqual(wrong["status"], "insufficient_data")
+        self.assertEqual(wrong["report"]["retrieval"]["matches"][0]["title_path"][-1], "保价与金额")
+        with self.assertRaisesRegex(ValueError, "合并后仍缺"):
+            tools.invoke(CASE_CHECK, {"waybill_evidence": "e1", "policy_evidence_ids": ["e2"], "assessments": self.damage_assessments()})
+        policy = tools.invoke(SUPPORT_SEARCH, {**search, "queries": ["保价包裹破损要提供什么材料"]})
+        self.assertEqual(policy["status"], "complete")
+        retrieval = policy["report"]["retrieval"]
+        part = retrieval["matches"][0]
+        parent = retrieval["parent_contexts"][0]
+        self.assertEqual(parent["parent_id"], part["parent_id"])
+        self.assertGreater(len(parent["text"]), len(part["text"]))
+        self.assertIn("不代表一定赔付", parent["text"])
+
+    def test_claim_uses_policy_effective_today_for_an_older_incident(self):
+        root = Path(self.enterContext(TemporaryDirectory())) / "support"
+        copytree(SUPPORT_ROOT, root)
+        path = root / "waybills.json"
+        rows = json.loads(path.read_text(encoding="utf-8"))
+        next(row for row in rows if row["id"] == "WB-1003")["incident_on"] = "2026-05-19"
+        path.write_text(json.dumps(rows, ensure_ascii=False), encoding="utf-8")
+        kb = SupportKnowledge(root=root, models=FixtureNeuralSearch())
+        self.addCleanup(kb.db.close)
+        tools = self.case_tools(kb)
+        waybill = tools.invoke(WAYBILL, {"number": "WB-1003"})
+        self.assertEqual(waybill["report"]["case_facts"]["incident_on"], "2026-05-19")
+        self.assertFalse(waybill["report"]["case_facts"]["proofs_present"]["opening_video"])
+        args = {"collection": "policy", "queries": ["保价包裹破损要提供什么材料"], "waybill_evidence": "e1"}
+        with self.assertRaisesRegex(ValueError, "不得覆盖"):
+            tools.invoke(SUPPORT_SEARCH, {**args, "as_of": "2026-05-19"})
+        policy = tools.invoke(SUPPORT_SEARCH, args)["report"]["retrieval"]
+        self.assertEqual(policy["as_of"], str(self.TODAY))
+        self.assertEqual(policy["matches"][0]["document_id"], "damage-v2")
+        self.assertNotIn("damage-v1", {row["document_id"] for row in policy["candidates"]})
+        result = tools.invoke(CASE_CHECK, {"waybill_evidence": "e1", "policy_evidence_ids": ["e2"],
+                                           "assessments": self.damage_assessments()})
+        self.assertEqual(result["report"]["case_check"]["outcome"], "ready")
+
+    def test_case_combines_two_incomplete_policy_receipts(self):
+        directory = Path(self.enterContext(TemporaryDirectory()))
+        root = directory / "support"
+        copytree(SUPPORT_ROOT, root)
+        rules = root / "case_rules.json"
+        rows = json.loads(rules.read_text())
+        next(rule for rule in rows if rule["id"] == "claim")["required_sections"]["damage-v2"].append("保价与金额")
+        rules.write_text(json.dumps(rows, ensure_ascii=False))
+        config = directory / "rag.json"
+        config.write_text('{"top_k":1}')
+        kb = SupportKnowledge(config, root=root, models=FixtureNeuralSearch())
+        self.addCleanup(kb.db.close)
+        tools = self.case_tools(kb)
+        tools.invoke(WAYBILL, {"number": "WB-1003"})
+        for query in ("只核对保价金额", "保价包裹破损要提供什么材料"):
+            result = tools.invoke(SUPPORT_SEARCH, {"collection": "policy", "waybill_evidence": "e1", "queries": [query]})
+            self.assertEqual(result["status"], "insufficient_data")
+        check = {"waybill_evidence": "e1", "policy_evidence_ids": ["e2", "e3"], "assessments": self.damage_assessments()}
+        self.assertEqual(tools.invoke(CASE_CHECK, check)["report"]["case_check"]["outcome"], "ready")
+        with self.assertRaisesRegex(ValueError, "同时引用"):
+            tools.invoke(FINISH, {"evidence_ids": ["e1", "e2", "e4"], "narrative": "总结"})
+        report = tools.invoke(FINISH, {"evidence_ids": ["e1", "e2", "e3", "e4"], "narrative": "总结"})
+        self.assertEqual(report.evidence["e4"].case_check["policy_evidence_ids"], ["e2", "e3"])
+
+    def test_case_refreshes_changed_waybill_value_instead_of_mixing_snapshots(self):
+        root = Path(self.enterContext(TemporaryDirectory())) / "support"
+        copytree(SUPPORT_ROOT, root)
+        kb = SupportKnowledge(root=root, models=FixtureNeuralSearch())
+        self.addCleanup(kb.db.close)
+        tools = self.case_tools(kb)
+        tools.invoke(WAYBILL, {"number": "WB-1003"})
+        query = {"collection": "policy", "queries": ["保价包裹破损要提供什么材料"]}
+        tools.invoke(SUPPORT_SEARCH, {**query, "waybill_evidence": "e1"})
+        path = root / "waybills.json"
+        rows = json.loads(path.read_text())
+        next(item for item in rows if item["id"] == "WB-1003")["value_cents"] = 21900
+        path.write_text(json.dumps(rows, ensure_ascii=False))
+        with self.assertRaisesRegex(ValueError, "货值记录已更新"):
+            tools.invoke(CASE_CHECK, {"waybill_evidence": "e1", "policy_evidence_ids": ["e2"],
+                                      "assessments": self.damage_assessments()})
+        waybill = tools.invoke(WAYBILL, {"number": "WB-1003"})
+        self.assertEqual(waybill["report"]["case_facts"]["value_cents"], 21900)
+        tools.invoke(SUPPORT_SEARCH, {**query, "waybill_evidence": "e3"})
+        result = tools.invoke(CASE_CHECK, {"waybill_evidence": "e3", "policy_evidence_ids": ["e4"],
+                                           "assessments": self.damage_assessments()})
+        self.assertIn("219.00 元", "".join(result["report"]["facts"]))
+        self.assertNotIn("128.00 元", "".join(result["report"]["facts"]))
+        assessments = self.damage_assessments()
+        next(entry for entry in assessments if entry["check"] == "value_verified").update(decision="blocked", reason="价值凭证失效")
+        blocked = tools.invoke(CASE_CHECK, {"waybill_evidence": "e3", "policy_evidence_ids": ["e4"],
+                                            "assessments": assessments})
+        facts = "".join(blocked["report"]["facts"])
+        self.assertIn("运单记录货值：219.00 元", facts)
+        self.assertIn("未通过：价值凭证失效", facts)
+        self.assertNotIn("已核验价值凭证金额", facts)
+
+    def test_changed_waybill_during_review_does_not_publish_old_value(self):
+        directory = Path(self.enterContext(TemporaryDirectory()))
+        root = directory / "support"
+        copytree(SUPPORT_ROOT, root)
+        kb = SupportKnowledge(root=root, models=FixtureNeuralSearch())
+        self.addCleanup(kb.db.close)
+        client = Mock()
+        send = client.with_options.return_value.messages.create
+        gateway = Gateway("test-model", client, today=lambda: self.TODAY, support=kb, customer="customer-alice")
+        store = SessionStore(directory / "changed-value.sqlite3")
+        self.addCleanup(store.close)
+        gateway.sessions, gateway.session_id = store, "claim"
+        script = iter([
+            tool_message((ROUTE, {"intent": "claim", "waybill_number": "WB-1003"})),
+            tool_message((BUSINESS_RULE, {"rule_id": "claim"})),
+            tool_message((PLAN, {"steps": [{"tools": [WAYBILL], "action": "核对运单。"}]})),
+            tool_message((WAYBILL, {"number": "WB-1003"})),
+            tool_message((SUPPORT_SEARCH, {"collection": "policy", "queries": ["保价包裹破损要提供什么材料"],
+                                          "waybill_evidence": "e1"})),
+            tool_message((CASE_CHECK, {"waybill_evidence": "e1", "policy_evidence_ids": ["e2"],
+                                      "assessments": self.damage_assessments()})),
+            finish("e1", "e2", "e3"), tool_message(("review_report", {"approved": True, "scope_matches": True, "issue": ""})),
+            finish("e1", "e2", "e3"),
+        ])
+
+        def respond(**request):
+            if [tool["name"] for tool in request["tools"]] == ["review_report"]:
+                path = root / "waybills.json"
+                rows = json.loads(path.read_text())
+                next(item for item in rows if item["id"] == "WB-1003")["value_cents"] = 21900
+                path.write_text(json.dumps(rows, ensure_ascii=False))
+            return next(script)
+
+        send.side_effect = respond
+        result = Agent(gateway, self.data).ask("核查 WB-1003 的赔偿条件。")
+        self.assertNotEqual(result.status, "complete")
+        self.assertNotIn("128.00 元", result.text)
+        ledger = store.latest().checkpoint["channel_values"]["ledger"].value
+        self.assertIn("货值记录已更新", ledger.invalid_evidence["e1"])
+
+    def test_invalidated_parent_text_never_appears_in_fallback_or_budget_stop(self):
+        for stop in (False, True):
+            with self.subTest(budget_stop=stop):
+                root = Path(self.enterContext(TemporaryDirectory())) / "support"
+                copytree(SUPPORT_ROOT, root)
+                kb = SupportKnowledge(root=root, models=FixtureNeuralSearch())
+                self.addCleanup(kb.db.close)
+                client = Mock()
+                send = client.with_options.return_value.messages.create
+                gateway = Gateway("test-model", client, today=lambda: self.TODAY, support=kb, customer="customer-alice")
+                script = iter([
+                    tool_message((ROUTE, {"intent": "support_info", "policy_dates": []})),
+                    tool_message((BUSINESS_RULE, {"rule_id": "support_info"})),
+                    tool_message((PLAN, {"steps": [{"tools": [SUPPORT_SEARCH], "action": "查帮助资料。"}]})),
+                    tool_message((SUPPORT_SEARCH, {"collection": "help", "queries": ["蓝鲸校验"]})),
+                    finish("e1"), text_message("没有完成查证。"), text_message("没有完成查证。"),
+                ])
+
+                def respond(**request):
+                    if send.call_count == 5:
+                        document = root / "handbook-private.md"
+                        document.write_text(document.read_text().replace("蓝鲸寄件档案校验", "已更新的资料"))
+                        if stop:
+                            raise ModelBudgetExceeded("时间预算已耗尽。")
+                    return next(script)
+
+                send.side_effect = respond
+                result = Agent(gateway, self.data).ask("我的寄件档案怎么校验？")
+                self.assertEqual(result.status, "budget_exhausted" if stop else "needs_input", result.text)
+                self.assertIn("已失效", result.text)
+                self.assertNotIn("蓝鲸寄件档案校验", result.text)
+
+    def test_policy_date_gaps_do_not_erase_answerable_dates_or_become_zero(self):
+        for dates in (("2026-05-19", "2025-12-28"), ("2025-12-28", "2026-05-19")):
+            with self.subTest(order=dates):
+                tools = RequestTools("比较 2026-05-19 和 2025-12-28 的破损规则", 2026, self.data, Mock(),
+                                     today=self.TODAY, support=self.kb)
+                tools.invoke(ROUTE, {"intent": "support_info", "policy_dates": list(dates)})
+                tools.invoke(BUSINESS_RULE, {"rule_id": "support_info"})
+                tools.invoke(PLAN, {"steps": [{"tools": [SUPPORT_SEARCH], "action": "逐日查找条款。"}]})
+                for day in dates:
+                    tools.invoke(SUPPORT_SEARCH, {"collection": "policy", "queries": ["破损开箱录像"], "as_of": day})
+                draft = tools.invoke(FINISH, {"evidence_ids": ["e1", "e2"], "narrative": "五月旧版要求开箱录像。"})
+                self.assertEqual(draft.reply.status, "partial")
+                self.assertIn("五月旧版要求开箱录像", draft.reply.text)
+                self.assertIn("没有查到适用资料的日期：2025-12-28", draft.reply.text)
+
+    def test_public_policy_comparison_requires_all_bound_dates(self):
+        dates = ["2026-05-19", "2026-12-28"]
+        tools = RequestTools("比较 2026-05-19 和 2026-12-28 的录像条款", 2026, self.data, Mock(),
+                             today=self.TODAY, support=self.kb)
+        tools.invoke(ROUTE, {"intent": "support_info", "policy_dates": dates})
+        tools.invoke(BUSINESS_RULE, {"rule_id": "support_info"})
+        tools.invoke(PLAN, {"steps": [{"tools": [SUPPORT_SEARCH], "action": "分别查两个日期。"}]})
+        with self.assertRaisesRegex(ValueError, "逐一查询"):
+            tools.invoke(SUPPORT_SEARCH, {"collection": "policy", "queries": ["破损开箱录像"]})
+        for day, query, version in zip(dates, ("破损开箱录像", "保价包裹破损要提供什么材料"), ("damage-v1", "damage-v2"), strict=True):
+            result = tools.invoke(SUPPORT_SEARCH, {"collection": "policy", "queries": [query], "as_of": day})
+            self.assertEqual(result["report"]["retrieval"]["matches"][0]["document_id"], version)
+            if day == dates[0]:
+                with self.assertRaisesRegex(ValueError, "所有适用日期"):
+                    tools.invoke(FINISH, {"evidence_ids": ["e1"], "narrative": "先查到一份规则"})
+        result = tools.invoke(FINISH, {"evidence_ids": ["e1", "e2"], "narrative": "两天的开箱录像要求不同。"})
+        self.assertEqual(result.reply.status, "complete")
+
+    def test_rule_tool_rejects_a_mistyped_policy_version(self):
+        root = Path(self.enterContext(TemporaryDirectory())) / "support"
+        copytree(SUPPORT_ROOT, root)
+        path = root / "case_rules.json"
+        rules = json.loads(path.read_text())
+        checks = next(row for row in rules if row["id"] == "claim")["policy_checks"]
+        checks["damage-v01"] = checks.pop("damage-v1")
+        path.write_text(json.dumps(rules, ensure_ascii=False))
+        kb = SupportKnowledge(root=root, models=FixtureNeuralSearch())
+        self.addCleanup(kb.db.close)
+        tools = RequestTools("WB-1003 可赔吗？", 2026, self.data, Mock(), support=kb, customer="customer-alice")
+        tools.invoke(ROUTE, {"intent": "claim", "waybill_number": "WB-1003"})
+        with self.assertRaisesRegex(ValueError, "未登记的政策版本"):
+            tools.invoke(BUSINESS_RULE, {"rule_id": "claim"})
+        self.assertIsNone(tools.state.loaded_business_rule)
+
+    def test_rule_tool_reads_raw_json_and_checks_new_evidence_ids_without_code_changes(self):
+        root = Path(self.enterContext(TemporaryDirectory())) / "support"
+        copytree(SUPPORT_ROOT, root)
+        kb = SupportKnowledge(root=root, models=FixtureNeuralSearch())
+        self.addCleanup(kb.db.close)
+        tools = RequestTools("核查 WB-1004 改址", 2026, self.data, Mock(), today=self.TODAY, support=kb,
+                             customer="customer-bob")
+        tools.invoke(ROUTE, {"intent": "address_change", "waybill_number": "WB-1004"})
+        path = root / "case_rules.json"
+        rules = json.loads(path.read_text())
+        rule = next(row for row in rules if row["id"] == "address_change")
+        rule["version"] = "v3"
+        rule["requirements"].append("另核对客户授权资料的有效性。")
+        rule["checks"]["any"].append("new_customer_authorization")
+        path.write_text(json.dumps(rules, ensure_ascii=False))
+        receipt = tools.invoke(BUSINESS_RULE, {"rule_id": "address_change"})
+        self.assertEqual(receipt["rule"], rule)
+        self.assertNotIn("policy_checks", receipt["rule"])
+        tools.invoke(PLAN, {"steps": [{"tools": [WAYBILL], "action": "核对运单。"}]})
+        tools.invoke(WAYBILL, {"number": "WB-1004"})
+        policy = tools.invoke(SUPPORT_SEARCH, {"collection": "policy", "queries": ["在途改址"], "waybill_evidence": "e1"})
+        self.assertEqual(policy["status"], "complete")
+        assessments = [{"check": check, "decision": "met", "reason": "已核验证据"} for check in rule["checks"]["any"][:2]]
+        options = {"waybill_evidence": "e1", "policy_evidence_ids": ["e2"], "assessments": assessments}
+        with self.assertRaisesRegex(ValueError, "不能缺项"):
+            tools.invoke(CASE_CHECK, options)
+        assessments.append({"check": "new_customer_authorization", "decision": "missing", "reason": "缺客户授权资料"})
+        result = tools.invoke(CASE_CHECK, options)
+        self.assertEqual(result["report"]["case_check"]["outcome"], "missing")
+        rule["version"] = "v4"
+        path.write_text(json.dumps(rules, ensure_ascii=False))
+        with self.assertRaisesRegex(ValueError, "当前登记版本不符"):
+            tools.invoke(CASE_CHECK, options)
+
+    def test_reranker_scores_the_tail_of_a_full_length_chunk(self):
+        tokenizer = Tokenizer(models.WordLevel({"[UNK]": 0, "问": 1, "条": 2, "末尾例外": 3}, unk_token="[UNK]"))
+        tokenizer.pre_tokenizer = pre_tokenizers.WhitespaceSplit()
+        ranker = object.__new__(NeuralSearch)
+        ranker.models = {"reranker": (tokenizer, None)}
+        query, passage = "问 " * 240, "条 " * 439 + "末尾例外"
+        self.assertGreater(len(tokenizer.encode(query, passage).ids), MODEL_TOKEN_LIMIT)
+        windows = list(ranker._rerank_windows(query, [passage]))
+        self.assertGreater(len(windows), 1)
+        self.assertTrue(all(len(tokenizer.encode(*pair).ids) <= MODEL_TOKEN_LIMIT for _, pair in windows))
+        self.assertTrue(any("末尾例外" in pair[1] for _, pair in windows))
+
+    def test_public_history_uses_the_model_resolved_date(self):
+        tools = RequestTools("2026年5月19日的破损规定是什么？", 2026, self.data, Mock(), today=self.TODAY, support=self.kb)
+        with self.assertRaisesRegex(ValueError, "适用日期"):
+            tools.invoke(ROUTE, {"intent": "support_info"})
+        tools.invoke(ROUTE, {"intent": "support_info", "policy_dates": ["2026-05-19"]})
+        tools.invoke(BUSINESS_RULE, {"rule_id": "support_info"})
+        tools.invoke(PLAN, {"steps": [{"tools": [SUPPORT_SEARCH], "action": "查当期破损规则。"}]})
+        result = tools.invoke(SUPPORT_SEARCH, {"collection": "policy", "queries": ["破损开箱录像"]})
+        self.assertEqual(result["report"]["retrieval"]["as_of"], "2026-05-19")
+        self.assertEqual(result["report"]["retrieval"]["matches"][0]["document_id"], "damage-v1")
+
+    def test_general_answer_does_not_depend_on_business_words(self):
+        client = Mock()
+        send = client.with_options.return_value.messages.create
+        send.side_effect = [tool_message((ROUTE, {"intent": "general"})), text_message("这是一个关于物流的比喻。"),
+                            tool_message(("review_report", {"approved": True, "scope_matches": True, "issue": ""}))]
+        gateway = Gateway("test-model", client, support=self.kb)
+        reply = Agent(gateway, self.data).ask("能给我一个包含‘物流’这个词的比喻吗？")
+        self.assertEqual(reply.status, "complete")
+        self.assertEqual(send.call_args_list[1].kwargs["tools"], [])
+
+    def test_direct_answer_cannot_use_general_route_to_bypass_evidence_review(self):
+        client = Mock()
+        send = client.with_options.return_value.messages.create
+        send.side_effect = [tool_message((ROUTE, {"intent": "general"})), text_message("该票可赔 128 元。"),
+                            tool_message(("review_report", {"approved": False, "scope_matches": False, "issue": "缺本单和政策证据"}))]
+        result = Agent(Gateway("test-model", client, support=self.kb), self.data).ask("WB-1003 能赔多少钱？")
+        self.assertEqual(result.status, "needs_input")
+        self.assertNotIn("128 元", result.text)
+        audited = json.loads(send.call_args.kwargs["messages"][0]["content"])
+        self.assertEqual((audited["question"], audited["evidence"]), ("WB-1003 能赔多少钱？", {}))
+
+    def test_resume_and_report_revalidate_current_policy_authorization(self):
+        directory = Path(self.enterContext(TemporaryDirectory()))
+        root = directory / "support"
+        copytree(SUPPORT_ROOT, root)
+        path = root / "documents.json"
+        manifest = json.loads(path.read_text())
+        policy = next(row for row in manifest if row["id"] == "address-change-policy")
+        policy["sections"][0]["body"] += " 私有条款标识。"
+        policy["acl"] = "customer-alice"
+        path.write_text(json.dumps(manifest, ensure_ascii=False))
+        old = SupportKnowledge(root=root, models=FixtureNeuralSearch())
+        self.addCleanup(old.db.close)
+        client = Mock()
+        send = client.with_options.return_value.messages.create
+        store = SessionStore(directory / "support.sqlite3")
+        self.addCleanup(store.close)
+        gateway = FixtureGateway("test-model", client, support=old, today=lambda: self.TODAY, customer="customer-alice")
+        gateway.sessions, gateway.session_id = store, "revocation"
+        assessment = [
+            {"check": "not_dispatched", "decision": "blocked", "reason": "已发出不能改址"},
+            {"check": "sender_approval", "decision": "met", "reason": "已有寄件方同意记录"},
+        ]
+        verify = {"waybill_evidence": "e1", "policy_evidence_ids": ["e2"], "assessments": assessment}
+        send.side_effect = [
+            tool_message((ROUTE, {"intent": "address_change", "waybill_number": "WB-1003"})),
+            tool_message((BUSINESS_RULE, {"rule_id": "address_change"})),
+            tool_message((PLAN, {"steps": [{"tools": [WAYBILL], "action": "核对运单。"}]})),
+            tool_message((WAYBILL, {"number": "WB-1003"})),
+            tool_message((SUPPORT_SEARCH, {"collection": "policy", "queries": ["在途改址"], "waybill_evidence": "e1"})),
+            tool_message((CASE_CHECK, verify)), finish("e1", "e2", "e3"),
+        ]
+        agent = Agent(gateway, self.data)
+        question = "核查 WB-1003 能否改址"
+        self.assertIn("私有条款标识", agent.ask(question).text)
+        policy["acl"] = "customer-bob"
+        path.write_text(json.dumps(manifest, ensure_ascii=False))
+        with self.assertRaisesRegex(ValueError, "知识目录已变更"):
+            old.search("policy", "在途改址", self.TODAY, customer="customer-alice")
+        current = SupportKnowledge(root=root, models=FixtureNeuralSearch())
+        self.addCleanup(current.db.close)
+        gateway.support = current
+        captured = StringIO()
+        with redirect_stdout(captured):
+            for command_name in ("/resume", "/trace"):
+                result = session_command(agent, gateway, command_name)
+                self.assertEqual(result.status, "needs_input")
+                self.assertIn("重新核验权限", result.text)
+                self.assertNotIn("私有条款标识", result.text)
+        self.assertEqual(captured.getvalue(), "")
+        self.assertIn("重新核验权限", agent.ask(question).text)
+        self.assertEqual(send.call_count, 7)
+        tools = RequestTools(question, 2026, self.data, Mock(), today=self.TODAY, support=current, customer="customer-alice")
+        tools.state = store.latest().checkpoint["channel_values"]["ledger"].value
+        with self.assertRaisesRegex(ValueError, "当前无权访问"):
+            tools.invoke(CASE_CHECK, verify)
+        with self.assertRaisesRegex(ValueError, "当前无权访问"):
+            tools.invoke(FINISH, {"evidence_ids": ["e1", "e2", "e3"], "narrative": "确认"})
+
+    def test_model_assessment_rejected_by_review_is_not_published_as_fallback(self):
+        client = Mock()
+        send = client.with_options.return_value.messages.create
+        gateway = Gateway("test-model", client, today=lambda: self.TODAY, support=self.kb, customer="customer-bob")
+        wrong = [{"check": name, "decision": "met", "reason": "声称仍在途且已确认同意"}
+                 for name in ("not_dispatched", "sender_approval")]
+        send.side_effect = [
+            tool_message((ROUTE, {"intent": "address_change", "waybill_number": "WB-1002"})),
+            tool_message((BUSINESS_RULE, {"rule_id": "address_change"})),
+            tool_message((PLAN, {"steps": [{"tools": [WAYBILL], "action": "核对运单。"}]})),
+            tool_message((WAYBILL, {"number": "WB-1002"})),
+            tool_message((SUPPORT_SEARCH, {"collection": "policy", "queries": ["在途改址"], "waybill_evidence": "e1"})),
+            tool_message((CASE_CHECK, {"waybill_evidence": "e1", "policy_evidence_ids": ["e2"], "assessments": wrong})),
+            finish("e1", "e2", "e3"),
+            tool_message(("review_report", {"approved": False, "scope_matches": True, "issue": "运单实际已投递"})),
+            text_message("仍可改址。"), text_message("仍可改址。"),
+        ]
+        result = Agent(gateway, self.data).ask("核查 WB-1002 能否改址")
+        self.assertEqual(result.status, "budget_exhausted", result.text)
+        self.assertIn("暂不发布", result.text)
+        self.assertNotIn("仍可改址", result.text)
+        self.assertNotIn("可请人工确定", result.text)
+        audit = json.loads(send.call_args_list[7].kwargs["messages"][0]["content"])
+        self.assertEqual(audit["evidence"]["e1"]["case_facts"]["stage"], "delivered")
+        self.assertEqual(audit["evidence"]["e3"]["case_check"]["assessments"], wrong)
+
+    def test_unverified_customer_answer_is_not_delivered(self):
+        client = Mock()
+        send = client.with_options.return_value.messages.create
+        send.return_value = text_message("保证赔偿 500 元。")
+        gateway = Gateway("test-model", client, support=self.kb)
+        reply = Agent(gateway, self.data).ask("包裹破损能赔多少？")
+        self.assertEqual(reply.status, "needs_input")
+        self.assertNotIn("500 元", reply.text)
+
+
 class SalesSourceTests(unittest.TestCase):
     def with_catalog(self, change):
         root = Path(self.enterContext(TemporaryDirectory())) / "data"
         copytree(DEFAULT_DATA, root)
         catalog = root / "sales_sources.csv"
         catalog.write_text(change(catalog.read_text(encoding="utf-8")), encoding="utf-8")
-        data = DemoData(root)
+        data = BusinessData(root)
         self.addCleanup(data.db.close)
         return data
 
@@ -994,7 +2000,7 @@ class SalesSourceTests(unittest.TestCase):
         monthly.assert_not_called()
 
     def test_catalog_rejects_incompatible_combinations_without_falling_back(self):
-        data = DemoData()
+        data = BusinessData()
         self.addCleanup(data.db.close)
         metrics = tuple(data.metrics.values())
         for period, filters, groups in (("month", ("channel",), ()), ("fiscal_week", ("store",), ("channel",))):
@@ -1030,7 +2036,7 @@ class SalesSourceTests(unittest.TestCase):
         self.assertEqual(result["report"]["source_selection"]["id"], "channel_sales")
 
     def test_pending_daily_approval_cannot_authorize_a_different_source(self):
-        data = DemoData()
+        data = BusinessData()
         self.addCleanup(data.db.close)
         replacement = self.with_catalog(lambda text: text.replace("daily_sales,daily_csv", "regional_daily,daily_csv"))
         directory = Path(self.enterContext(TemporaryDirectory()))
@@ -1051,7 +2057,7 @@ class SalesSourceTests(unittest.TestCase):
         self.assertIn("原审批不再有效", reply.text)
 
     def test_missing_partition_keeps_selected_source_without_switching(self):
-        data = DemoData()
+        data = BusinessData()
         self.addCleanup(data.db.close)
         tools = RequestTools("2026-06-08 美式净销量", 2026, data, Mock())
         with patch.object(data, "sales") as monthly:
@@ -1076,7 +2082,7 @@ class MonthlyDataTests(unittest.TestCase):
             (root / "sales").mkdir()
             month_file = root / "sales" / "2026-07.csv"
             month_file.write_text("sku,store_id,listed,units,cents\nA01,E1,1,0,0\nB01,E1,0,0,0\nTEST01,S1,1,9,18000\n", encoding="utf-8")
-            data = DemoData(root)
+            data = BusinessData(root)
             self.addCleanup(data.db.close)
             zero = data.sales("A01", "2026-07", "华东")
             self.assertEqual((zero.status, zero.units), ("ok", 0))
@@ -1097,12 +2103,12 @@ class MonthlyDataTests(unittest.TestCase):
             self.assertIn("data/definitions.csv", reply.text)
             month_file.write_text("sku,store_id,listed,units,cents\nA01,E1,1,0,0\nA01,E1,1,1,1000\n", encoding="utf-8")
             with self.assertRaisesRegex(ValueError, r"2026-07\.csv:3: .*重复"):
-                DemoData(root)
+                BusinessData(root)
 
 
 class CatalogAndOfflineTests(unittest.TestCase):
     def setUp(self):
-        self.data = DemoData()
+        self.data = BusinessData()
         self.addCleanup(self.data.db.close)
         self.agent = Agent(None, self.data)
 
@@ -1172,7 +2178,7 @@ class CatalogAndOfflineTests(unittest.TestCase):
 class SessionTests(unittest.TestCase):
     def setUp(self):
         self.model = stub_model()
-        self.data = DemoData()
+        self.data = BusinessData()
         self.addCleanup(self.data.db.close)
         self.agent = Agent(self.model, self.data)
 
@@ -1300,13 +2306,13 @@ class GatewayTests(unittest.TestCase):
         self.gateway = FixtureGateway("test-model", self.client, clock=lambda: 0, sleep=self.delays.append, jitter=lambda: 0)
 
     def run_gateway(self, question, execute=None):
-        data = DemoData()
+        data = BusinessData()
         self.addCleanup(data.db.close)
         return self.gateway.run(question, None, execute or Mock(), data=data, trace_tools=Mock())
 
     @staticmethod
     def message(params=None, stop="tool_use"):
-        turn = tool_message(("query_demo_data", {"kind": "actuals"} if params is None else params))
+        turn = tool_message(("query_sales_data", {"kind": "actuals"} if params is None else params))
         turn.stop_reason = stop
         return turn
 
@@ -1317,7 +2323,7 @@ class GatewayTests(unittest.TestCase):
         return anthropic.RateLimitError("fixture", response=response, body=body)
 
     def test_redundant_inheritance_uses_current_query_without_inventing_a_baseline(self):
-        data = DemoData()
+        data = BusinessData()
         self.addCleanup(data.db.close)
         agent = Agent(self.gateway, data)
         proposal = self.message({"kind": "actuals", "product": "晨光", "period": "2026-06",
@@ -1341,7 +2347,7 @@ class GatewayTests(unittest.TestCase):
         self.assertIn("+60.00%", report.text)
 
     def test_repeated_unknown_inheritance_exhausts_budget_without_reading_sales(self):
-        data = DemoData()
+        data = BusinessData()
         self.addCleanup(data.db.close)
         data.sales = Mock(wraps=data.sales)
         agent = Agent(self.gateway, data)
@@ -1388,7 +2394,7 @@ class GatewayTests(unittest.TestCase):
         self.assertEqual(self.delays, [1, 2])
 
     def test_model_must_preserve_explicit_store_before_query(self):
-        data = DemoData()
+        data = BusinessData()
         self.addCleanup(data.db.close)
         self.gateway.catalog = data.intent_catalog()
         agent = Agent(self.gateway, data)
@@ -1413,7 +2419,7 @@ class GatewayTests(unittest.TestCase):
         execute.assert_not_called()
 
     def test_model_can_choose_a_second_tool_after_seeing_evidence(self):
-        data = DemoData()
+        data = BusinessData()
         self.addCleanup(data.db.close)
         agent = Agent(self.gateway, data)
         definition = self.message({"kind": "definition", "term": "净销量"})
@@ -1441,7 +2447,7 @@ class GatewayTests(unittest.TestCase):
         self.assertEqual(self.send.call_count, 3)
 
     def test_unverified_sales_prose_is_not_delivered_before_or_after_lookup(self):
-        data = DemoData()
+        data = BusinessData()
         self.addCleanup(data.db.close)
         agent = Agent(self.gateway, data)
         false_answer = text_message("A01 的净销量是 999 件。")
@@ -1458,7 +2464,7 @@ class GatewayTests(unittest.TestCase):
         self.assertIn("证据 ID", corrected["content"])
 
     def test_independent_reviewer_rejects_wrong_narrative_then_allows_the_rewrite(self):
-        data = DemoData()
+        data = BusinessData()
         self.addCleanup(data.db.close)
         gateway = Gateway("test-model", self.client)
         query = tool_message((SALES, {"product": "美式", "day": "2026-06-07", "metrics": ["净销量"]}))
@@ -1474,7 +2480,7 @@ class GatewayTests(unittest.TestCase):
         self.assertEqual(self.send.call_count, 5)
 
     def test_explicit_day_is_available_without_plan_and_resolves_personal_alias_locally(self):
-        data = DemoData()
+        data = BusinessData()
         self.addCleanup(data.db.close)
         agent = Agent(self.gateway, data)
         label = "个人测试别名"
@@ -1497,7 +2503,7 @@ class GatewayTests(unittest.TestCase):
         self.assertNotIn("aliases", payload)
 
     def test_daily_query_rejects_invalid_selectors_before_approval_or_reads(self):
-        data = DemoData()
+        data = BusinessData()
         self.addCleanup(data.db.close)
         agent = Agent(self.gateway, data)
         directory = self.enterContext(TemporaryDirectory())
@@ -1518,7 +2524,7 @@ class GatewayTests(unittest.TestCase):
             daily.assert_not_called()
 
     def test_month_rejected_as_substitute_for_day_cannot_be_published_on_fallback(self):
-        data = DemoData()
+        data = BusinessData()
         self.addCleanup(data.db.close)
         gateway = Gateway("test-model", self.client)
         wrong = self.message({"kind": "actuals", "product": "美式", "period": "2026-06"})
@@ -1532,7 +2538,7 @@ class GatewayTests(unittest.TestCase):
         self.assertEqual(self.send.call_count, 5)
 
     def test_audit_unavailable_never_publishes_unchecked_prose(self):
-        data = DemoData()
+        data = BusinessData()
         self.addCleanup(data.db.close)
         gateway = Gateway("test-model", self.client, clock=lambda: 0)
         gateway._review_report = Mock(side_effect=ModelError("审核超时", True))
@@ -1545,7 +2551,7 @@ class GatewayTests(unittest.TestCase):
         self.assertIn("净销量 16 件", reply.text)
 
     def test_repeated_queries_stop_at_round_limit_and_reuse_verified_data(self):
-        data = DemoData()
+        data = BusinessData()
         self.addCleanup(data.db.close)
         agent = Agent(self.gateway, data)
         self.send.return_value = self.message({"kind": "actuals", "product": "A01", "period": "2026-06",
@@ -1559,7 +2565,7 @@ class GatewayTests(unittest.TestCase):
         self.assertIn("净销量 16 件", result.text)
 
     def test_transport_fault_with_time_left_is_error_without_another_tool_read(self):
-        data = DemoData()
+        data = BusinessData()
         self.addCleanup(data.db.close)
         query = self.message({"kind": "actuals", "product": "A01", "period": "2026-06"})
         self.send.side_effect = [query, *[anthropic.APIConnectionError(request=None) for _ in range(3)]]
@@ -1572,7 +2578,7 @@ class GatewayTests(unittest.TestCase):
         sales.assert_called_once()
 
     def test_elapsed_budget_after_tool_returns_verified_result_without_another_model_call(self):
-        data = DemoData()
+        data = BusinessData()
         self.addCleanup(data.db.close)
         now = 0
         self.gateway.clock = lambda: now
@@ -1594,7 +2600,7 @@ class GatewayTests(unittest.TestCase):
         self.send.assert_called_once()
 
     def test_malformed_follow_up_keeps_already_verified_results(self):
-        data = DemoData()
+        data = BusinessData()
         self.addCleanup(data.db.close)
         agent = Agent(self.gateway, data)
         self.send.side_effect = [self.message({"kind": "actuals", "product": "A01", "period": "2026-06",
@@ -1604,7 +2610,7 @@ class GatewayTests(unittest.TestCase):
         self.assertIn("净销量 16 件", result.text)
 
     def test_incomplete_or_wrong_tool_calls_never_query(self):
-        data = DemoData()
+        data = BusinessData()
         self.addCleanup(data.db.close)
         data.sales = Mock(wraps=data.sales)
         agent = Agent(self.gateway, data)
@@ -1638,7 +2644,7 @@ class MessagesProtocolTest(unittest.TestCase):
                 body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
                 requests.append((self.path, body, self.headers.get("Authorization"), self.headers.get("X-Api-Key")))
                 if len(requests) == 1:
-                    block = {"type": "tool_use", "id": "toolu_test", "name": "query_demo_data", "input": answer}
+                    block = {"type": "tool_use", "id": "toolu_test", "name": "query_sales_data", "input": answer}
                 elif len(requests) == 2:
                     block = {"type": "tool_use", "id": "toolu_report", "name": FINISH,
                              "input": {"evidence_ids": ["e1"], "narrative": "晨光拿铁六月共售出十六件。"}}
@@ -1663,7 +2669,7 @@ class MessagesProtocolTest(unittest.TestCase):
         with HTTPServer(("127.0.0.1", 0), Handler) as server:
             thread = Thread(target=server.serve_forever, daemon=True)
             thread.start()
-            data = DemoData()
+            data = BusinessData()
             try:
                 with (patch("gateway.PROXY_URL", f"http://127.0.0.1:{server.server_port}"),
                       patch.dict(os.environ, {"BASE_AGENT_PROXY_KEY": "test-only",
@@ -1721,7 +2727,7 @@ import json, os, signal, sys
 from datetime import date
 from pathlib import Path
 from test_agent import FixtureGateway, Mock, WINDOW, PRODUCTS, SALES, FINISH, PLAN, finish, plan_call, text_message, tool_message
-from data import DemoData
+from data import BusinessData
 import gateway as gateway_module
 import react_agent
 from session import SessionStore
@@ -1731,7 +2737,7 @@ from main import session_command
 path, phase = sys.argv[1:]
 store = SessionStore(Path(path))
 root = Path(path).with_name('data')
-data = DemoData(root if root.exists() else None)
+data = BusinessData(root if root.exists() else None)
 client = Mock()
 gateway = FixtureGateway("test-model", client, catalog=data.intent_catalog(), today=lambda: date(2026, 12, 26))
 gateway.sessions = store
@@ -1792,7 +2798,7 @@ def respond(**request):
         if observations:
             assert observations[0]['evidence_id'] == 'e1'
             return finish('e1')
-        return tool_message(('query_demo_data', {'kind':'actuals','product':'晨光','period':'2026-06'}))
+        return tool_message(('query_sales_data', {'kind':'actuals','product':'晨光','period':'2026-06'}))
     if not observations:
         return tool_message(plan_call())
     if observations[0]['status'] == 'plan_displayed':
@@ -1850,7 +2856,7 @@ finally:
 
 class DurableSessionTests(unittest.TestCase):
     def test_unreadable_checkpoint_is_a_system_error_not_missing_input(self):
-        data = DemoData()
+        data = BusinessData()
         self.addCleanup(data.db.close)
         gateway = FixtureGateway("test-model", Mock())
         gateway.sessions = Mock()
@@ -1865,7 +2871,7 @@ class DurableSessionTests(unittest.TestCase):
                               cwd=Path(__file__).resolve().parent, capture_output=True, text=True, timeout=15)
 
     def test_resume_needs_no_id_and_selects_the_newest_saved_conversation(self):
-        data = DemoData()
+        data = BusinessData()
         self.addCleanup(data.db.close)
         with TemporaryDirectory() as directory:
             store = SessionStore(Path(directory) / "sessions.sqlite3")
@@ -1892,17 +2898,17 @@ class DurableSessionTests(unittest.TestCase):
             finally:
                 store.close()
 
-    def test_token_cap_counts_cache_usage_and_stops_before_tool_execution(self):
+    def test_token_cap_counts_cache_writes_but_not_reads_and_stops_before_tool_execution(self):
         directory = self.enterContext(TemporaryDirectory())
         store = SessionStore(Path(directory) / "sessions.sqlite3")
         self.addCleanup(store.close)
-        data = DemoData()
+        data = BusinessData()
         self.addCleanup(data.db.close)
         client = Mock()
         send = client.with_options.return_value.messages.create
         proposal = tool_message((MONTHLY, {"kind": "actuals", "product": "晨光", "period": "2026-06"}))
-        proposal.usage = SimpleNamespace(input_tokens=1, output_tokens=1, cache_creation_input_tokens=1,
-                                         cache_read_input_tokens=2)
+        proposal.usage = SimpleNamespace(input_tokens=1, output_tokens=1, cache_creation_input_tokens=3,
+                                         cache_read_input_tokens=1000)
         send.side_effect = [proposal, text_message("你好！")]
         gateway = Gateway("test-model", client)
         gateway.sessions, gateway.session_id, gateway.model_token_limit = store, "capped", 5
@@ -1915,23 +2921,50 @@ class DurableSessionTests(unittest.TestCase):
             send.assert_called_once()
         saved = store.get("capped")
         self.assertEqual(saved.checkpoint["channel_values"]["model_tokens"], 5)
+        self.assertEqual(saved.checkpoint["channel_values"]["cache_read_tokens"], 1000)
         self.assertEqual(saved.checkpoint["channel_values"]["reply"], reply)
         self.assertEqual(session_command(agent, gateway, "/resume").status, "complete")
         send.assert_called_once()
         self.assertEqual(agent.ask("你好").text, "你好！")
         next_send = send.call_args.kwargs["messages"]
         self.assertEqual(next_send[-2]["content"][0]["tool_use_id"], f"call_{MONTHLY}_0")
-        self.assertEqual(store.get("capped").checkpoint["channel_values"]["model_tokens"], 2)
+        values = store.get("capped").checkpoint["channel_values"]
+        self.assertEqual((values["model_tokens"], values["cache_read_tokens"]), (2, 0))
+
+    def test_cache_reads_do_not_exhaust_budget_for_tool_or_audit(self):
+        store = SessionStore(Path(self.enterContext(TemporaryDirectory())) / "sessions.sqlite3")
+        self.addCleanup(store.close)
+        data = BusinessData()
+        self.addCleanup(data.db.close)
+        client = Mock()
+        send = client.with_options.return_value.messages.create
+        proposal = tool_message((MONTHLY, {"kind": "actuals", "product": "晨光", "period": "2026-06"}))
+        proposal.usage.cache_read_input_tokens = 64_000
+        review = tool_message(("review_report", {"approved": True, "scope_matches": True, "issue": ""}))
+        review.usage.cache_read_input_tokens = 12_000
+        send.side_effect = [proposal, finish("e1"), review]
+        gateway = Gateway("test-model", client)
+        gateway.sessions, gateway.session_id, gateway.model_token_limit = store, "cache-read", 7
+        agent = Agent(gateway, data)
+        reply = agent.ask("6 月晨光净销量多少？")
+        self.assertEqual(reply.status, "complete", reply.text)
+        self.assertIn("净销量 16 件", reply.text)
+        values = store.get("cache-read").checkpoint["channel_values"]
+        self.assertEqual((values["model_tokens"], values["cache_read_tokens"]), (6, 76_000))
+        trace = session_command(agent, gateway, "/trace")
+        self.assertIn("预算 Token 6｜缓存读取 Token 76000", trace.text)
+        self.assertEqual(send.call_count, 3)
 
     def test_token_usage_survives_approval_without_charging_the_same_message_twice(self):
         for decision in ("approve", "deny"):
             with self.subTest(decision=decision), TemporaryDirectory() as directory:
                 db = Path(directory) / "sessions.sqlite3"
-                data = DemoData()
+                data = BusinessData()
                 try:
                     client = Mock()
                     proposal = tool_message((MONTHLY, {"kind": "actuals", "product": "晨光", "period": "2026-06"}))
                     proposal.usage.input_tokens = 2
+                    proposal.usage.cache_read_input_tokens = 4096
                     client.with_options.return_value.messages.create.return_value = proposal
                     gateway = FixtureGateway("test-model", client)
                     first = SessionStore(db)
@@ -1945,6 +2978,7 @@ class DurableSessionTests(unittest.TestCase):
                     resumed.model_token_limit = 2  # A new process cannot change the existing request's cap.
                     send = resumed.client.with_options.return_value.messages.create
                     send.return_value = finish("e1", narrative="不应发布此正文")
+                    send.return_value.usage.cache_read_input_tokens = 512
                     store = SessionStore(db)
                     resumed.sessions, resumed.session_id = store, "new-process"
                     try:
@@ -1966,6 +3000,7 @@ class DurableSessionTests(unittest.TestCase):
                                 self.assertEqual(reply.status, "cancelled")
                         values = store.get("tokens").checkpoint["channel_values"]
                         self.assertEqual(values["model_tokens"], 7 if decision == "approve" else 3)
+                        self.assertEqual(values["cache_read_tokens"], 4608 if decision == "approve" else 4096)
                         self.assertEqual(values["model_token_limit"], 7)
                     finally:
                         store.close()
@@ -1976,7 +3011,7 @@ class DurableSessionTests(unittest.TestCase):
         directory = self.enterContext(TemporaryDirectory())
         store = SessionStore(Path(directory) / "sessions.sqlite3")
         self.addCleanup(store.close)
-        data = DemoData()
+        data = BusinessData()
         self.addCleanup(data.db.close)
         client = Mock()
         send = client.with_options.return_value.messages.create
@@ -1993,7 +3028,7 @@ class DurableSessionTests(unittest.TestCase):
         self.assertEqual((values["model_tokens"], values["reviews"]), (6, 1))
 
     def test_missing_token_usage_stops_without_running_proposed_tool(self):
-        data = DemoData()
+        data = BusinessData()
         self.addCleanup(data.db.close)
         client = Mock()
         send = client.with_options.return_value.messages.create
@@ -2008,14 +3043,14 @@ class DurableSessionTests(unittest.TestCase):
         send.assert_called_once()
 
     def test_exhausted_budget_persists_terminal_reply_and_allows_another_question(self):
-        data = DemoData()
+        data = BusinessData()
         self.addCleanup(data.db.close)
         with TemporaryDirectory() as directory:
             store = SessionStore(Path(directory) / "sessions.sqlite3")
             try:
                 client = Mock()
                 send = client.with_options.return_value.messages.create
-                send.return_value = tool_message(("query_demo_data", {"kind": "invalid"}))
+                send.return_value = tool_message(("query_sales_data", {"kind": "invalid"}))
                 gateway = FixtureGateway("test-model", client)
                 gateway.sessions = store
                 gateway.session_id = "exhausted"
@@ -2132,7 +3167,7 @@ class DurableSessionTests(unittest.TestCase):
         with TemporaryDirectory() as directory:
             root = Path(directory) / "data"
             copytree(DEFAULT_DATA, root)
-            data = DemoData(root)
+            data = BusinessData(root)
             self.addCleanup(data.db.close)
             add_campaign_baseline(data)
             db = Path(directory) / "sessions.sqlite3"
@@ -2200,7 +3235,7 @@ class DurableSessionTests(unittest.TestCase):
         ):
             with self.subTest(question=question), TemporaryDirectory() as directory:
                 store = SessionStore(Path(directory) / "sessions.sqlite3")
-                data = DemoData()
+                data = BusinessData()
                 try:
                     client = Mock()
                     client.with_options.return_value.messages.create.side_effect = [

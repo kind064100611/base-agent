@@ -12,7 +12,7 @@ from langgraph.types import StateSnapshot
 
 from agent import Intent, Reply
 
-DEFAULT_SESSION_DB = Path(__file__).with_name(".demo-state") / "sessions.sqlite3"
+DEFAULT_SESSION_DB = Path(__file__).with_name(".business-state") / "sessions.sqlite3"
 # No pickle or unrestricted imports from a database. Only the application's checkpoint records.
 CHECKPOINT_TYPES = [
     ("react_agent", "Ledger"), ("agent_tools", "ToolState"),
@@ -124,10 +124,15 @@ def render_trace(history: Iterable[StateSnapshot], question: str) -> Reply:
             elif message.type == "tool":
                 result = json.loads(message.content)
                 report = result.get("report") or {}
-                fields = ("status", "reason", "window_id", "current", "baseline", "scope_id", "skus", "evidence_id", "source")
+                fields = ("status", "reason", "window_id", "current", "baseline", "scope_id", "skus", "evidence_id", "source",
+                          "intent", "waybill_number", "rule_id", "rule_source", "rule")
                 summary = {field: result[field] for field in fields if field in result}
-                summary.update({field: report[field] for field in ("facts", "notes", "source", "source_selection")
+                summary.update({field: report[field] for field in ("facts", "notes", "source", "source_selection", "policy_basis", "case_check")
                                 if report.get(field)})
+                if retrieval := report.get("retrieval"):
+                    summary["retrieval"] = {**retrieval, "matches": [
+                        {key: value for key, value in match.items() if key != "text"} for match in retrieval["matches"]
+                    ]}
                 details.append(f"回执 {message.name} ({message.tool_call_id}) {inline(summary)}")
         step = metadata.get("step", "?")
         following = "、".join(snapshot.next) or "结束"
@@ -136,8 +141,11 @@ def render_trace(history: Iterable[StateSnapshot], question: str) -> Reply:
         else:
             ledger = values.get("ledger")
             evidence = "、".join(ledger.value.evidence) if ledger else ""
+            tokens = values.get("model_tokens", "未记录")
+            usage = (f"预算 Token {tokens}｜缓存读取 Token {values['cache_read_tokens']}"
+                     if "cache_read_tokens" in values else f"Token {tokens}（旧口径）")
             lines.append(f"步骤 {step}｜模型轮 {values.get('turn', 0)}｜审核 {values.get('reviews', 0)}"
-                         f"｜Token {values.get('model_tokens', '未记录')}｜证据 {evidence or '无'}｜下一步：{following}")
+                         f"｜{usage}｜证据 {evidence or '无'}｜下一步：{following}")
         lines.extend(f"  {detail}" for detail in details)
         before = values
 
