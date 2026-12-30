@@ -22,7 +22,7 @@ from agent import (INHERIT_FIELDS, CampaignIssue, Intent, IntentError, PlanPrevi
 from campaign import PRODUCTS, activity_reference, campaign_years
 from data import DEFAULT_DATA, BusinessData, SourceCapabilityError
 from query_scope import NEEDS_BASELINE
-from support_rag import (Collection, DATA_NOTICE, MAX_SEARCH_QUERIES, MAX_SEARCH_QUERY_LENGTH,
+from support_rag import (Collection, MAX_SEARCH_QUERIES, MAX_SEARCH_QUERY_LENGTH, MAX_SECTION_READ,
                          SupportKnowledge, Waybill)
 import tool_results as receipts
 
@@ -34,14 +34,17 @@ SALES = "query_daily_sales"
 WAYBILL = "lookup_waybill"
 MY_WAYBILLS = "list_my_waybills"
 SUPPORT_SEARCH = "search_support_docs"
+SECTION_READ = "read_section_chunks"
 CASE_CHECK = "verify_support_case"
 BUSINESS_RULE = "get_business_rule"
 ROUTE = "route_request"
+SUPPORT_CASE = "support_case"
 SALES_PLAN_TOOLS = {MONTHLY, WINDOW, PRODUCTS, SALES, FINISH}
 UNMATCHED_INTENTS = {"general", "unmatched_business", "clarify"}
 RuleId = Annotated[str, StringConstraints(pattern=receipts.RULE_ID["pattern"])]
 LOOKUP_RULES_PATH = DEFAULT_DATA / "business_rules.json"
 MAX_SUPPORT_SEARCHES = 2
+MAX_SECTION_READS = 2
 SUPPORT_SEARCH_LIMIT = "本轮资料检索已达上限；用有效证据收尾，缺条款就说明缺口。"
 DeliveryRef = Literal["外卖", "外送"]
 Labels = Annotated[list[str], Field(min_length=1)]
@@ -161,14 +164,20 @@ class SupportSearchArgs(Args):
     queries: Annotated[list[Annotated[str, StringConstraints(
         strip_whitespace=True, min_length=1, max_length=MAX_SEARCH_QUERY_LENGTH)]], Field(
             min_length=1, max_length=MAX_SEARCH_QUERIES,
-            description="一次提供一至三个互补的检索词；工具合并子块结果并补取关联的完整父条款。")]
+            description="一次提供一至三个互补的检索词；返回最相关小节的有序初始窗口。缺同节的信息才用游标续读，缺其他节则重新检索。")]
 
-    as_of: str | None = Field(None, description="公共资料查询：从本轮已确认的适用日期中选择一天；多个日期分别查。只有一个日期时可省略。个案政策日期由本单和规则决定。")
-    waybill_evidence: str | None = Field(None, description="已选业务流程中当前单笔运单工具返回的证据 ID。")
+    as_of: str | None = Field(None, description="公共资料查询从本轮确认的日期中选一天；只有一个日期时可省略。个案按核查当天读取，无须填写。")
+
+
+class SectionReadArgs(Args):
+    evidence_id: str = Field(description="本轮检索或续读取到该小节的证据 ID。")
+    parent_id: str = Field(description="回执中该小节的 parent_id；不能换小节或资料集合。")
+    start_index: int = Field(ge=0, description="从回执窗口的相邻位置开始，0 起算。")
+    end_index: int = Field(ge=0, description=f"含末尾位置；单次最多新增 {MAX_SECTION_READ} 个相邻块。")
 
 
 class RouteArgs(Args):
-    intent: RuleId = Field(description="匹配 business_rule_catalog 中的规则 ID。非业务用 general；业务规则确实未匹配用 unmatched_business；无法区分规则适用范围时用 clarify。")
+    intent: RuleId = Field(description="客服个案依据 support_case 目录；销售、单纯查单或资料问答用匹配的目录 ID。非业务用 general，不明确用 clarify，无法支持用 unmatched_business。")
     waybill_number: Annotated[str, Field(pattern=r"(?i)^WB-[0-9]{4}$")] | None = Field(
         None, description="仅填写用户本轮明确提供、欲查询的唯一运单号。不使用历史或工具返回的单号；缺少或不唯一时留空。")
     policy_dates: Annotated[list[str], Field(max_length=MAX_SUPPORT_SEARCHES)] | None = Field(None,
@@ -180,7 +189,7 @@ class BusinessRuleArgs(Args):
 
 
 class CheckAssessment(Args):
-    check: RuleId = Field(description="本轮已加载规则中声明的凭证要求 ID。")
+    check: RuleId = Field(description="为所引用政策中的该项核查条件写一个简短 ID，各项不得重复。")
     decision: Literal["met", "missing", "blocked"] = Field(description="符合、证据不足、不符合。条件不适用时说明理由并标为 met。")
     reason: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=240)]
 
@@ -188,9 +197,10 @@ class CheckAssessment(Args):
 class CaseCheckArgs(Args):
     waybill_evidence: str = Field(description="本轮单笔运单结果的证据 ID。")
     policy_evidence_ids: Annotated[list[str], Field(min_length=1, max_length=8,
-        description="一次或多次查询取得的适用条款证据 ID；必须属于同一票、同一规则和同一适用日期。")]
+        description="引用计划所依据及本轮补查的政策回执；仍须覆盖引用小节的完整正文。")]
     assessments: Annotated[list[CheckAssessment], Field(
-        min_length=1, description="根据规则、适用条款和 case_facts 逐项判断，每个要求恰好一项。")]
+        min_length=1, description="从实际检索的条款中识别适用条件和例外，结合本票 case_facts 逐项判断。")]
+
 
 
 
@@ -220,7 +230,7 @@ class PlanAction(Args):
 
 
 class PlanStep(PlanAction):
-    tools: Annotated[list[Literal[MONTHLY, WINDOW, PRODUCTS, SALES, FINISH, MY_WAYBILLS, WAYBILL, SUPPORT_SEARCH, CASE_CHECK]],
+    tools: Annotated[list[Literal[MONTHLY, WINDOW, PRODUCTS, SALES, FINISH, MY_WAYBILLS, WAYBILL, SUPPORT_SEARCH, SECTION_READ, CASE_CHECK]],
                      Field(min_length=1, max_length=2)]
 
 
@@ -228,21 +238,24 @@ class PlanArgs(Args):
     steps: Annotated[list[PlanStep], Field(min_length=1, max_length=6,
                                           description="向用户展示的有序行动；不含未核验数字。")]
     delivery_ref: DeliveryRef | None = Field(None, description="计划使用适售目录时，提供用户明确限定外卖渠道的原话依据。")
+    policy_evidence_ids: Annotated[list[str], Field(min_length=1, max_length=8)] | None = Field(
+        None, description="客服个案必须引用本轮从政策正文检索得到的证据，以其内容为依据编写计划。")
 
 
 EVIDENCE_VALIDATOR = receipts.validator(receipts.EVIDENCE)
 DRAFT_VALIDATOR = receipts.validator(receipts.DRAFT)
 RULE_CATALOG_VALIDATOR = receipts.validator(receipts.RULE_CATALOG)
 LOOKUP_RULE_VALIDATOR = receipts.validator(receipts.LOOKUP_RULE_DOCUMENT)
-CASE_RULE_VALIDATOR = receipts.validator(receipts.CASE_RULE_DOCUMENT)
 RESULT_VALIDATORS = {
     PLAN: receipts.validator(receipts.obj(status={"const": "plan_displayed"}, requires_confirmation={"const": False},
                                           steps={**receipts.array(PlanStep.model_json_schema(), 1), "maxItems": 6},
-                                          rule_id=receipts.nullable(receipts.NONEMPTY), rule_source=receipts.nullable(receipts.TEXT))),
+                                          rule_id=receipts.nullable(receipts.NONEMPTY), rule_source=receipts.nullable(receipts.TEXT),
+                                          policy_evidence_ids=receipts.array(receipts.EVIDENCE_ID))),
     MONTHLY: EVIDENCE_VALIDATOR,
     WAYBILL: EVIDENCE_VALIDATOR,
     MY_WAYBILLS: EVIDENCE_VALIDATOR,
     SUPPORT_SEARCH: EVIDENCE_VALIDATOR,
+    SECTION_READ: EVIDENCE_VALIDATOR,
     CASE_CHECK: EVIDENCE_VALIDATOR,
     ROUTE: receipts.validator(receipts.obj(status={"const": "intent_selected"},
                                            intent=RouteArgs.model_json_schema()["properties"]["intent"],
@@ -263,7 +276,7 @@ def _read_rule_file(path: Path) -> dict[str, dict]:
     except (OSError, ValueError, receipts.ToolResultError) as exc:
         raise IntentError(f"无法读取业务规则目录：{path.name}。") from exc
     indexed = {row["id"]: row for row in rows}
-    if len(indexed) != len(rows) or indexed.keys() & UNMATCHED_INTENTS:
+    if len(indexed) != len(rows) or indexed.keys() & (UNMATCHED_INTENTS | {SUPPORT_CASE}):
         raise IntentError(f"业务规则目录包含重复或保留的 ID：{path.name}。")
     return indexed
 
@@ -271,7 +284,7 @@ def _read_rule_file(path: Path) -> dict[str, dict]:
 def report_payload(report: Report) -> dict:
     payload = asdict(report)
     payload.pop("continuation")
-    for field in ("retrieval", "domain", "waybill_number", "waybill_revision", "case_facts", "policy_basis", "case_check"):
+    for field in ("retrieval", "cursor_from", "domain", "waybill_number", "waybill_revision", "case_facts", "case_check"):
         if payload[field] is None:
             payload.pop(field)
     return payload
@@ -298,9 +311,11 @@ class ToolState:
     loaded_business_rule: dict | None = None
     support_list_evidence: str | None = None
     support_searches: int = 0
+    section_reads: int = 0
     invalid_evidence: dict[str, str] = field(default_factory=dict)
     policy_dates: tuple[str, ...] | None = None
     pending_case: dict[str, str] | None = None
+    case_policy_ids: tuple[str, ...] = ()
     continued_from: str | None = None
     # Decode completed histories from before the tool cutover without restoring old receipts.
     loaded_support_rule: InitVar[dict | None] = None
@@ -327,17 +342,12 @@ class RequestTools:
     def __init__(self, question: str, year: int, data: BusinessData, monthly: Callable[[Intent], Report],
                  show_model_plan: PlanPreview = lambda steps, updated: None, *, today: date | None = None,
                  aliases: dict[str, str] | None = None, support: SupportKnowledge | None = None,
-                 customer: str | None = None):
+                 customer: str | None = None, case_policy_day: date | None = None):
         self.question, self.year, self.data = question, year, data
         self.support, self.customer = support, customer
-        self.case_rules_path = support.root / "case_rules.json" if support is not None else None
-        lookups = _read_rule_file(LOOKUP_RULES_PATH)
-        cases = _read_rule_file(self.case_rules_path) if self.case_rules_path is not None else {}
-        if lookups.keys() & cases.keys():
-            raise IntentError("查询规则和个案规则的 ID 不得重复。")
-        self.case_rule_ids = frozenset(cases)
-        self.rule_scopes = {key: rule["goal"] for key, rule in (lookups | cases).items()}
+        self.rule_scopes = {key: rule["goal"] for key, rule in _read_rule_file(LOOKUP_RULES_PATH).items()}
         self.today, self.aliases = today or date.today(), aliases or {}
+        self.case_policy_day = case_policy_day or self.today
         self.monthly, self.show_model_plan = monthly, show_model_plan
         self.state = ToolState()
         self.tools = {tool.name: tool for tool in (
@@ -356,13 +366,15 @@ class RequestTools:
             StructuredTool.from_function(self.route_request, args_schema=RouteArgs,
                                          description="根据完整问题声明本轮意图；不搜资料也不查数据。"),
             StructuredTool.from_function(self.get_business_rule, args_schema=BusinessRuleArgs,
-                                         description="只读加载本轮匹配的已登记规则和版本。先加载规则，再规划；不查业务数据。"),
+                                         description="只读加载本轮匹配的查询口径。客服个案应从政策正文检索，不调用此工具。"),
             StructuredTool.from_function(self.list_my_waybills, args_schema=MyWaybillsArgs,
                                          description="按宿主绑定的客户身份列出名下运单；不需要单号，须先提交计划。"),
             StructuredTool.from_function(self.lookup_waybill, args_schema=WaybillArgs,
                                          description="按本轮已核验运单号，精确查询本人名下的物流状态和保价标记。"),
             StructuredTool.from_function(self.search_support_docs, args_schema=SupportSearchArgs,
-                                         description="混合检索并重排客服资料；个案查询传单笔证据，由程序锁定政策主题和适用日期。"),
+                                         description="按问题检索客服资料，返回一个小节的有序初始窗口。个案先检索当日政策正文，再据此写计划。"),
+            StructuredTool.from_function(self.read_section_chunks, args_schema=SectionReadArgs,
+                                         description="当前资料不足时，按回执索引读取同一小节的相邻块。够用就结束，不读无关尾段、不跨节。"),
             StructuredTool.from_function(self.verify_support_case, args_schema=CaseCheckArgs,
                                          description="提交模型根据规则、适用条款和运单凭证事实作出的逐项核查判断；不付款或改址。"),
         )}
@@ -373,25 +385,39 @@ class RequestTools:
             intent = ledger.request_intent
             if intent is None:
                 return {ROUTE}
-            if intent not in self.rule_scopes:
+            if self.is_case_request(ledger):
+                # Policy evidence is discovered before the plan. Ticket data stays behind its normal gate.
+                allowed = {SUPPORT_SEARCH}
+                if any(self._is_current_policy(report) and key not in ledger.invalid_evidence
+                       for key, report in ledger.evidence.items()):
+                    allowed.add(PLAN)
+                if self.has_current_case_plan(ledger):
+                    allowed.update(self._case_tools(ledger))
+            elif intent not in self.rule_scopes:
                 return set()
-            if ledger.loaded_business_rule is None:
+            elif ledger.loaded_business_rule is None:
                 return {BUSINESS_RULE}
-            if not ledger.planned_tools:
+            elif not ledger.planned_tools:
                 return {PLAN}
-            if intent == "sales":
+            elif intent == "sales":
                 allowed = (ledger.planned_tools & SALES_PLAN_TOOLS) | {PLAN}
             elif intent == "support_info":
                 allowed = {PLAN, SUPPORT_SEARCH}
             elif intent == "waybill":
                 allowed = {PLAN, WAYBILL} if ledger.requested_waybill else {PLAN, MY_WAYBILLS}
-            elif self.is_case_request(ledger):
-                # A preview is not an execution allowlist; each tool checks its evidence when called.
-                allowed = {PLAN} | self._case_tools(ledger)
             else:
                 return set()
         if ledger.support_searches >= MAX_SUPPORT_SEARCHES:
             allowed.discard(SUPPORT_SEARCH)
+        if ledger.request_intent == "support_info" or self.is_case_request(ledger):
+            if ledger.section_reads < MAX_SECTION_READS and any(
+                key not in ledger.invalid_evidence and report.retrieval is not None
+                and (not self.is_case_request(ledger) or self._is_current_policy(report))
+                and any(page["end_index"] - page["start_index"] + 1 < page["total_chunks"]
+                        for page in report.retrieval["section_pages"])
+                for key, report in ledger.evidence.items()
+            ):
+                allowed.add(SECTION_READ)
         if ledger.latest is None or ledger.pending_report:
             allowed.discard(FINISH)
         else:
@@ -400,20 +426,49 @@ class RequestTools:
 
     @staticmethod
     def _case_tools(ledger: ToolState) -> set[str]:
-        return {WAYBILL, SUPPORT_SEARCH, CASE_CHECK} if ledger.requested_waybill else {MY_WAYBILLS}
+        return {WAYBILL, CASE_CHECK} if ledger.requested_waybill else {MY_WAYBILLS}
 
     def is_case_request(self, ledger: ToolState) -> bool:
-        return ledger.request_intent in self.case_rule_ids
+        return ledger.request_intent == SUPPORT_CASE
+
+    def _is_current_policy(self, report: Report) -> bool:
+        receipt = report.retrieval
+        return bool(receipt and receipt["collection"] == "policy" and receipt["as_of"] == str(self.case_policy_day)
+                    and receipt["section_pages"])
+
+    def has_current_case_plan(self, ledger: ToolState) -> bool:
+        return bool(ledger.planned_tools and ledger.case_policy_ids and all(
+            key not in ledger.invalid_evidence and self._is_current_policy(ledger.evidence[key])
+            for key in ledger.case_policy_ids
+        ))
+
+    def _case_policy_evidence(self, ids: list[str], *, complete: bool = False) -> dict[str, Report]:
+        if not ids or len(ids) != len(set(ids)):
+            raise ValueError("请引用本轮有效的政策证据 ID，不能留空或重复。")
+        reports = {}
+        for key in ids:
+            report = self.state.evidence.get(key)
+            if report is None or not self._is_current_policy(report):
+                raise ValueError("须引用本轮取得的当日政策正文，不能用帮助、过期政策或空命中替代。")
+            if report.cursor_from is not None and report.cursor_from not in ids:
+                raise ValueError("必须同时引用续读所依赖的前一份回执。")
+            reports[key] = report
+        self.validate_evidence(reports)
+        if complete:
+            pages = [page for report in reports.values() for page in report.retrieval["section_pages"]]
+            if missing := self.support.incomplete_sections(pages):
+                raise ValueError(f"所引用政策仍缺完整正文：{'、'.join(missing)}。请续读后再核查。")
+        return reports
 
     def awaiting_case_selection(self, ledger: ToolState) -> bool:
         return self.is_case_request(ledger) and ledger.requested_waybill is None
 
     def case_plan_tools(self, ledger: ToolState) -> set[str]:
-        return self._case_tools(ledger) | {FINISH}
+        return self._case_tools(ledger) | ({FINISH, SUPPORT_SEARCH, SECTION_READ} if ledger.requested_waybill else {FINISH})
 
     def _can_list_waybills(self) -> bool:
         if self.is_case_request(self.state):
-            return bool(self.state.planned_tools) and MY_WAYBILLS in self._case_tools(self.state)
+            return MY_WAYBILLS in self.state.planned_tools and self.awaiting_case_selection(self.state)
         return MY_WAYBILLS in self.state.planned_tools
 
     def definitions(self) -> list[dict]:
@@ -430,6 +485,8 @@ class RequestTools:
             raise ValueError("本批未执行：只有活动窗口和外卖商品可以同批；有依赖的工具须等待前置结果。")
         if self.support is not None:
             if actions - self.available(self.state):
+                if self.is_case_request(self.state):
+                    raise ValueError("工具不适用于当前个案阶段：先检索当日政策，引用正文回执提交计划，再查运单。")
                 raise ValueError("工具不适用于当前意图或阶段：先匹配规则，再加载规则和提交计划。")
             if self.state.request_intent in self.rule_scopes and BUSINESS_RULE not in actions:
                 self._loaded_rule()
@@ -461,7 +518,8 @@ class RequestTools:
             if args.scope_id is not None and args.scope_id != self.state.scope_id:
                 raise ValueError("不接受已失效或不属于本次请求的商品范围句柄。")
 
-    def submit_plan(self, steps: list[PlanStep], delivery_ref: DeliveryRef | None = None) -> dict:
+    def submit_plan(self, steps: list[PlanStep], delivery_ref: DeliveryRef | None = None,
+                    policy_evidence_ids: list[str] | None = None) -> dict:
         planned = {name for step in steps for name in step.tools}
         if self.state.request_intent in (None, "sales") and planned - SALES_PLAN_TOOLS:
             raise ValueError("销售计划不能加入客服工具。")
@@ -469,7 +527,7 @@ class RequestTools:
             raise ValueError("销售计划须包含实绩或口径查询。")
         if self.state.request_intent == "waybill" and planned - {FINISH, WAYBILL if self.state.requested_waybill else MY_WAYBILLS}:
             raise ValueError("运单查询计划只能使用当前选择允许的查单工具。")
-        if self.state.request_intent == "support_info" and planned - {SUPPORT_SEARCH, FINISH}:
+        if self.state.request_intent == "support_info" and planned - {SUPPORT_SEARCH, SECTION_READ, FINISH}:
             raise ValueError("通用资料查询不能加入个案办理或查数工具。")
         if PRODUCTS in planned:
             if delivery_ref is None or delivery_ref not in self.question:
@@ -478,14 +536,19 @@ class RequestTools:
                 raise ValueError("活动外卖计划须覆盖活动窗口、适售商品、销量和报告。")
         loaded = self._loaded_rule() if self.state.request_intent in self.rule_scopes else None
         if self.is_case_request(self.state):
+            self._case_policy_evidence(policy_evidence_ids or [])
             allowed = self.case_plan_tools(self.state)
             if blocked := planned - allowed:
                 raise ValueError(f"计划包含当前客服请求不能使用的工具：{'、'.join(sorted(blocked))}。"
                                  f"本轮可规划：{'、'.join(sorted(allowed))}。请重新提交只在本轮执行的计划。")
+        elif policy_evidence_ids is not None:
+            raise ValueError("只有客服个案计划需要声明政策依据 ID。")
         self.show_model_plan(tuple(step.action for step in steps), bool(self.state.planned_tools))
         self.state.planned_tools = planned
+        self.state.case_policy_ids = tuple(policy_evidence_ids or ())
         return {"status": "plan_displayed", "requires_confirmation": False, "rule_id": loaded["rule"]["id"] if loaded else None,
-                "rule_source": loaded["source"] if loaded else None, "steps": [step.model_dump() for step in steps]}
+                "rule_source": loaded["source"] if loaded else None, "policy_evidence_ids": list(self.state.case_policy_ids),
+                "steps": [step.model_dump() for step in steps]}
 
     def invoke(self, name: str, arguments: dict) -> dict | ReportDraft:
         before = deepcopy(self.state)
@@ -552,7 +615,7 @@ class RequestTools:
         # Only a reply containing the requested identifier alone can continue without reinterpreting a new task.
         number = _single_waybill_reply(self.question)
         pending = previous.pending_case
-        if pending and pending["rule_id"] in self.case_rule_ids and number is not None:
+        if pending and number is not None:
             return {**pending, "waybill_number": number}
         return None
 
@@ -561,15 +624,15 @@ class RequestTools:
         listed = state.evidence.get(state.support_list_evidence)
         if (reply.status == "needs_input" and self.is_case_request(state) and state.requested_waybill is None
                 and state.latest == state.support_list_evidence and listed is not None and listed.status == "complete"):
-            state.pending_case = {"rule_id": state.request_intent, "question": self.question}
+            state.pending_case = {"question": state.continued_from or self.question}
 
     def route_request(self, intent: str, waybill_number: str | None = None, policy_dates: list[str] | None = None) -> dict:
         if self.state.request_intent is not None:
             raise ValueError("本轮意图已经确认。")
         pending = self.state.pending_case
         if pending:
-            intent, waybill_number, policy_dates = pending["rule_id"], pending["waybill_number"], None
-        if intent not in self.rule_scopes and intent not in UNMATCHED_INTENTS:
+            intent, waybill_number, policy_dates = SUPPORT_CASE, pending["waybill_number"], None
+        if intent not in self.rule_scopes and intent not in UNMATCHED_INTENTS and not (intent == SUPPORT_CASE and self.support):
             raise ValueError("请从本轮规则目录选择规则 ID，或声明未匹配。")
         if intent == "support_info":
             if policy_dates is None or any(_iso_day(day) is None for day in policy_dates):
@@ -580,7 +643,7 @@ class RequestTools:
         elif policy_dates is not None:
             raise ValueError("仅公共资料查询需要声明适用日期。")
         if waybill_number is not None:
-            if intent != "waybill" and intent not in self.case_rule_ids:
+            if intent not in ("waybill", SUPPORT_CASE):
                 raise ValueError("只有单票查询和业务核查可绑定运单号。")
             number = waybill_number.upper()
             reference = _single_waybill_reply(self.question) if pending else None
@@ -602,21 +665,17 @@ class RequestTools:
                 "policy_dates": self.state.policy_dates, "continued_from": self.state.continued_from}
 
     def rule_catalog(self) -> list[dict]:
-        return [{"id": key, "scope": scope} for key, scope in self.rule_scopes.items()]
+        catalog = [{"id": key, "scope": scope} for key, scope in self.rule_scopes.items()]
+        if self.support is not None:
+            catalog.append({"id": SUPPORT_CASE, "scope": "按政策核查一票运单的业务事项，先检索政策再规划。"})
+        return catalog
 
     def read_rule_receipt(self, rule_id: str) -> dict:
-        case_rule = rule_id in self.case_rule_ids
-        path = self.case_rules_path if case_rule else LOOKUP_RULES_PATH
-        rule = _read_rule_file(path).get(rule_id)
+        rule = _read_rule_file(LOOKUP_RULES_PATH).get(rule_id)
         if rule is None:
             raise ValueError("当前目录找不到此规则，请发起新请求。")
-        receipts.validated_json(CASE_RULE_VALIDATOR if case_rule else LOOKUP_RULE_VALIDATOR, rule)
-        if case_rule:
-            if rule["topics"].keys() != rule["checks"].keys():
-                raise ValueError("客服规则须为每种适用情形声明政策主题和证据要求。")
-            self.support.validate_policy_references(set(rule["topics"].values()), rule["required_sections"],
-                                                    set(rule.get("policy_checks", {})))
-        source = f"data/{'support/' if case_rule else ''}{path.name}#{rule_id}（{rule['version']}，合成）"
+        receipts.validated_json(LOOKUP_RULE_VALIDATOR, rule)
+        source = f"data/{LOOKUP_RULES_PATH.name}#{rule_id}（{rule['version']}）"
         return {"status": "rule_loaded", "source": source, "rule": rule}
 
     def _loaded_rule(self) -> dict:
@@ -638,7 +697,7 @@ class RequestTools:
         return receipt
 
     def _support_report(self, report: Report) -> dict:
-        return self._record(replace(report, notes=(DATA_NOTICE, *report.notes), domain="support"))
+        return self._record(replace(report, domain="support"))
 
     @staticmethod
     def _waybill_revision(item: Waybill) -> str:
@@ -670,13 +729,14 @@ class RequestTools:
                     self.support.validate_retrieval(report.retrieval, self.customer)
                 if report.waybill_revision is not None:
                     self._current_waybill_for(report)
-                basis = report.case_check or report.policy_basis
-                if basis:
-                    for dependent in (basis["waybill_evidence"], *basis.get("policy_evidence_ids", ())):
-                        original = state.evidence.get(dependent)
-                        if original is None:
-                            raise ValueError("找不到它依赖的原始证据。")
-                        check(dependent, original)
+                dependencies = [report.cursor_from] if report.cursor_from else []
+                if check_result := report.case_check:
+                    dependencies.extend((check_result["waybill_evidence"], *check_result["policy_evidence_ids"]))
+                for dependent in dependencies:
+                    original = state.evidence.get(dependent)
+                    if original is None:
+                        raise ValueError("找不到它依赖的原始证据。")
+                    check(dependent, original)
             except (OSError, ValueError) as exc:
                 detail = str(exc) if isinstance(exc, ValueError) else "证据来源当前不可用。"
                 reason = f"证据 {key} 已失效：{detail}"
@@ -694,38 +754,46 @@ class RequestTools:
 
     def _waybill_facts(self, items: list[Waybill], *, single: bool = False) -> dict:
         labels = {True: "已保价", False: "未保价", None: "未核实"}
-        facts = tuple(f"{item.id}｜{item.status}｜最近扫描：{item.scanned_at}｜保价标记：{labels[item.declared_value]}。"
+        confirmation = {True: "已确认", False: "未确认", None: "无确认记录"}
+        facts = tuple(f"{item.id}｜{item.status}｜最近扫描：{item.scanned_at}｜保价标记：{labels[item.declared_value]}"
+                      + (f"｜收件人确认收货：{confirmation[item.recipient_confirmed]}" if item.stage == "delivered" else "") + "。"
                       for item in items)
         sources = "、".join(f"data/support/waybills.json#{item.id}" for item in items)
         case_facts = None
         if single and self.is_case_request(self.state):
             item = items[0]
             case_facts = item.model_dump(mode="json", include={
-                "stage", "incident", "incident_on", "delivered_on", "declared_value", "value_cents",
+                "stage", "incident", "incident_on", "delivered_on", "recipient_confirmed", "declared_value", "value_cents",
             })
             case_facts["proofs_present"] = {name: getattr(item, name) is not None for name in (
                 "value_proof", "damage_proof", "opening_video", "delivery_proof", "loss_proof", "sender_approval",
             )}
         return self._support_report(Report("complete", facts,
-            ("扫描状态不确认实际领取或赔付。",), f"来源：{sources}（合成）。",
+            ("扫描状态不确认实际领取或赔付。",), f"来源：{sources}。",
             waybill_number=items[0].id if single else None,
             waybill_revision=self._waybill_revision(items[0]) if single else None, case_facts=case_facts))
 
     def list_my_waybills(self) -> dict:
         if not self._can_list_waybills():
             raise ValueError("请先展示查询名下运单的计划。")
+        if self.is_case_request(self.state):
+            self._case_policy_evidence(list(self.state.case_policy_ids))
         items = [item for item in self.support.read_waybills().values() if item.owner == self.customer]
         if self.customer is None:
             result = self._support_report(Report("needs_input", (), ("未绑定客户，请先从宿主配置客户身份。",), ""))
         elif not items:
             result = self._support_report(Report("insufficient_data", (), ("当前客户名下没有运单。",),
-                                                 "来源：data/support/waybills.json（合成）。"))
+                                                 "来源：data/support/waybills.json。"))
         else:
             result = self._waybill_facts(sorted(items, key=lambda item: item.scanned_at, reverse=True))
         self.state.support_list_evidence = result["evidence_id"]
         return result
 
     def lookup_waybill(self, number: str) -> dict:
+        if self.is_case_request(self.state):
+            if not self.state.planned_tools:
+                raise ValueError("先检索政策并提交核查计划，再查本票。")
+            self._case_policy_evidence(list(self.state.case_policy_ids))
         if number.upper() != self.state.requested_waybill:
             raise ValueError("只允许查询本轮用户明确提供的运单号。")
         if self.customer is None:
@@ -734,125 +802,123 @@ class RequestTools:
         item = self.support.read_waybills().get(number.upper())
         if item is None or item.owner != self.customer:
             return self._support_report(Report("insufficient_data", (), ("没有找到当前客户可查看的该运单。",),
-                                               "来源：data/support/waybills.json（合成）。", waybill_number=number.upper()))
+                                               "来源：data/support/waybills.json。", waybill_number=number.upper()))
         return self._waybill_facts([item], single=True)
 
-    def _case_rule(self) -> dict:
-        if not self.is_case_request(self.state) or not self.state.planned_tools:
-            raise ValueError("先加载本轮个案规则并展示核查计划。")
-        return self._loaded_rule()
-
-    def _case_subject(self, evidence_id: str) -> tuple[dict, Waybill]:
-        rule = self._case_rule()
-        if evidence_id in self.state.invalid_evidence:
-            raise ValueError(self.state.invalid_evidence[evidence_id])
+    def _case_subject(self, evidence_id: str) -> Waybill:
+        if not self.is_case_request(self.state) or not self.state.case_policy_ids:
+            raise ValueError("请先检索政策并提交核查计划。")
         report = self.state.evidence.get(evidence_id)
         number = self.state.requested_waybill
         if (report is None or report.status != "complete" or not number or report.waybill_number != number
                 or report.case_facts is None or report.retrieval is not None or report.case_check is not None):
             raise ValueError("须使用本轮同一票、成功查询的单笔运单证据；列表或其他票证据不可替代。")
-        return rule, self._current_waybill_for(report)
+        self.validate_evidence({evidence_id: report})
+        return self._current_waybill_for(report)
 
-    def _policy_scope(self, rule: dict, item: Waybill) -> tuple[str | None, date | None]:
-        key = "any" if "any" in rule["topics"] else item.incident
-        day = self.today if rule["policy_date"] == "today" else item.incident_on
-        return key, day
-
-    def search_support_docs(self, collection: Collection, queries: list[str], as_of: str | None = None,
-                            waybill_evidence: str | None = None) -> dict:
+    def search_support_docs(self, collection: Collection, queries: list[str], as_of: str | None = None) -> dict:
         if self.state.support_searches >= MAX_SUPPORT_SEARCHES:
             raise ValueError(SUPPORT_SEARCH_LIMIT)
-        topic, basis = None, None
         if self.is_case_request(self.state):
-            if collection != "policy" or not waybill_evidence:
-                raise ValueError("本流程须用单笔运单证据查适用政策；帮助文档不能替代。")
-            receipt, item = self._case_subject(waybill_evidence)
-            rule = receipt["rule"]
-            key, day = self._policy_scope(rule, item)
-            basis = {"rule_id": rule["id"], "rule_version": rule["version"],
-                     "waybill_number": item.id, "waybill_evidence": waybill_evidence}
-            if key not in rule["topics"] or day is None or day > self.today:
-                return self._support_report(Report("needs_input", (), ("本单缺少规则要求的案情类型或适用日期，先补核查记录。",),
-                                                   receipt["source"], policy_basis=basis))
+            day = self.case_policy_day
+            if collection != "policy":
+                raise ValueError("客服个案先查政策正文；帮助不能代替政策。")
             if as_of is not None and as_of != str(day):
-                raise ValueError("不得覆盖客服规则和运单事实确定的适用日期。")
-            topic = rule["topics"][key]
+                raise ValueError("当前核查须使用当天有效的政策；不能指定历史日期。")
         else:
-            if waybill_evidence is not None:
-                raise ValueError("先提交客服核查计划，再使用本单证据查政策。")
             dates = self.state.policy_dates or ()
             selected = dates[0] if len(dates) == 1 and as_of is None else as_of
             if selected not in dates:
                 raise ValueError("请选择本轮已确认的一个适用日期；有多个日期请逐一查询。")
             day = date.fromisoformat(selected)
         self.state.support_searches += 1
-        retrieval = self.support.search_many(collection, queries, day, customer=self.customer, topic=topic)
-        matches = retrieval["matches"]
-        if not matches:
+        retrieval = self.support.search_many(collection, queries, day, customer=self.customer)
+        if not retrieval["section_pages"]:
             return self._support_report(Report("insufficient_data", (), ("没有找到达到阈值且日期有效的知识资料。",),
-                                               f"适用日期：{day}；来源：data/support/documents.json（合成）。",
-                                               retrieval=retrieval, policy_basis=basis))
-        parents = {row["parent_id"]: row["text"] for row in retrieval["parent_contexts"]}
-        facts = tuple(f"[{row['chunk_id']}] {' / '.join(row['title_path'])}：{parents.get(row['parent_id'], row['text'])}"
-                      for row in matches)
-        sources = "；".join(f"{row['source_uri']} [{row['chunk_id']}]（{row['document_version']}，生效于 {row['effective_at']}）"
-                          for row in matches)
-        missing = self.support.missing_policy_sections(retrieval, rule["required_sections"]) if basis else []
-        notes = (f"本回执尚缺完整必需条款：{'、'.join(missing)}。可与同一票的其他政策回执合并核查。",) if missing else ()
-        return self._support_report(Report("insufficient_data" if missing else "complete", facts, notes,
-                                           f"适用日期：{day}；来源：{sources}。", retrieval=retrieval, policy_basis=basis))
+                                               f"适用日期：{day}；来源：data/support/{collection}.md。", retrieval=retrieval))
+        return self._section_report(retrieval)
+
+    def _section_report(self, retrieval: dict, *, cursor_from: str | None = None) -> dict:
+        page, = retrieval["section_pages"]
+        facts = (f"{' / '.join(page['title_path'])}｜已读索引 {page['start_index']}–{page['end_index']}（共 {page['total_chunks']} 块）",
+                 *(f"[{row['chunk_id']}] {row['text']}" for row in page["chunks"]))
+        source = (f"适用日期：{retrieval['as_of']}；来源：{page['source_uri']}"
+                  f"（{page['document_version']}，生效于 {page['effective_at']}）。")
+        notes = ("当前只读到本节部分内容；缺同节信息时继续读相邻块。",) if self.support.incomplete_sections([page]) else ()
+        return self._support_report(Report("complete", facts, notes, source, retrieval=retrieval, cursor_from=cursor_from))
+
+    def read_section_chunks(self, evidence_id: str, parent_id: str, start_index: int, end_index: int) -> dict:
+        if self.state.section_reads >= MAX_SECTION_READS:
+            raise ValueError("本轮小节续读已达上限；证据不足时请说明缺口。")
+        report = self.state.evidence.get(evidence_id)
+        if report is None or report.retrieval is None:
+            raise ValueError("请使用本轮已返回的检索或续读证据 ID。")
+        if self.is_case_request(self.state):
+            if not self._is_current_policy(report):
+                raise ValueError("请使用本轮当日政策的正文回执续读。")
+        else:
+            self._loaded_rule()
+        self.validate_evidence({evidence_id: report})
+        receipt = report.retrieval
+        page = next((page for page in receipt["section_pages"] if page["parent_id"] == parent_id), None)
+        if page is None:
+            raise ValueError("只能续读回执中的同一文档小节。")
+        if not 0 <= start_index <= end_index < page["total_chunks"]:
+            raise ValueError("续读范围越界。")
+        covered, windows = set(), []
+        for key, prior in self.state.evidence.items():
+            if (key in self.state.invalid_evidence or prior.retrieval is None
+                    or prior.retrieval["as_of"] != receipt["as_of"]):
+                continue
+            for read in prior.retrieval["section_pages"]:
+                if read["parent_id"] == parent_id and read["document_hash"] == page["document_hash"]:
+                    covered.update(range(read["start_index"], read["end_index"] + 1))
+                    windows.append((key, prior, read))
+        unread = [i for i in range(start_index, end_index + 1) if i not in covered]
+        if not unread:
+            remaining = [str(i) for i in range(page["total_chunks"]) if i not in covered]
+            raise ValueError(f"该区间已读取；未读索引：{'、'.join(remaining) if remaining else '无'}。")
+        start, end = unread[0], unread[-1]
+        left, right = page["start_index"], page["end_index"]
+        while left - 1 in covered:
+            left -= 1
+        while right + 1 in covered:
+            right += 1
+        if end - start + 1 != len(unread) or (start != right + 1 and end != left - 1):
+            raise ValueError(f"游标必须连续翻页，不能跳页；当前已连续读取 {left}–{right}。")
+        if len(unread) > MAX_SECTION_READ:
+            raise ValueError(f"每次最多续读 {MAX_SECTION_READ} 个未读块。")
+        for key, prior, read in windows:
+            if start == read["end_index"] + 1 or end == read["start_index"] - 1:
+                self.validate_evidence({key: prior})
+                evidence_id, receipt = key, prior.retrieval
+                break
+        result = self.support.read_section(receipt, parent_id, start, end, customer=self.customer)
+        self.state.section_reads += 1
+        return self._section_report(result, cursor_from=evidence_id)
 
     def verify_support_case(self, waybill_evidence: str, policy_evidence_ids: list[str],
                             assessments: list[CheckAssessment]) -> dict:
-        receipt, item = self._case_subject(waybill_evidence)
-        rule = receipt["rule"]
-        key, day = self._policy_scope(rule, item)
-        expected = {"rule_id": rule["id"], "rule_version": rule["version"],
-                    "waybill_number": item.id, "waybill_evidence": waybill_evidence}
-        if not policy_evidence_ids or len(policy_evidence_ids) != len(set(policy_evidence_ids)):
-            raise ValueError("请提交至少一个政策证据 ID，且不能重复。")
-        if key not in rule["topics"] or day is None:
-            raise ValueError("没有足够的案情信息确认适用政策。")
-        topic = rule["topics"][key]
-        matches, parents, sources = {}, {}, []
-        for evidence_id in policy_evidence_ids:
-            report = self.state.evidence.get(evidence_id)
-            retrieval = report.retrieval if report is not None else None
-            if (report is None or report.status not in ("complete", "insufficient_data")
-                    or report.policy_basis != expected or not retrieval or retrieval["collection"] != "policy"
-                    or retrieval["as_of"] != str(day) or retrieval["topic"] != topic or not retrieval["matches"]):
-                raise ValueError("需要本票、本规则、当期适用的已核验政策证据，不能使用其他票或普通帮助结果。")
-            self.validate_evidence({evidence_id: report})
-            if any(match["topic"] != topic for match in retrieval["matches"]):
-                raise ValueError("政策片段与本票的主题不符。")
-            matches.update((row["chunk_id"], row) for row in retrieval["matches"])
-            parents.update((row["parent_id"], row) for row in retrieval["parent_contexts"])
-            sources.append(report.source)
-        combined = {"matches": list(matches.values()), "parent_contexts": list(parents.values())}
-        if self.support.missing_policy_sections(combined, rule["required_sections"]):
-            raise ValueError("已引用的政策回执合并后仍缺必需条款的完整正文，请补查。")
-        expected_checks = set(rule["checks"][key])
-        policy_checks = rule.get("policy_checks", {})
-        for doc_id in {match["document_id"] for match in matches.values()}:
-            expected_checks.update(policy_checks.get(doc_id, ()))
-        if len(assessments) != len(expected_checks) or {entry.check for entry in assessments} != expected_checks:
-            raise ValueError("必须对适用规则的每个凭证要求分别提交一项判断，不能缺项或重复。")
+        item = self._case_subject(waybill_evidence)
+        if not set(self.state.case_policy_ids) <= set(policy_evidence_ids):
+            raise ValueError("必须保留计划依据的政策回执；若依据变更，请引用新证据重新提交计划。")
+        policies = self._case_policy_evidence(policy_evidence_ids, complete=True)
+        if not assessments or len(assessments) != len({entry.check for entry in assessments}):
+            raise ValueError("政策条件的判断不能为空或重复。")
         decisions = {entry.decision for entry in assessments}
         outcome = "blocked" if "blocked" in decisions else "missing" if "missing" in decisions else "ready"
-        facts = [f"运单 {item.id}｜{rule['id']} {rule['version']}｜适用日期 {day}"]
-        if rule["id"] == "claim" and item.value_cents is not None:
+        facts = [f"运单 {item.id}｜政策适用日期 {self.case_policy_day}"]
+        if item.value_cents is not None:
             yuan, fen = divmod(item.value_cents, 100)
-            facts.append(f"运单记录货值：{yuan}.{fen:02d} 元，不是核定赔付金额；凭证以逐项核查结果为准。")
+            facts.append(f"运单记录货值：{yuan}.{fen:02d} 元，不是核定赔付金额。")
         labels = {"met": "符合或不适用", "missing": "待补充", "blocked": "未通过"}
         facts.extend(f"{labels[entry.decision]}：{entry.reason}" for entry in assessments)
-        if outcome == "ready":
-            facts.append(rule["next_step"])
-        else:
-            facts.append("本次只核查，未提交、赔付或执行变更；缺凭证不等于拒赔。")
-        sources = "；".join(dict.fromkeys((receipt["source"], *sources)))
+        facts.append("本次仅核查，未提交工单、赔付或执行变更；最终责任和赔付由人工确认。")
+        sources = "；".join(dict.fromkeys(report.source for report in policies.values()))
         return self._support_report(Report("complete" if outcome == "ready" else "partial", tuple(facts), (),
                                            f"来源：{sources}", case_check={
-                                               **expected, "policy_evidence_ids": policy_evidence_ids, "outcome": outcome,
+                                               "waybill_number": item.id, "waybill_evidence": waybill_evidence,
+                                               "policy_evidence_ids": policy_evidence_ids, "outcome": outcome,
                                                "assessments": [entry.model_dump() for entry in assessments],
                                            }))
 
@@ -1094,32 +1160,31 @@ class RequestTools:
         return self.state.daily_result
 
     def _case_summary(self, reports: dict[str, Report]) -> tuple[str, str]:
-        rule = self._case_rule()["rule"]
-        number = self.state.requested_waybill
-        if number is None:
-            listed = reports.get(self.state.support_list_evidence)
-            if listed is None or len(reports) != 1:
+        state = self.state
+        latest = reports[state.latest]
+        if not state.planned_tools:
+            return "insufficient_data", "尚未完成依据政策的运单核查，不能给出结论。建议由人工继续核查。"
+        if not set(state.case_policy_ids) <= reports.keys():
+            raise ValueError("报告须同时引用计划依据的政策回执。")
+        self._case_policy_evidence(list(state.case_policy_ids))
+        if state.requested_waybill is None:
+            listed = reports.get(state.support_list_evidence)
+            if listed is None:
                 raise ValueError("先引用本轮名下运单查询，再请用户明确选择单号。")
             if listed.status != "complete":
                 return listed.status, "未取得可供选择的运单，未进行单票核查。"
             return "needs_input", "请回复要核查的一票运单号。系统不会替你选单。"
-        latest = reports[self.state.latest]
-        if latest.case_check is None:
-            if len(reports) == 1 and latest.status in ("needs_input", "insufficient_data") and latest.waybill_number == number:
-                return latest.status, "没有取得可核验的本单运单，不能判断此事项。"
-            basis = latest.policy_basis
-            if (len(reports) == 2 and latest.status in ("needs_input", "insufficient_data") and basis
-                    and basis["rule_id"] == rule["id"] and basis["rule_version"] == rule["version"]
-                    and basis["waybill_number"] == number and basis["waybill_evidence"] in reports):
-                self._case_subject(basis["waybill_evidence"])
-                return latest.status, "未核实适用条款，不能给出核查结论。"
-            raise ValueError("未完成本单和适用条款的规则核验，不能提交结论。")
         checked = latest.case_check
-        if checked["rule_id"] != rule["id"] or checked["rule_version"] != rule["version"] or checked["waybill_number"] != number:
-            raise ValueError("核查结论与本轮运单或规则不符。")
-        if set(reports) != {self.state.latest, checked["waybill_evidence"], *checked["policy_evidence_ids"]}:
-            raise ValueError("提交时必须同时引用同一票的运单、政策和核查结果。")
+        if checked is None:
+            if latest.waybill_number == state.requested_waybill and latest.status in ("needs_input", "insufficient_data"):
+                return latest.status, "没有取得可核验的本单运单，不能判断此事项。"
+            return "insufficient_data", "适用条款或本单核查尚未完成，不能出具结论或赔付金额。建议由人工继续核查。"
+        if checked["waybill_number"] != state.requested_waybill:
+            raise ValueError("核查结论与本轮运单不符。")
+        if set(reports) != {state.latest, checked["waybill_evidence"], *checked["policy_evidence_ids"]}:
+            raise ValueError("提交时必须同时引用本票运单、政策和核查结果。")
         self._case_subject(checked["waybill_evidence"])
+        self._case_policy_evidence(checked["policy_evidence_ids"], complete=True)
         return latest.status, "\n".join(latest.facts)
 
     def finish_report(self, evidence_ids: list[str], narrative: str) -> ReportDraft:
@@ -1129,6 +1194,8 @@ class RequestTools:
         if state.latest is None or state.latest not in evidence_ids or any(key not in state.evidence for key in evidence_ids):
             raise ValueError("请只引用已回传的有效证据 ID，并包含最新查询的 ID。")
         reports = {key: state.evidence[key] for key in dict.fromkeys(evidence_ids)}
+        if any(report.cursor_from is not None and report.cursor_from not in reports for report in reports.values()):
+            raise ValueError("报告须同时引用续读页和它依赖的前一份回执。")
         self.validate_evidence(reports)
         if self.is_case_request(state):
             status, narrative = self._case_summary(reports)
@@ -1151,6 +1218,6 @@ class RequestTools:
             if status == "complete" and any(report.status != "complete" for report in reports.values()):
                 status = "partial"
         verified = "\n\n".join(report.render() for report in reports.values())
-        lead = f"{DATA_NOTICE}\n\n" if any(report.domain == "support" for report in reports.values()) else ""
-        rule = self._loaded_rule() if self.support is not None else self.read_rule_receipt("sales")
-        return ReportDraft(Reply(status, f"{lead}{narrative}\n\n核验数据与来源：\n{verified}"), reports, rule, state.continued_from)
+        rule = (None if self.is_case_request(state) else
+                self._loaded_rule() if self.support is not None else self.read_rule_receipt("sales"))
+        return ReportDraft(Reply(status, f"{narrative}\n\n核验数据与来源：\n{verified}"), reports, rule, state.continued_from)

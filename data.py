@@ -9,7 +9,7 @@ import sqlite3
 from query_scope import is_month
 
 DEFAULT_DATA = Path(__file__).resolve().with_name("data")
-SOURCE = "合成营业数据 sales@v1"
+SOURCE = "营业数据 sales@v1"
 METRIC_VERSION = "metrics@v1"
 DAILY_CHANNELS = ("store", "delivery")
 DAILY_COLUMNS = ["sku", "product_name", "region", "delivery", "units", "cents"]

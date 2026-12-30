@@ -139,11 +139,11 @@ class Report:
     continuation: Intent | None = None
     source_selection: dict | None = None
     retrieval: dict | None = None
+    cursor_from: str | None = None
     domain: str | None = None
     waybill_number: str | None = None
     waybill_revision: str | None = None
     case_facts: dict | None = None
-    policy_basis: dict | None = None
     case_check: dict | None = None
 
     def render(self) -> str:
@@ -274,8 +274,8 @@ class CampaignSales:
                 change = "；".join(delta(metric.value(self.sales), metric.value(base), metric) for metric in self.metrics)
                 facts.append(f"两期活动窗口比较：{change}。")
         return Report("partial" if notes else "complete", tuple(facts), notes,
-                      f"来源：合成样例数据（data/business_terms.csv、data/campaign_windows.csv、"
-                      f"data/products.csv、data/delivery_products.csv、{'、'.join(files)}）；"
+                      f"来源：data/business_terms.csv、data/campaign_windows.csv、"
+                      f"data/products.csv、data/delivery_products.csv、{'、'.join(files)}；"
                       f"指标口径：{METRIC_VERSION}（data/metrics.csv）。",
                       SalesEvidence("day", self.sales.period, self.skus, "delivery", metric_values(self.sales, self.metrics),
                                     base.period if base else None, metric_values(base, self.metrics) if base else ()),
@@ -332,7 +332,7 @@ def daily_report(data: BusinessData, intent: Intent, aliases: dict[str, str]) ->
         return replace(campaign_failure(data, exc), source_selection=selection)
     period = str(first) if first == last else sales.period
     context = "".join(f"{value}｜" for value in (region, event) if value)
-    source = f"来源：合成日销售（{'、'.join(files)}）；指标口径：{METRIC_VERSION}（data/metrics.csv）。"
+    source = f"来源：日销售（{'、'.join(files)}）；指标口径：{METRIC_VERSION}（data/metrics.csv）。"
     return Report("complete", (f"{subject}｜{context}{period}｜全渠道", fmt_sales(sales, metrics) + "。"), (), source,
                   SalesEvidence("day", period, skus, "all", metric_values(sales, metrics), region=region),
                   source_selection=selection)
@@ -436,7 +436,7 @@ def window_sales_report(data: BusinessData, window: dict, skus: Sequence[str], m
                 facts.extend(rows)
                 notes.extend(("各渠道贡献百分点＝该渠道差额 ÷ 全渠道基期总量 × 100；这是对变化的拆解，不是渠道自身增幅或下滑原因。",
                               "仅有销售实绩，缺少促销、客流等证据，无法确认经营原因。"))
-    source = f"来源：合成日销售（{'、'.join(dict.fromkeys(sources))}）；指标口径：{METRIC_VERSION}（data/metrics.csv）。"
+    source = f"来源：日销售（{'、'.join(dict.fromkeys(sources))}）；指标口径：{METRIC_VERSION}（data/metrics.csv）。"
     evidence = SalesEvidence(kind if kind != "campaign" else "day", period, current_skus, channel,
                              metric_values(actuals, metrics), base_period, metric_values(base, metrics) if base else (),
                              region=region, by_channel=contributions, comparison=comparison)

@@ -336,3 +336,164 @@ def token_chunks(text: str, size: int, overlap: int, offsets: Offsets):
         actual = offsets(remaining[:end])
         step = actual[-overlap][0] if overlap and len(actual) > overlap else end
         start += max(step, 1)
+
+
+_ITEM = re.compile(
+    r"( *)(?:(?:([-+*])|[0-9]{1,9}([.)]))(?= |$)|"
+    r"([（(])[一二三四五六七八九十百千零〇两0-9]+[）)]|[一二三四五六七八九十百千零〇两0-9]+([、．]))"
+)
+_MICRO_TITLE = re.compile(r"(?:【[^】]+】|\*\*[^*]+\*\*|__[^_]+__)[：:]?")
+_TABLE_RULE = re.compile(r" *\|? *:?-+:? *(?:\| *:?-+:? *)*\|? *")
+_SENTENCE_END = re.compile(r"(?:[。！？!?；;]+[”’」』）》)\"']*|\.+[”’」』）》)\"']*(?=\s|$))\s*")
+
+
+def _semantic_blocks(text: str) -> Iterator[tuple[str, list[str]]]:
+    """Find units inside a section; leave section identity to parse_sections."""
+    lines = text.splitlines(keepends=True)
+    layout = [line.expandtabs(4).rstrip("\r\n") for line in lines]
+
+    def classify(i):
+        line = layout[i]
+        if not line.strip():
+            return "blank", None
+        if (_MICRO_TITLE.fullmatch(line.strip()) or (line.rstrip().endswith(("：", ":"))
+                and i + 1 < len(lines) and _ITEM.match(layout[i + 1]))):
+            return "title", None
+        if (fence := _FENCE.fullmatch(line)) and (fence[1][0] == "~" or "`" not in fence[2]):
+            return "fence", fence[1]
+        if (i + 1 < len(lines) and "|" in line and "|" in layout[i + 1]
+                and _TABLE_RULE.fullmatch(layout[i + 1])):
+            return "table", None
+        if item := _ITEM.match(line):
+            return "list", (len(item[1]), item[item.lastindex])
+        return "paragraph", None
+
+    i = 0
+    while i < len(lines):
+        kind, marker = classify(i)
+        start = i
+        i += 1
+        if kind == "blank":
+            continue
+        if kind == "fence":
+            while i < len(lines):
+                candidate = layout[i].lstrip(" ")
+                i += 1
+                if (len(layout[i - 1]) - len(candidate) < 4 and candidate.startswith(marker)
+                        and not candidate.rstrip().strip(marker[0])):
+                    # Keep the closing marker with the last code line if possible.
+                    rows = lines[start:i]
+                    yield kind, [*rows[:-2], "".join(rows[-2:])] if len(rows) > 2 else rows
+                    break
+            else:
+                yield kind, lines[start:i]  # An unclosed Markdown fence consumes the rest.
+        elif kind == "table":
+            i += 1  # Header and delimiter together form the first logical row.
+            while i < len(lines) and "|" in layout[i] and classify(i)[0] not in ("fence", "table", "list", "title"):
+                i += 1
+            yield kind, ["".join(lines[start:start + 2]), *lines[start + 2:i]]
+        elif kind == "list":
+            items, item_start = [], start
+            while i < len(lines):
+                end = i
+                while i < len(lines) and not layout[i].strip():
+                    i += 1
+                if i < len(lines):
+                    following, next_marker = classify(i)
+                    if following == "list" and next_marker == marker:
+                        items.append("".join(lines[item_start:i]))
+                        item_start = i
+                    elif (len(layout[i]) - len(layout[i].lstrip(" ")) > marker[0]
+                          or (i == end and following == "paragraph")):
+                        pass  # Nested content or an unindented lazy continuation.
+                    else:
+                        i = end
+                        break
+                    i += 1
+                else:
+                    i = end
+                    break
+            yield kind, [*items, "".join(lines[item_start:i])]
+        else:
+            continuation = "blank" if kind == "title" else "paragraph"
+            while i < len(lines) and classify(i)[0] == continuation:
+                i += 1
+            yield kind, ["".join(lines[start:i])]
+
+
+def _sentences(text: str) -> Iterator[str]:
+    start = 0
+    for end in _SENTENCE_END.finditer(text):
+        yield text[start:end.end()]
+        start = end.end()
+    if start < len(text):
+        yield text[start:]
+
+
+def _hard_parts(text: str, size: int, offsets: Offsets, fits: Callable[[str], bool]) -> Iterator[str]:
+    while text:
+        if fits(text):
+            yield text
+            return
+        spans = offsets(text)
+        end = spans[min(size, len(spans)) - 1][1] if spans else len(text) - 1
+        # Isolated slices may tokenize differently from their original context.
+        while end > 0 and not fits(text[:end]):
+            end -= 1
+        if end <= 0:
+            raise ValueError("切片上限不足以容纳单个字符。")
+        yield text[:end]
+        text = text[end:]
+
+
+def semantic_chunks(text: str, size: int, offsets: Offsets) -> Iterator[str]:
+    """Yield complete semantic units, falling back to smaller nonoverlapping source slices."""
+    if size <= 0:
+        raise ValueError("切片 Token 上限必须为正数。")
+
+    title = ""
+    for kind, parts in _semantic_blocks(text):
+        if kind == "title":
+            title += parts[0]
+            continue
+        yield from _split_semantic_block(kind, title, parts, size, offsets)
+        title = ""
+    if title:
+        yield from _split_semantic_block("paragraph", "", [title], size, offsets)
+
+
+def _split_semantic_block(kind: str, title: str, parts: list[str], size: int, offsets: Offsets) -> Iterator[str]:
+    def clean(value):
+        return value.strip() if kind == "paragraph" else value.strip("\r\n")
+
+    def fits(value):
+        return len(offsets(clean(value))) <= size
+
+    block = title + "".join(parts)
+    if fits(block):
+        yield clean(block)
+        return
+
+    def pieces():
+        for index, part in enumerate([title, *parts]):
+            if not part:
+                continue
+            # A paragraph that fits alone may still need splitting to keep its title with the opening sentence.
+            needs_title_space = kind == "paragraph" and index == 1 and title and not fits(title + part)
+            if fits(part) and not needs_title_space:
+                yield part
+                continue
+            # Keep a multi-line list item or header intact unless it is itself too large.
+            smaller = _sentences(part) if kind == "paragraph" else part.splitlines(keepends=True)
+            for piece in smaller:
+                yield from _hard_parts(piece, size, offsets, fits)
+
+    buffered = ""
+    for piece in pieces():
+        if buffered and not fits(buffered + piece):
+            if buffered.strip():
+                yield clean(buffered)
+            buffered = ""
+        buffered += piece
+    if buffered.strip():
+        yield clean(buffered)

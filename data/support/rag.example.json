@@ -1,8 +1,7 @@
 {
-  "policy": {"size": 300, "overlap": 0},
-  "help": {"size": 100, "overlap": 16},
+  "policy": {"size": 480},
+  "help": {"size": 480},
   "recall_k": 16,
-  "top_k": 3,
   "min_score": 0.45,
   "lexical_weight": 0.5,
   "rrf_k": 30

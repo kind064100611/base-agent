@@ -15,7 +15,7 @@ from data import BusinessData
 from gateway import MAX_MODEL_TOKENS, Gateway
 from query_scope import is_month
 from session import DEFAULT_SESSION_DB, SessionStore
-from support_rag import DATA_NOTICE, SupportKnowledge
+from support_rag import SupportKnowledge
 
 DEFAULT_MODEL = "anthropic/openai/gpt-6.2-sol"
 DEFAULT_CUSTOMER = "customer-alice"  # Local fixture identity, not OS authentication.
@@ -174,7 +174,7 @@ def session_command(agent: Agent, model: Gateway, text: str) -> Reply:
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="本地销售问数和客服 RAG（合成数据）")
+    parser = argparse.ArgumentParser(description="本地销售问数和客服 RAG")
     parser.add_argument("--model", default=os.environ.get("BASE_AGENT_MODEL") or DEFAULT_MODEL,
                         help=f"覆盖默认模型（{DEFAULT_MODEL}）")
     parser.add_argument("--offline", action="store_true", help="只启用离线命令，不加载模型或客服身份")
@@ -232,9 +232,9 @@ def main() -> None:
 
         agent.on_model_plan = show_model_plan
         agent.on_tool_round = show_tool_round
-        print(f"合成营业数据｜{'自然语言 + 离线命令' if model else '离线命令'}｜/help 查看用法")
+        print(f"{'自然语言 + 离线命令' if model else '离线命令'}｜/help 查看用法")
         if support:
-            print(DATA_NOTICE + " 请勿输入真实运单号、手机号或地址。")
+            print("本地测试环境，不接入实际运单。请勿输入真实运单号、手机号或地址。")
         awaiting_approval = False
         while True:
             try:

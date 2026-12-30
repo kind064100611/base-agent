@@ -1,6 +1,5 @@
 """Regression tests for structural section identity and parent expansion."""
 from datetime import date
-import json
 from pathlib import Path
 import re
 from tempfile import TemporaryDirectory
@@ -8,6 +7,7 @@ import unittest
 
 from support_chunks import parse_sections
 from support_rag import ChunkConfig, Document, SupportKnowledge, chunks
+from test_support_batch import write_corpus
 
 
 DOC = {"id": "sections", "topic": "example", "collection": "help", "title": "Manual",
@@ -31,7 +31,7 @@ class LocalSearchStub:
 class SupportSectionTests(unittest.TestCase):
     def file_chunks(self, suffix, text):
         _, sections = parse_sections(text, suffix)
-        doc = Document.model_validate({**DOC, "file": f"manual{suffix}"}).model_copy(update={"sections": sections})
+        doc = Document.model_validate({**DOC, "sections": sections})
         return list(chunks(doc, ChunkConfig(size=300), LocalSearchStub.offsets))
 
     def assert_distinct_parents(self, parts, expected_path):
@@ -162,13 +162,14 @@ class SupportSectionTests(unittest.TestCase):
         parts = list(chunks(doc, ChunkConfig(size=300), LocalSearchStub.offsets))
         self.assert_distinct_parents(parts, ["Manual", "未命名", "Step"])
 
-    def test_search_expands_each_match_to_its_original_section(self):
+    def test_search_and_cursor_stay_in_the_original_same_named_section(self):
         root = Path(self.enterContext(TemporaryDirectory()))
-        (root / "documents.json").write_text(json.dumps([{**DOC, "file": "manual.md"}]), encoding="utf-8")
         (root / "waybills.json").write_text("[]", encoding="utf-8")
-        bodies = {fruit: f"{fruit} evidence!\n\n" + (f"Context for {fruit}. " * 12).strip()
+        bodies = {fruit: f"{fruit} evidence!\n\n" + (f"Context for {fruit}. " * 16).strip()
                   for fruit in ("apricot", "boysenberry")}
-        (root / "manual.md").write_text("\n".join(f"# Chapter\n## Step\n{body}" for body in bodies.values()), encoding="utf-8")
+        sections = "\n\n".join(f"### Chapter\n\n#### Step\n\n{body}" for body in bodies.values())
+        write_corpus(root, [({"collection": "help", "heading": "Manual", "id": "sections", "topic": "example"},
+                             sections)])
         kb = SupportKnowledge(root=root, models=LocalSearchStub())
         self.addCleanup(kb.db.close)
         parent_ids = set()
@@ -179,5 +180,11 @@ class SupportSectionTests(unittest.TestCase):
                 parent_ids.add(match["parent_id"])
                 self.assertEqual(match["title_path"], ["Manual", "Chapter", "Step"])
                 self.assertNotEqual(match["text"], body)
-                self.assertEqual(result["parent_contexts"], [{"parent_id": match["parent_id"], "text": body}])
+                page, = result["section_pages"]
+                self.assertEqual(page["parent_id"], match["parent_id"])
+                self.assertTrue(all(fruit in row["text"] for row in page["chunks"]))
+                next_index = page["end_index"] + 1
+                self.assertLess(next_index, page["total_chunks"])
+                following = kb.read_section(result, page["parent_id"], next_index, next_index)
+                self.assertIn(fruit, following["section_pages"][0]["chunks"][0]["text"])
         self.assertEqual(len(parent_ids), 2)

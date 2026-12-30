@@ -44,45 +44,41 @@ WAYBILL_NUMBER = {"type": "string", "pattern": "^WB-[0-9]{4}$"}
 RULE_CATALOG = array({"type": "object", "properties": {"id": RULE_ID, "goal": NONEMPTY}, "required": ["id", "goal"]}, 1)
 LOOKUP_RULE_DOCUMENT = obj(id={"enum": ["sales", "waybill", "support_info"]}, version=NONEMPTY, goal=NONEMPTY,
                            requirements=array(NONEMPTY, 1))
-RULE_CHECKS = {"type": "object", "additionalProperties": array(RULE_ID, 1)}
-CASE_RULE_DOCUMENT = obj(id=RULE_ID, version=NONEMPTY, goal=NONEMPTY, requirements=array(NONEMPTY, 1),
-                         policy_date={"enum": ["incident_on", "today"]},
-                         topics={"type": "object", "minProperties": 1, "additionalProperties": NONEMPTY}, checks=RULE_CHECKS,
-                         required_sections={"type": "object", "additionalProperties": array(NONEMPTY, 1)},
-                         policy_checks=RULE_CHECKS, next_step=NONEMPTY)
-CASE_RULE_DOCUMENT["required"].remove("policy_checks")
-BUSINESS_RULE = obj(status={"const": "rule_loaded"}, source=NONEMPTY,
-                    rule={"oneOf": [LOOKUP_RULE_DOCUMENT, CASE_RULE_DOCUMENT]})
-CASE_BASIS = obj(rule_id=RULE_ID, rule_version=NONEMPTY, waybill_number=WAYBILL_NUMBER, waybill_evidence=EVIDENCE_ID)
-CASE_CHECK = obj(rule_id=RULE_ID, rule_version=NONEMPTY, waybill_number=WAYBILL_NUMBER,
+BUSINESS_RULE = obj(status={"const": "rule_loaded"}, source=NONEMPTY, rule=LOOKUP_RULE_DOCUMENT)
+CASE_CHECK = obj(waybill_number=WAYBILL_NUMBER,
                  waybill_evidence=EVIDENCE_ID, policy_evidence_ids={**array(EVIDENCE_ID, 1), "uniqueItems": True, "maxItems": 8},
                  outcome={"enum": ["ready", "missing", "blocked"]},
                  assessments=array(obj(check=NONEMPTY, decision={"enum": ["met", "missing", "blocked"]}, reason=NONEMPTY), 1))
 CASE_FACTS = obj(stage=NONEMPTY, incident=nullable(NONEMPTY), incident_on=nullable(DATE), delivered_on=nullable(DATE),
-                 declared_value=nullable({"type": "boolean"}), value_cents=nullable({"type": "integer", "minimum": 1}),
+                 recipient_confirmed=nullable({"type": "boolean"}), declared_value=nullable({"type": "boolean"}),
+                 value_cents=nullable({"type": "integer", "minimum": 1}),
                  proofs_present=obj(**{key: {"type": "boolean"} for key in (
                      "value_proof", "damage_proof", "opening_video", "delivery_proof", "loss_proof", "sender_approval",
                  )}))
-RETRIEVAL_FIELDS = dict(chunk_id=NONEMPTY, document_id=NONEMPTY, document_version=NONEMPTY, parent_id=NONEMPTY,
-                        title_path=array(NONEMPTY, 1), source_uri=NONEMPTY, effective_at=DATE, expires_at=nullable(DATE),
-                        tenant_id=NONEMPTY, acl=NONEMPTY, language=NONEMPTY, mime_type=NONEMPTY, topic=NONEMPTY,
-                        content_type={"enum": ["policy", "help", "api", "example", "incident"]}, document_hash=HASH,
-                        checksum=HASH, recall_rank=RANK, lexical_rank=nullable(RANK), bm25=nullable({"type": "number"}),
+CHUNK_INDEX = {"type": "integer", "minimum": 0}
+SECTION_FIELDS = dict(document_id=NONEMPTY, document_version=NONEMPTY, parent_id=NONEMPTY,
+                      title_path=array(NONEMPTY, 1), source_uri=NONEMPTY, effective_at=DATE, expires_at=nullable(DATE),
+                      tenant_id=NONEMPTY, acl=NONEMPTY, language=NONEMPTY, mime_type=NONEMPTY, topic=NONEMPTY,
+                      content_type={"enum": ["policy", "help", "api", "example", "incident"]}, document_hash=HASH)
+CHUNK_FIELDS = dict(chunk_id=NONEMPTY, chunk_index=CHUNK_INDEX, checksum=HASH)
+SECTION_PAGE = obj(**SECTION_FIELDS, start_index=CHUNK_INDEX, end_index=CHUNK_INDEX, total_chunks=RANK,
+                   chunks={**array(obj(**CHUNK_FIELDS, text=NONEMPTY), 1), "maxItems": 3})
+RETRIEVAL_FIELDS = dict(**SECTION_FIELDS, **CHUNK_FIELDS, recall_rank=RANK, lexical_rank=nullable(RANK), bm25=nullable({"type": "number"}),
                         vector_rank=nullable(RANK), vector_distance=nullable({"type": "number"}), fusion_score={"type": "number"},
                         rerank_score={"type": "number", "minimum": 0, "maximum": 1})
 RETRIEVAL = obj(collection={"enum": ["help", "policy"]}, as_of=DATE, topic=nullable(NONEMPTY),
                 candidates=array(obj(**RETRIEVAL_FIELDS)), matches=array(obj(**RETRIEVAL_FIELDS, rank=RANK, text=NONEMPTY)),
-                parent_contexts=array(obj(parent_id=NONEMPTY, text=NONEMPTY)),
+                section_pages={**array(SECTION_PAGE), "maxItems": 1},
                 config=obj(recall_k=RANK, top_k=RANK, min_score={"type": "number"},
-                           chunk=obj(size=RANK, overlap={"type": "integer", "minimum": 0}),
+                           chunk=obj(size=RANK),
                            lexical_weight={"type": "number"}, rrf_k=RANK,
                            embedding_model=NONEMPTY, reranker_model=NONEMPTY))
 REPORT = obj(status=STATUS, facts=array(TEXT), notes=array(TEXT), source=TEXT,
-             sales=nullable(SALES), source_selection=nullable(SOURCE), retrieval=nullable(RETRIEVAL),
+             sales=nullable(SALES), source_selection=nullable(SOURCE), retrieval=nullable(RETRIEVAL), cursor_from=EVIDENCE_ID,
              domain={"const": "support"}, waybill_number=WAYBILL_NUMBER, waybill_revision=HASH, case_facts=CASE_FACTS,
-             policy_basis=CASE_BASIS, case_check=CASE_CHECK)
-# Older sales receipts and general support replies can lack these fields.
-for field in ("source_selection", "retrieval", "domain", "waybill_number", "waybill_revision", "case_facts", "policy_basis", "case_check"):
+             case_check=CASE_CHECK)
+# These fields are only present on applicable evidence types.
+for field in ("source_selection", "retrieval", "cursor_from", "domain", "waybill_number", "waybill_revision", "case_facts", "case_check"):
     REPORT["required"].remove(field)
 EVIDENCE = obj(status=STATUS, evidence_id=EVIDENCE_ID, report=REPORT)
 LIMITED_EVIDENCE = {"allOf": [EVIDENCE, {"properties": {"status": {"enum": ["needs_input", "insufficient_data", "unsupported"]}}}]}

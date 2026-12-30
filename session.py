@@ -125,9 +125,9 @@ def render_trace(history: Iterable[StateSnapshot], question: str) -> Reply:
                 result = json.loads(message.content)
                 report = result.get("report") or {}
                 fields = ("status", "reason", "window_id", "current", "baseline", "scope_id", "skus", "evidence_id", "source",
-                          "intent", "waybill_number", "rule_id", "rule_source", "rule")
+                          "intent", "waybill_number", "rule_id", "rule_source", "rule", "policy_evidence_ids")
                 summary = {field: result[field] for field in fields if field in result}
-                summary.update({field: report[field] for field in ("facts", "notes", "source", "source_selection", "policy_basis", "case_check")
+                summary.update({field: report[field] for field in ("facts", "notes", "source", "source_selection", "case_check", "cursor_from")
                                 if report.get(field)})
                 if retrieval := report.get("retrieval"):
                     summary["retrieval"] = {**retrieval, "matches": [

@@ -28,7 +28,7 @@ from react_agent import MeteredReview
 from session import SessionStore
 from support_chunks import parse_sections
 from rag_models import MODEL_TOKEN_LIMIT, NeuralSearch
-from support_rag import DATA_NOTICE, ROOT as SUPPORT_ROOT, SupportKnowledge, chunks
+from support_rag import ROOT as SUPPORT_ROOT, SupportKnowledge, chunks
 from tokenizers import Tokenizer, models, pre_tokenizers
 from tool_results import ToolResultError
 
@@ -1023,7 +1023,8 @@ class FixtureNeuralSearch:
             return [0.01] * len(passages)
         expected = {"保价包裹破损要提供什么材料": "破损申报材料", "破损开箱录像": "历史申报材料",
                     "地址写错改地址": "变更寄递地址", "蓝鲸校验": "蓝鲸寄件档案校验",
-                    "遗失核查": "遗失", "在途改址": "改址", "只核对保价金额": "保价与金额"}.get(query)
+                    "遗失核查": "轨迹停滞不能认定遗失", "在途改址": "改址", "只核对保价金额": "保价与金额",
+                    "签收争议": "签收争议", "延误理赔时效约定": "运输超过约定时效"}.get(query)
         return [0.9 if expected and expected in passage else 0.01 for passage in passages]
 
 
@@ -1056,7 +1057,7 @@ class SupportRAGTests(unittest.TestCase):
     def test_config_changes_chunk_sizes_and_number_of_results(self):
         directory = Path(self.enterContext(TemporaryDirectory()))
         config = directory / "rag.json"
-        config.write_text('{"help":{"size":75,"overlap":5},"recall_k":2,"top_k":1}', encoding="utf-8")
+        config.write_text('{"help":{"size":75},"recall_k":2}', encoding="utf-8")
         models = FixtureNeuralSearch()
         kb = SupportKnowledge(config, models=models)
         self.addCleanup(kb.db.close)
@@ -1100,9 +1101,13 @@ class SupportRAGTests(unittest.TestCase):
         self.assertEqual(absent.invoke(WAYBILL, {"number": "WB-1002"})["status"], "insufficient_data")
 
     @staticmethod
-    def case_plan(*actions):
-        names = (WAYBILL, SUPPORT_SEARCH, CASE_CHECK, FINISH) if len(actions) == 4 else (MY_WAYBILLS, FINISH)
-        return {"steps": [{"tools": [name], "action": action} for name, action in zip(names, actions, strict=True)]}
+    def case_plan(*steps, policy_ids=("e1",)):
+        return {"steps": [{"tools": [name], "action": action} for name, action in steps],
+                "policy_evidence_ids": list(policy_ids)}
+
+    @staticmethod
+    def policy_search(*queries):
+        return {"collection": "policy", "queries": list(queries or ("保价包裹破损要提供什么材料",))}
 
     @staticmethod
     def damage_assessments():
@@ -1120,7 +1125,7 @@ class SupportRAGTests(unittest.TestCase):
         self.assertTrue({ROUTE, BUSINESS_RULE, WAYBILL, MY_WAYBILLS, SUPPORT_SEARCH, CASE_CHECK} <= with_kb.tools.keys())
         self.assertEqual(with_kb.available(with_kb.state), {ROUTE})
 
-    def test_agent_uses_rule_then_plan_then_same_case_evidence_and_audits_with_trace(self):
+    def test_agent_reads_policy_before_planning_and_audits_the_cited_evidence(self):
         directory = Path(self.enterContext(TemporaryDirectory()))
         store = SessionStore(directory / "support.sqlite3")
         self.addCleanup(store.close)
@@ -1129,56 +1134,107 @@ class SupportRAGTests(unittest.TestCase):
         gateway.session_id, gateway.sessions = "support-turn", store
         send = client.with_options.return_value.messages.create
         send.side_effect = [
-            tool_message((ROUTE, {"intent": "claim", "waybill_number": "WB-1003"})),
-            tool_message((BUSINESS_RULE, {"rule_id": "claim"})),
-            tool_message((PLAN, self.case_plan("核对运单。", "查破损适用条款。", "核验凭证。", "报告核查结果。"))),
+            tool_message((ROUTE, {"intent": "support_case", "waybill_number": "WB-1003"})),
+            tool_message((SUPPORT_SEARCH, self.policy_search())),
+            tool_message((PLAN, self.case_plan((WAYBILL, "按已读政策核对运单。"), (CASE_CHECK, "核验破损和价值凭证。"),
+                                              (FINISH, "报告核查结果。")))),
             tool_message((WAYBILL, {"number": "WB-1003"})),
-            tool_message((SUPPORT_SEARCH, {"collection": "policy", "queries": ["保价包裹破损要提供什么材料"], "waybill_evidence": "e1"})),
-            tool_message((CASE_CHECK, {"waybill_evidence": "e1", "policy_evidence_ids": ["e2"], "assessments": self.damage_assessments()})),
+            tool_message((CASE_CHECK, {"waybill_evidence": "e2", "policy_evidence_ids": ["e1"], "assessments": self.damage_assessments()})),
             finish("e1", "e2", "e3", narrative="这笔已支付 500 元。"),
             tool_message(("review_report", {"approved": True, "scope_matches": True, "issue": ""})),
         ]
         agent = Agent(gateway, self.data)
         reply = agent.ask("请核查 WB-1003 破损能不能获赔。")
         self.assertEqual(reply.status, "complete", reply.text)
-        self.assertIn(DATA_NOTICE, reply.text)
+        self.assertNotIn("合成", reply.text)
         self.assertIn("damage-v2:", reply.text)
-        self.assertIn("本次未提交申请或付款", reply.text)
-        self.assertIn("128.00 元，不是核定赔付金额", reply.text)
+        self.assertIn("未提交工单、赔付或执行变更", reply.text)
         self.assertNotIn("已支付 500 元", reply.text)
         offered = [{tool["name"] for tool in call.kwargs["tools"]} for call in send.call_args_list]
-        self.assertEqual(offered[:3], [{ROUTE}, {BUSINESS_RULE}, {PLAN}])
-        self.assertNotIn("customer-alice", json.dumps(send.call_args_list[0].kwargs["messages"]))
-        audit = send.call_args.kwargs
-        audited = json.loads(audit["messages"][0]["content"])
-        self.assertEqual(audited["business_rule"]["rule"]["id"], "claim")
+        self.assertEqual(offered[:2], [{ROUTE}, {SUPPORT_SEARCH}])
+        self.assertIn(PLAN, offered[2])
+        self.assertNotIn(WAYBILL, offered[2])
+        search_tool, = send.call_args_list[1].kwargs["tools"]
+        self.assertNotIn("waybill_evidence", search_tool["input_schema"]["properties"])
+        initial = send.call_args_list[0].kwargs
+        self.assertNotIn("customer-alice", json.dumps(initial["messages"]))
+        planning = send.call_args_list[2].kwargs
+        policy_feedback = json.loads(planning["messages"][-1]["content"][0]["content"])
+        self.assertEqual(policy_feedback["evidence_id"], "e1")
+        page, = policy_feedback["report"]["retrieval"]["section_pages"]
+        self.assertEqual(page["source_uri"], "data/support/policy.md#damage-v2")
+        self.assertIn("开箱录像有则提供，并非必填", "".join(chunk["text"] for chunk in page["chunks"]))
+        catalog = json.loads(initial["messages"][0]["content"])["business_rule_catalog"]
+        rule_ids = {row["id"] for row in catalog}
+        self.assertIn("support_case", rule_ids)
+        self.assertTrue({"claim", "loss", "signed_dispute", "address_change"}.isdisjoint(rule_ids))
+        self.assertNotIn("required_sections", json.dumps(planning, ensure_ascii=False))
+        plan_feedback = json.loads(send.call_args_list[3].kwargs["messages"][-1]["content"][0]["content"])
+        self.assertEqual(plan_feedback["policy_evidence_ids"], ["e1"])
+        audited = json.loads(send.call_args.kwargs["messages"][0]["content"])
         evidence = audited["evidence"]
-        self.assertEqual(evidence["e2"]["retrieval"]["matches"][0]["document_version"], "v2")
-        self.assertEqual(evidence["e3"]["case_check"]["outcome"], "ready")
-        self.assertEqual(evidence["e3"]["case_check"]["rule_id"], "claim")
-        self.assertEqual(evidence["e3"]["case_check"]["assessments"], self.damage_assessments())
-        self.assertTrue(evidence["e1"]["case_facts"]["proofs_present"]["damage_proof"])
-        self.assertEqual(evidence["e1"]["case_facts"]["value_cents"], 12_800)
+        self.assertEqual(evidence["e1"]["retrieval"]["matches"][0]["document_version"], "v2")
+        self.assertEqual(evidence["e3"]["case_check"], {
+            "waybill_number": "WB-1003", "waybill_evidence": "e2", "policy_evidence_ids": ["e1"],
+            "outcome": "ready", "assessments": self.damage_assessments(),
+        })
+        self.assertTrue(evidence["e2"]["case_facts"]["proofs_present"]["damage_proof"])
+        self.assertEqual(evidence["e2"]["case_facts"]["value_cents"], 12_800)
         trace = session_command(agent, gateway, "/trace")
-        for detail in ("intent", "rule_source", "rerank_score", "recall_rank", "case_check"):
+        for detail in ("intent", "rerank_score", "recall_rank", "case_check"):
             self.assertIn(detail, trace.text)
-        self.assertEqual(send.call_count, 8)
+        self.assertEqual(send.call_count, 7)
 
-    def test_mixed_formats_and_acl_are_enforced_before_both_retrieval_paths(self):
+    def test_production_markdown_and_acl_are_used_by_both_retrieval_paths(self):
         denied = self.kb.search("help", "蓝鲸校验", self.TODAY, customer="customer-bob")
         allowed = self.kb.search("help", "蓝鲸校验", self.TODAY, customer="customer-alice")
         self.assertFalse(any(hit["document_id"] == "private-help" for hit in denied["candidates"]))
         match = allowed["matches"][0]
         self.assertEqual((match["document_id"], match["acl"]), ("private-help", "customer-alice"))
-        self.assertTrue(match["source_uri"].endswith(".md"))
+        self.assertEqual(match["source_uri"], "data/support/help.md#private-help")
         self.assertEqual(len(match["document_hash"]), 64)
         self.assertEqual(len(match["checksum"]), 64)
-        self.assertEqual({chunk.doc.mime_type for chunk in self.kb.chunks.values()},
-                         {"application/json", "text/markdown", "text/html", "text/plain", "text/x-python"})
-        code = next(part for part in self.kb.chunks.values()
-                    if part.doc.id == "receipt-code" and part.heading_path[-1] == "scan_public_label")
-        self.assertEqual(code.heading_path[-2:], ("ScanHelp", "scan_public_label"))
-        self.assertEqual(code.metadata()["content_type"], "example")
+        self.assertEqual({chunk.doc.mime_type for chunk in self.kb.chunks.values()}, {"text/markdown"})
+        self.assertTrue({"cursor-help", "cursor-policy"} <= {doc.id for doc in self.kb.documents})
+        for collection in ("help", "policy"):
+            text = (SUPPORT_ROOT / f"{collection}.md").read_text(encoding="utf-8")
+            self.assertNotIn("<!-- rag", text)
+            self.assertNotIn("```", text)
+
+    def test_signed_dispute_checks_recipient_confirmation_separately_from_scan(self):
+        client = Mock()
+        send = client.with_options.return_value.messages.create
+        gateway = Gateway("test-model", client, today=lambda: date(2026, 12, 29), support=self.kb,
+                          customer="customer-alice")
+        send.side_effect = [
+            tool_message((ROUTE, {"intent": "support_case", "waybill_number": "WB-1005"})),
+            tool_message((SUPPORT_SEARCH, self.policy_search("签收争议"))),
+            tool_message((PLAN, self.case_plan((WAYBILL, "分别查本票的签收和确认记录。")))),
+            tool_message((WAYBILL, {"number": "WB-1005"})),
+            tool_message((CASE_CHECK, {"waybill_evidence": "e2", "policy_evidence_ids": ["e1"], "assessments": [
+                {"check": "recipient_confirmation", "decision": "blocked",
+                 "reason": "扫描已签收但收件人未确认，可能存在未经确认签收，需人工复核。"},
+                {"check": "delivery_evidence", "decision": "missing", "reason": "未取得投递凭证，不能确认实际交付。"},
+            ]})),
+            finish("e1", "e2", "e3", narrative="已认定违规并赔偿。"),
+            tool_message(("review_report", {"approved": True, "scope_matches": True, "issue": ""})),
+        ]
+        reply = Agent(gateway, self.data).ask("WB-1005 显示签收，但我没收到，请核查。")
+        self.assertEqual(reply.status, "partial", reply.text)
+        self.assertIn("收件人确认收货：未确认", reply.text)
+        self.assertIn("可能存在未经确认签收", reply.text)
+        self.assertNotIn("已认定违规并赔偿", reply.text)
+        evidence = json.loads(send.call_args.kwargs["messages"][0]["content"])["evidence"]
+        facts = evidence["e2"]["case_facts"]
+        self.assertEqual(facts["stage"], "delivered")
+        self.assertIs(facts["recipient_confirmed"], False)
+        self.assertFalse(facts["proofs_present"]["delivery_proof"])
+        self.assertIsNone(facts["incident"])
+        self.assertEqual(evidence["e1"]["retrieval"]["section_pages"][0]["document_id"], "signed")
+        check = evidence["e3"]["case_check"]
+        self.assertEqual(check["outcome"], "blocked")
+        self.assertEqual({row["check"]: row["decision"] for row in check["assessments"]},
+                         {"recipient_confirmation": "blocked", "delivery_evidence": "missing"})
 
     def test_own_waybills_requires_visible_plan_and_no_single_lookup(self):
         client = Mock()
@@ -1222,7 +1278,7 @@ class SupportRAGTests(unittest.TestCase):
         sales = agent.ask("六月晨光卖了多少？")
         self.assertIn("净销量 16 件", sales.text)
         self.assertNotIn("WB-1003", sales.text)
-        self.assertNotIn(DATA_NOTICE, sales.text)
+        self.assertNotIn("合成", sales.text)
         self.assertEqual([{tool["name"] for tool in call.kwargs["tools"]} for call in send.call_args_list[5:9]],
                          [{ROUTE}, {BUSINESS_RULE}, {PLAN}, {PLAN, MONTHLY}])
         self.assertEqual(len(store.history(store.get("unified"))), 2)
@@ -1242,7 +1298,7 @@ class SupportRAGTests(unittest.TestCase):
         ]
         script = iter([
             tool_message((ROUTE, {"intent": "sales"})),
-            tool_message((BUSINESS_RULE, {"rule_id": "claim"})),  # Valid rule ID, wrong intent.
+            tool_message((BUSINESS_RULE, {"rule_id": "waybill"})),  # Valid rule ID, wrong intent.
             tool_message((BUSINESS_RULE, {"rule_id": "sales"})),
             tool_message((PLAN, {"steps": steps})),
             tool_message((WINDOW, {"kind": "fiscal_week", "period": "上个财务周", "comparison": "previous_period",
@@ -1303,40 +1359,42 @@ class SupportRAGTests(unittest.TestCase):
         self.assertIsNone(ledger.loaded_business_rule)
         self.assertEqual(ledger.evidence, {})
 
-    def test_claim_without_a_number_lists_only_own_waybills_then_asks_user_to_choose(self):
+    def test_case_without_a_number_reads_policy_then_lists_only_own_waybills(self):
         client = Mock()
         send = client.with_options.return_value.messages.create
         gateway = FixtureGateway("test-model", client, today=lambda: self.TODAY, support=self.kb, customer="customer-alice")
         send.side_effect = [
-            tool_message((ROUTE, {"intent": "claim"})), tool_message((BUSINESS_RULE, {"rule_id": "claim"})),
-            tool_message((PLAN, self.case_plan("列出我名下的运单。", "请选中一票后再核查材料。"))),
-            tool_message((MY_WAYBILLS, {})), finish("e1", narrative="我替你选择 WB-1003。"),
+            tool_message((ROUTE, {"intent": "support_case"})), tool_message((SUPPORT_SEARCH, self.policy_search())),
+            tool_message((PLAN, self.case_plan((MY_WAYBILLS, "列出我名下的运单。"), (FINISH, "请选中一票后再核查材料。")))),
+            tool_message((MY_WAYBILLS, {})), finish("e1", "e2", narrative="我替你选择 WB-1003。"),
         ]
         reply = Agent(gateway, self.data).ask("我能拿到补偿吗？")
         self.assertEqual(reply.status, "needs_input", reply.text)
         self.assertIn("请回复要核查的一票", reply.text)
+        self.assertIn("data/support/policy.md#damage-v2", reply.text)
         self.assertIn("WB-1001", reply.text)
         self.assertIn("WB-1003", reply.text)
         self.assertNotIn("WB-1002", reply.text)
         self.assertNotIn("我替你选择", reply.text)
-        self.assertEqual([{tool["name"] for tool in call.kwargs["tools"]} for call in send.call_args_list],
-                         [{ROUTE}, {BUSINESS_RULE}, {PLAN}, {PLAN, MY_WAYBILLS}, {PLAN, MY_WAYBILLS, FINISH}])
+        offered = [{tool["name"] for tool in call.kwargs["tools"]} for call in send.call_args_list]
+        self.assertEqual(offered[:2], [{ROUTE}, {SUPPORT_SEARCH}])
+        self.assertIn(PLAN, offered[2])
+        self.assertIn(MY_WAYBILLS, offered[3])
+        self.assertIn(FINISH, offered[4])
+        self.assertTrue(all({WAYBILL, CASE_CHECK}.isdisjoint(names) for names in offered))
 
-    def test_model_replans_overbroad_claim_and_automatically_lists_owned_waybills(self):
+    def test_model_replans_overbroad_case_and_automatically_lists_owned_waybills(self):
         client = Mock()
         send = client.with_options.return_value.messages.create
         gateway = FixtureGateway("test-model", client, today=lambda: self.TODAY, support=self.kb, customer="customer-alice")
-        overbroad_plan = {"steps": [
-            {"tools": [MY_WAYBILLS], "action": "列出本人运单，请用户选择。"},
-            {"tools": [WAYBILL, SUPPORT_SEARCH], "action": "选定后查本票和适用政策。"},
-            {"tools": [CASE_CHECK, FINISH], "action": "取得证据后核查并报告。"},
-        ]}
-        revised = self.case_plan("查出当前客户的运单列表。", "用列表请用户确认是哪一票。")
+        overbroad_plan = self.case_plan((MY_WAYBILLS, "列出本人运单，请用户选择。"), (WAYBILL, "选定后查本票。"),
+                                       (CASE_CHECK, "取得证据后核查。"), (FINISH, "报告结果。"))
+        revised = self.case_plan((MY_WAYBILLS, "查出当前客户的运单列表。"), (FINISH, "用列表请用户确认是哪一票。"))
         send.side_effect = [
-            tool_message((ROUTE, {"intent": "claim", "waybill_number": None})),
-            tool_message((BUSINESS_RULE, {"rule_id": "claim"})),
+            tool_message((ROUTE, {"intent": "support_case", "waybill_number": None})),
+            tool_message((SUPPORT_SEARCH, self.policy_search("遗失核查"))),
             tool_message((PLAN, overbroad_plan)), tool_message((PLAN, revised)),
-            tool_message((MY_WAYBILLS, {})), finish("e1"),
+            tool_message((MY_WAYBILLS, {})), finish("e1", "e2"),
         ]
         agent = Agent(gateway, self.data)
         agent.on_model_plan = Mock()
@@ -1354,14 +1412,15 @@ class SupportRAGTests(unittest.TestCase):
         accepted = json.loads(send.call_args_list[4].kwargs["messages"][-1]["content"][0]["content"])
         self.assertEqual(accepted["steps"], revised["steps"])
         for call in send.call_args_list:
-            self.assertTrue({WAYBILL, SUPPORT_SEARCH, CASE_CHECK}.isdisjoint(tool["name"] for tool in call.kwargs["tools"]))
+            self.assertTrue({WAYBILL, CASE_CHECK}.isdisjoint(tool["name"] for tool in call.kwargs["tools"]))
 
     def test_case_plan_failure_does_not_ask_for_a_sales_baseline(self):
         client = Mock()
         send = client.with_options.return_value.messages.create
-        gateway = FixtureGateway("test-model", client, support=self.kb, customer="customer-alice")
+        gateway = FixtureGateway("test-model", client, today=lambda: self.TODAY, support=self.kb, customer="customer-alice")
         send.side_effect = [
-            tool_message((ROUTE, {"intent": "claim"})), tool_message((BUSINESS_RULE, {"rule_id": "claim"})),
+            tool_message((ROUTE, {"intent": "support_case"})),
+            tool_message((SUPPORT_SEARCH, self.policy_search("遗失核查"))),
             text_message("请先给单号。"), text_message("请先给单号。"),
         ]
         reply = Agent(gateway, self.data).ask("我的货物丢了, 需要赔偿")
@@ -1370,13 +1429,13 @@ class SupportRAGTests(unittest.TestCase):
         self.assertNotIn("比较基期", reply.text)
 
     def test_selected_identifier_ignores_surrounding_punctuation_not_new_intent(self):
-        previous = ToolState(pending_case={"rule_id": "claim", "question": "这票能理赔吗？"})
+        previous = ToolState(pending_case={"question": "这票能理赔吗？"})
         for reply in ("WB-1003", "WB-1003！？？", "『wb-1003』。！？", "（ WB-1003 ）……"):
             with self.subTest(reply=reply):
                 tools = RequestTools(reply, self.TODAY.year, self.data, Mock(), today=self.TODAY, support=self.kb)
                 tools.state.pending_case = tools.resume_case_selection(previous)
                 result = tools.invoke(ROUTE, {"intent": "waybill"})
-                self.assertEqual((result["intent"], result["waybill_number"]), ("claim", "WB-1003"))
+                self.assertEqual((result["intent"], result["waybill_number"]), ("support_case", "WB-1003"))
         for new_request in ("WB-1003、WB-1001。", "请改址 WB-1003！"):
             tools = RequestTools(new_request, self.TODAY.year, self.data, Mock(), today=self.TODAY, support=self.kb)
             self.assertIsNone(tools.resume_case_selection(previous))
@@ -1390,64 +1449,68 @@ class SupportRAGTests(unittest.TestCase):
         gateway.sessions, gateway.session_id = store, "case-selection"
         approved = tool_message(("review_report", {"approved": True, "scope_matches": True, "issue": ""}))
         send.side_effect = [
-            tool_message((ROUTE, {"intent": "claim"})), tool_message((BUSINESS_RULE, {"rule_id": "claim"})),
-            tool_message((PLAN, self.case_plan("列本人运单。", "请用户选一票。"))),
-            tool_message((MY_WAYBILLS, {})), finish("e1"), approved,
+            tool_message((ROUTE, {"intent": "support_case"})), tool_message((SUPPORT_SEARCH, self.policy_search())),
+            tool_message((PLAN, self.case_plan((MY_WAYBILLS, "列本人运单。"), (FINISH, "请用户选一票。")))),
+            tool_message((MY_WAYBILLS, {})), finish("e1", "e2"), approved,
             tool_message((ROUTE, {"intent": "waybill", "waybill_number": "WB-1003"})),
-            tool_message((BUSINESS_RULE, {"rule_id": "claim"})),
-            tool_message((PLAN, {"steps": [{"tools": [WAYBILL], "action": "查指定的赔偿运单。"}]})),
+            tool_message((SUPPORT_SEARCH, self.policy_search())),
+            tool_message((PLAN, self.case_plan((WAYBILL, "按新查询的政策核查指定运单。")))),
             tool_message((WAYBILL, {"number": "WB-1003"})),
-            tool_message((SUPPORT_SEARCH, {"collection": "policy", "queries": ["保价包裹破损要提供什么材料"], "waybill_evidence": "e1"})),
-            tool_message((CASE_CHECK, {"waybill_evidence": "e1", "policy_evidence_ids": ["e2"], "assessments": self.damage_assessments()})),
+            tool_message((CASE_CHECK, {"waybill_evidence": "e2", "policy_evidence_ids": ["e1"], "assessments": self.damage_assessments()})),
             finish("e1", "e2", "e3"), approved,
         ]
         agent = Agent(gateway, self.data)
         original = "我能申请赔偿吗？"
-        self.assertEqual(agent.ask(original).status, "needs_input")
-        result = agent.ask("「WB-1003」。！？")
+        next_day = date(2026, 12, 29)
+        with patch.object(self.kb, "search_many", wraps=self.kb.search_many) as search:
+            self.assertEqual(agent.ask(original).status, "needs_input")
+            gateway.today = lambda: next_day
+            result = agent.ask("「WB-1003」。！？")
         self.assertEqual(result.status, "complete", result.text)
-        self.assertIn("本次未提交申请或付款", result.text)
+        self.assertEqual([call.args[2] for call in search.call_args_list], [self.TODAY, next_day])
+        self.assertIn("未提交工单、赔付或执行变更", result.text)
         audit = json.loads(send.call_args.kwargs["messages"][0]["content"])
         self.assertEqual(audit["continued_from"], original)
-        self.assertEqual(audit["evidence"]["e3"]["case_check"]["rule_id"], "claim")
+        self.assertEqual(audit["evidence"]["e3"]["case_check"]["waybill_number"], "WB-1003")
 
     def test_react_can_add_unplanned_lookups_and_retry_after_no_hit(self):
         client = Mock()
         send = client.with_options.return_value.messages.create
         gateway = FixtureGateway("test-model", client, today=lambda: self.TODAY, support=self.kb, customer="customer-alice")
         send.side_effect = [
-            tool_message((ROUTE, {"intent": "claim", "waybill_number": "WB-1003"})),
-            tool_message((BUSINESS_RULE, {"rule_id": "claim"})),
-            tool_message((PLAN, {"steps": [{"tools": [WAYBILL], "action": "先确认这票运单的案情。"}]})),
+            tool_message((ROUTE, {"intent": "support_case", "waybill_number": "WB-1003"})),
+            tool_message((SUPPORT_SEARCH, self.policy_search("补偿核查"))),
+            tool_message((SUPPORT_SEARCH, self.policy_search())),
+            tool_message((PLAN, self.case_plan((WAYBILL, "按政策确认这票运单的案情。"), policy_ids=("e2",)))),
             tool_message((WAYBILL, {"number": "WB-1003"})),
-            tool_message((SUPPORT_SEARCH, {"collection": "policy", "queries": ["补偿核查"], "waybill_evidence": "e1"})),
-            tool_message((SUPPORT_SEARCH, {"collection": "policy", "queries": ["保价包裹破损要提供什么材料"], "waybill_evidence": "e1"})),
-            tool_message((CASE_CHECK, {"waybill_evidence": "e1", "policy_evidence_ids": ["e3"], "assessments": self.damage_assessments()})),
-            finish("e1", "e3", "e4"),
+            tool_message((CASE_CHECK, {"waybill_evidence": "e3", "policy_evidence_ids": ["e2"], "assessments": self.damage_assessments()})),
+            finish("e2", "e3", "e4"),
         ]
         agent = Agent(gateway, self.data)
         agent.on_model_plan = Mock()
         reply = agent.ask("请帮忙确认 WB-1003 能不能申请补偿。")
         self.assertEqual(reply.status, "complete", reply.text)
-        self.assertIn("本次未提交申请或付款", reply.text)
-        agent.on_model_plan.assert_called_once_with(("先确认这票运单的案情。",), False)
-        tool_result = send.call_args_list[5].kwargs["messages"][-1]["content"][0]
+        self.assertIn("未提交工单、赔付或执行变更", reply.text)
+        agent.on_model_plan.assert_called_once_with(("按政策确认这票运单的案情。",), False)
+        retry = send.call_args_list[2].kwargs
+        self.assertNotIn(PLAN, {tool["name"] for tool in retry["tools"]})
+        tool_result = retry["messages"][-1]["content"][0]
         self.assertEqual(json.loads(tool_result["content"])["status"], "insufficient_data")
-        self.assertEqual(send.call_count, 8)
+        self.assertEqual(send.call_count, 7)
 
     def test_support_search_caps_attempts_and_reserves_the_last_report_review(self):
         client = Mock()
         send = client.with_options.return_value.messages.create
         gateway = Gateway("test-model", client, today=lambda: self.TODAY, support=self.kb, customer="customer-alice")
-        lookup = {"collection": "policy", "waybill_evidence": "e1", "queries": ["报案材料", "保价包裹破损要提供什么材料"]}
+        lookup = self.policy_search("报案材料", "保价包裹破损要提供什么材料")
         send.side_effect = [
-            tool_message((ROUTE, {"intent": "claim", "waybill_number": "WB-1003"})),
-            tool_message((BUSINESS_RULE, {"rule_id": "loss"})),
-            tool_message((BUSINESS_RULE, {"rule_id": "claim"})),
-            tool_message((PLAN, {"steps": [{"tools": [WAYBILL], "action": "核对运单。"}]})),
+            tool_message((ROUTE, {"intent": "support_case", "waybill_number": "WB-1003"})),
+            *[tool_message((SUPPORT_SEARCH, {**lookup, "collection": "help"})) for _ in range(MAX_ROUNDS - 8)],
+            tool_message((SUPPORT_SEARCH, lookup)),
+            tool_message((SUPPORT_SEARCH, self.policy_search("只核对保价金额"))),
+            tool_message((PLAN, self.case_plan((WAYBILL, "核对运单。"), policy_ids=("e1", "e2")))),
             tool_message((WAYBILL, {"number": "WB-1003"})),
-            tool_message((SUPPORT_SEARCH, lookup)), tool_message((SUPPORT_SEARCH, lookup)),
-            tool_message((CASE_CHECK, {"waybill_evidence": "e1", "policy_evidence_ids": ["e2", "e3"],
+            tool_message((CASE_CHECK, {"waybill_evidence": "e3", "policy_evidence_ids": ["e1", "e2"],
                                       "assessments": self.damage_assessments()})),
             finish("e1", "e2", "e3", "e4"),
             tool_message(("review_report", {"approved": True, "scope_matches": True, "issue": ""})),
@@ -1456,96 +1519,89 @@ class SupportRAGTests(unittest.TestCase):
             result = Agent(gateway, self.data).ask("核查 WB-1003 能否补偿。")
         self.assertEqual(result.status, "complete", result.text)
         self.assertEqual(search.call_count, 2)
-        self.assertNotIn(SUPPORT_SEARCH, {tool["name"] for tool in send.call_args_list[7].kwargs["tools"]})
-        self.assertEqual([tool["name"] for tool in send.call_args_list[8].kwargs["tools"]], [FINISH])
-        self.assertEqual([tool["name"] for tool in send.call_args_list[9].kwargs["tools"]], ["review_report"])
+        self.assertEqual(send.call_count, MAX_ROUNDS)
+        self.assertNotIn(SUPPORT_SEARCH, {tool["name"] for tool in send.call_args_list[-3].kwargs["tools"]})
+        self.assertEqual([tool["name"] for tool in send.call_args_list[-2].kwargs["tools"]], [FINISH])
+        self.assertEqual([tool["name"] for tool in send.call_args_list[-1].kwargs["tools"]], ["review_report"])
         tools = self.case_tools(self.kb)
-        tools.invoke(WAYBILL, {"number": "WB-1003"})
         for _ in range(2):
             tools.invoke(SUPPORT_SEARCH, lookup)
         with self.assertRaisesRegex(ValueError, "检索已达上限"):
             tools.invoke(SUPPORT_SEARCH, lookup)
 
-    def test_rule_requires_same_case_policy_and_reports_missing_or_blocked_evidence(self):
-        for flow, number, owner, query, topic, outcome, reason in (
-            ("claim", "WB-1002", "customer-bob", "保价包裹破损要提供什么材料", "damage", "missing", "签收证明"),
-            ("loss", "WB-1001", "customer-alice", "遗失核查", "lost", "missing", "人工确认遗失"),
-            ("address_change", "WB-1002", "customer-bob", "在途改址", "address-change", "blocked", "不支持改址"),
-            ("address_change", "WB-1003", "customer-alice", "在途改址", "address-change", "blocked", "已发出不能改址"),
-            ("address_change", "WB-1004", "customer-bob", "在途改址", "address-change", "ready", "没有修改运单地址"),
+    def test_case_search_selects_policy_across_topics_before_lookup(self):
+        for number, owner, query, document, decision, reason in (
+            ("WB-1002", "customer-bob", "保价包裹破损要提供什么材料", "damage-v2", "missing", "缺破损凭证"),
+            ("WB-1001", "customer-alice", "遗失核查", "lost", "missing", "缺人工确认遗失"),
+            ("WB-1002", "customer-bob", "在途改址", "address-change-policy", "blocked", "已投递，不支持改址"),
+            ("WB-1003", "customer-alice", "在途改址", "address-change-policy", "blocked", "已发出，不能改址"),
+            ("WB-1004", "customer-bob", "在途改址", "address-change-policy", "met", "尚待发出并有寄件方同意"),
+            ("WB-1003", "customer-alice", "延误理赔时效约定", "delay-policy", "missing", "缺本票时效约定"),
         ):
-            with self.subTest(flow=flow, number=number):
+            with self.subTest(query=query, number=number):
                 preview = Mock()
                 tools = RequestTools(number, 2026, self.data, Mock(), preview, today=self.TODAY,
                                      support=self.kb, customer=owner)
-                tools.invoke(ROUTE, {"intent": flow, "waybill_number": number})
-                plan = self.case_plan("查单", "查条款", "核验", "报告")
-                with self.assertRaisesRegex(ValueError, "先取得"):
+                tools.invoke(ROUTE, {"intent": "support_case", "waybill_number": number})
+                plan = self.case_plan((WAYBILL, "查单"))
+                self.assertEqual(tools.available(tools.state), {SUPPORT_SEARCH})
+                with self.assertRaises(ValueError):
                     tools.invoke(PLAN, plan)
-                self.assertEqual(tools.available(tools.state), {BUSINESS_RULE})
-                wrong_flow = "loss" if flow != "loss" else "claim"
-                with self.assertRaisesRegex(ValueError, "意图一致"):
-                    tools.invoke(BUSINESS_RULE, {"rule_id": wrong_flow})
-                tools.invoke(BUSINESS_RULE, {"rule_id": flow})
-                with self.assertRaisesRegex(ValueError, "不能使用的工具"):
-                    tools.invoke(PLAN, {**plan, "steps": [{"tools": [MY_WAYBILLS], "action": "列出运单"}]})
+                with self.assertRaises(ValueError):
+                    tools.invoke(SUPPORT_SEARCH, {**self.policy_search(query), "collection": "help"})
+                with self.assertRaises(ValueError):
+                    tools.invoke(SUPPORT_SEARCH, {**self.policy_search(query), "as_of": "2026-01-01"})
+                receipt = tools.invoke(SUPPORT_SEARCH, {**self.policy_search(query), "as_of": str(self.TODAY)})
+                policy = receipt["report"]["retrieval"]
+                self.assertEqual(policy["as_of"], str(self.TODAY))
+                self.assertEqual(policy["matches"][0]["document_id"], document)
+                self.assertGreater(len({row["topic"] for row in policy["candidates"]}), 1)
+                with self.assertRaises(ValueError):
+                    tools.invoke(WAYBILL, {"number": number})
+                for invalid in (self.case_plan((MY_WAYBILLS, "列出运单")), {"steps": plan["steps"]}):
+                    with self.assertRaises(ValueError):
+                        tools.invoke(PLAN, invalid)
                 preview.assert_not_called()
-                receipt = tools.invoke(PLAN, {**plan, "steps": plan["steps"][:1]})
-                self.assertEqual(receipt["rule_id"], flow)
-                self.assertIn("case_rules.json", receipt["rule_source"])
+                tools.invoke(PLAN, plan)
                 preview.assert_called_once_with(("查单",), False)
-                options = {"collection": "policy", "queries": [query], "waybill_evidence": "e1"}
-                with self.assertRaisesRegex(ValueError, "成功查询的单笔运单证据"):
-                    tools.invoke(SUPPORT_SEARCH, options)
                 tools.invoke(WAYBILL, {"number": number})
-                with self.assertRaisesRegex(ValueError, "不能替代"):
-                    tools.invoke(SUPPORT_SEARCH, {**options, "collection": "help"})
-                with self.assertRaisesRegex(ValueError, "不得覆盖"):
-                    tools.invoke(SUPPORT_SEARCH, {**options, "as_of": "2026-01-01"})
-                policy = tools.invoke(SUPPORT_SEARCH, options)["report"]["retrieval"]
-                self.assertEqual(policy["topic"], topic)
-                self.assertTrue(all(row["topic"] == topic for row in policy["candidates"]))
-                self.assertEqual(policy["as_of"], "2026-12-28")
-                if flow == "claim":
-                    assessments = self.damage_assessments()
-                    for entry in assessments[1:]:
-                        entry.update(decision="missing", reason="缺签收证明" if entry["check"] == "delivery_proof_if_signed" else "缺该项凭证")
-                elif flow == "loss":
-                    assessments = [{"check": "loss_verified", "decision": "missing", "reason": reason}]
-                else:
-                    assessments = [
-                        {"check": "not_dispatched", "decision": "met" if outcome == "ready" else "blocked",
-                         "reason": "尚待发出" if outcome == "ready" else reason},
-                        {"check": "sender_approval", "decision": "met" if outcome == "ready" else "missing",
-                         "reason": "核对寄件方同意记录"},
-                    ]
-                check = {"waybill_evidence": "e1", "policy_evidence_ids": ["e2"], "assessments": assessments}
-                with self.assertRaisesRegex(ValueError, "不能使用"):
-                    tools.invoke(CASE_CHECK, {**check, "policy_evidence_ids": ["e1"]})
-                with self.assertRaisesRegex(ValueError, "未完成"):
-                    tools.invoke(FINISH, {"evidence_ids": ["e1", "e2"], "narrative": "已完成"})
-                with self.assertRaisesRegex(ValueError, "缺项或重复"):
-                    tools.invoke(CASE_CHECK, {**check, "assessments": assessments + assessments[:1]})
+                assessments = [{"check": "question_specific_requirement", "decision": decision, "reason": reason}]
+                check = {"waybill_evidence": "e2", "policy_evidence_ids": ["e1"], "assessments": assessments}
+                with self.assertRaises(ValueError):
+                    tools.invoke(CASE_CHECK, {**check, "policy_evidence_ids": ["e2"]})
+                with self.assertRaises(ValueError):
+                    tools.invoke(CASE_CHECK, {**check, "assessments": assessments * 2})
                 result = tools.invoke(CASE_CHECK, check)
-                self.assertEqual(result["report"]["case_check"]["outcome"], outcome)
+                self.assertEqual(result["report"]["case_check"]["outcome"], "ready" if decision == "met" else decision)
                 self.assertIn(reason, "".join(result["report"]["facts"]))
-                if outcome != "ready":
+                if decision != "met":
                     self.assertEqual(result["status"], "partial")
 
-    def case_tools(self, kb, flow="claim", question="核查 WB-1003"):
-        tools = RequestTools(question, 2026, self.data, Mock(), today=self.TODAY, support=kb, customer="customer-alice")
-        tools.invoke(ROUTE, {"intent": flow, "waybill_number": "WB-1003"})
-        tools.invoke(BUSINESS_RULE, {"rule_id": flow})
-        tools.invoke(PLAN, {"steps": [{"tools": [WAYBILL], "action": "核对运单。"}]})
+    def case_tools(self, kb):
+        tools = RequestTools("核查 WB-1003", 2026, self.data, Mock(), today=self.TODAY, support=kb, customer="customer-alice")
+        tools.invoke(ROUTE, {"intent": "support_case", "waybill_number": "WB-1003"})
         return tools
+
+    def test_case_cannot_verify_a_waybill_owned_by_another_customer(self):
+        tools = RequestTools("核查 WB-1003", 2026, self.data, Mock(), today=self.TODAY,
+                             support=self.kb, customer="customer-bob")
+        tools.invoke(ROUTE, {"intent": "support_case", "waybill_number": "WB-1003"})
+        tools.invoke(SUPPORT_SEARCH, self.policy_search())
+        tools.invoke(PLAN, self.case_plan((WAYBILL, "核对运单。")))
+        receipt = tools.invoke(WAYBILL, {"number": "WB-1003"})
+        self.assertEqual(receipt["status"], "insufficient_data")
+        self.assertIsNone(receipt["report"].get("case_facts"))
+        with self.assertRaises(ValueError):
+            tools.invoke(CASE_CHECK, {"waybill_evidence": receipt["evidence_id"], "policy_evidence_ids": ["e1"],
+                                      "assessments": self.damage_assessments()})
 
     def test_multiple_waybill_references_prevent_an_automatic_single_lookup(self):
         tools = RequestTools("WB-1001 与 WB-1003 哪票能补偿？", 2026, self.data, Mock(), today=self.TODAY,
                              support=self.kb, customer="customer-alice")
-        route = tools.invoke(ROUTE, {"intent": "claim", "waybill_number": "WB-1003"})
+        route = tools.invoke(ROUTE, {"intent": "support_case", "waybill_number": "WB-1003"})
         self.assertIsNone(route["waybill_number"])
-        tools.invoke(BUSINESS_RULE, {"rule_id": "claim"})
-        tools.invoke(PLAN, self.case_plan("列本人运单。", "由用户确认要查哪票。"))
+        tools.invoke(SUPPORT_SEARCH, self.policy_search())
+        tools.invoke(PLAN, self.case_plan((MY_WAYBILLS, "列本人运单。"), (FINISH, "由用户确认要查哪票。")))
         self.assertNotIn(WAYBILL, tools.available(tools.state))
         with self.assertRaisesRegex(ValueError, "明确提供"):
             tools.invoke(WAYBILL, {"number": "WB-1003"})
@@ -1565,29 +1621,7 @@ class SupportRAGTests(unittest.TestCase):
             policy = tools.invoke(SUPPORT_SEARCH, question)
             self.assertEqual(policy["report"]["retrieval"]["matches"][0]["document_id"], "damage-v1")
 
-    def test_case_requires_the_specific_clause_and_restores_split_parent_text(self):
-        config = Path(self.enterContext(TemporaryDirectory())) / "rag.json"
-        config.write_text('{"top_k":1,"policy":{"size":30}}')
-        kb = SupportKnowledge(config, models=FixtureNeuralSearch())
-        self.addCleanup(kb.db.close)
-        tools = self.case_tools(kb)
-        tools.invoke(WAYBILL, {"number": "WB-1003"})
-        search = {"collection": "policy", "waybill_evidence": "e1"}
-        wrong = tools.invoke(SUPPORT_SEARCH, {**search, "queries": ["只核对保价金额"]})
-        self.assertEqual(wrong["status"], "insufficient_data")
-        self.assertEqual(wrong["report"]["retrieval"]["matches"][0]["title_path"][-1], "保价与金额")
-        with self.assertRaisesRegex(ValueError, "合并后仍缺"):
-            tools.invoke(CASE_CHECK, {"waybill_evidence": "e1", "policy_evidence_ids": ["e2"], "assessments": self.damage_assessments()})
-        policy = tools.invoke(SUPPORT_SEARCH, {**search, "queries": ["保价包裹破损要提供什么材料"]})
-        self.assertEqual(policy["status"], "complete")
-        retrieval = policy["report"]["retrieval"]
-        part = retrieval["matches"][0]
-        parent = retrieval["parent_contexts"][0]
-        self.assertEqual(parent["parent_id"], part["parent_id"])
-        self.assertGreater(len(parent["text"]), len(part["text"]))
-        self.assertIn("不代表一定赔付", parent["text"])
-
-    def test_claim_uses_policy_effective_today_for_an_older_incident(self):
+    def test_case_uses_policy_effective_today_for_an_older_incident(self):
         root = Path(self.enterContext(TemporaryDirectory())) / "support"
         copytree(SUPPORT_ROOT, root)
         path = root / "waybills.json"
@@ -1597,43 +1631,74 @@ class SupportRAGTests(unittest.TestCase):
         kb = SupportKnowledge(root=root, models=FixtureNeuralSearch())
         self.addCleanup(kb.db.close)
         tools = self.case_tools(kb)
-        waybill = tools.invoke(WAYBILL, {"number": "WB-1003"})
-        self.assertEqual(waybill["report"]["case_facts"]["incident_on"], "2026-05-19")
-        self.assertFalse(waybill["report"]["case_facts"]["proofs_present"]["opening_video"])
-        args = {"collection": "policy", "queries": ["保价包裹破损要提供什么材料"], "waybill_evidence": "e1"}
-        with self.assertRaisesRegex(ValueError, "不得覆盖"):
+        args = self.policy_search()
+        with self.assertRaises(ValueError):
             tools.invoke(SUPPORT_SEARCH, {**args, "as_of": "2026-05-19"})
         policy = tools.invoke(SUPPORT_SEARCH, args)["report"]["retrieval"]
         self.assertEqual(policy["as_of"], str(self.TODAY))
         self.assertEqual(policy["matches"][0]["document_id"], "damage-v2")
         self.assertNotIn("damage-v1", {row["document_id"] for row in policy["candidates"]})
-        result = tools.invoke(CASE_CHECK, {"waybill_evidence": "e1", "policy_evidence_ids": ["e2"],
+        tools.invoke(PLAN, self.case_plan((WAYBILL, "核对破损和凭证。")))
+        waybill = tools.invoke(WAYBILL, {"number": "WB-1003"})
+        self.assertEqual(waybill["report"]["case_facts"]["incident_on"], "2026-05-19")
+        self.assertFalse(waybill["report"]["case_facts"]["proofs_present"]["opening_video"])
+        result = tools.invoke(CASE_CHECK, {"waybill_evidence": "e2", "policy_evidence_ids": ["e1"],
                                            "assessments": self.damage_assessments()})
         self.assertEqual(result["report"]["case_check"]["outcome"], "ready")
 
-    def test_case_combines_two_incomplete_policy_receipts(self):
+    def test_case_resumed_after_policy_change_requires_current_policy_and_a_new_plan(self):
         directory = Path(self.enterContext(TemporaryDirectory()))
-        root = directory / "support"
-        copytree(SUPPORT_ROOT, root)
-        rules = root / "case_rules.json"
-        rows = json.loads(rules.read_text())
-        next(rule for rule in rows if rule["id"] == "claim")["required_sections"]["damage-v2"].append("保价与金额")
-        rules.write_text(json.dumps(rows, ensure_ascii=False))
-        config = directory / "rag.json"
-        config.write_text('{"top_k":1}')
-        kb = SupportKnowledge(config, root=root, models=FixtureNeuralSearch())
-        self.addCleanup(kb.db.close)
-        tools = self.case_tools(kb)
+        store = SessionStore(directory / "case.sqlite3")
+        self.addCleanup(store.close)
+        client = Mock()
+        send = client.with_options.return_value.messages.create
+        day = date(2026, 6, 30)
+        gateway = FixtureGateway("test-model", client, support=self.kb, customer="customer-alice", today=lambda: day)
+        gateway.sessions, gateway.session_id = store, "policy-change"
+        agent = Agent(gateway, self.data)
+        send.side_effect = [
+            tool_message((ROUTE, {"intent": "support_case", "waybill_number": "WB-1003"})),
+            tool_message((SUPPORT_SEARCH, self.policy_search())),
+            tool_message((PLAN, self.case_plan((WAYBILL, "按当天条款核对运单。")))),
+            KeyboardInterrupt(),
+        ]
+        with self.assertRaises(KeyboardInterrupt):
+            agent.ask("核查 WB-1003 的破损理赔")
+        self.assertIn("damage-v1", json.dumps(send.call_args.kwargs["messages"], ensure_ascii=False))
+
+        day = date(2026, 7, 1)
+        send.reset_mock()
+        send.side_effect = [
+            tool_message((SUPPORT_SEARCH, self.policy_search())),
+            tool_message((PLAN, self.case_plan((WAYBILL, "按新的生效条款核对运单。"), policy_ids=("e2",)))),
+            tool_message((WAYBILL, {"number": "WB-1003"})),
+            tool_message((CASE_CHECK, {"waybill_evidence": "e3", "policy_evidence_ids": ["e2"],
+                                       "assessments": self.damage_assessments()})),
+            finish("e2", "e3", "e4"),
+        ]
+        reply = session_command(agent, gateway, "/resume")
+        self.assertEqual(reply.status, "complete", reply.text)
+        self.assertNotIn(WAYBILL, {tool["name"] for tool in send.call_args_list[0].kwargs["tools"]})
+        self.assertIn("政策适用日期 2026-07-01", reply.text)
+        self.assertIn("data/support/policy.md#damage-v2", reply.text)
+        self.assertNotIn("damage-v1", reply.text)
+
+    def test_case_check_and_final_report_require_every_policy_cited_in_plan(self):
+        tools = self.case_tools(self.kb)
+        for query, heading in (("只核对保价金额", "保价与金额"), ("保价包裹破损要提供什么材料", "破损申报材料与处理边界")):
+            result = tools.invoke(SUPPORT_SEARCH, self.policy_search(query))
+            page, = result["report"]["retrieval"]["section_pages"]
+            self.assertEqual(page["title_path"][-1], heading)
+        tools.invoke(PLAN, self.case_plan((WAYBILL, "按保价与破损条款核实本票。"), policy_ids=("e1", "e2")))
         tools.invoke(WAYBILL, {"number": "WB-1003"})
-        for query in ("只核对保价金额", "保价包裹破损要提供什么材料"):
-            result = tools.invoke(SUPPORT_SEARCH, {"collection": "policy", "waybill_evidence": "e1", "queries": [query]})
-            self.assertEqual(result["status"], "insufficient_data")
-        check = {"waybill_evidence": "e1", "policy_evidence_ids": ["e2", "e3"], "assessments": self.damage_assessments()}
+        check = {"waybill_evidence": "e3", "policy_evidence_ids": ["e1", "e2"], "assessments": self.damage_assessments()}
+        with self.assertRaises(ValueError):
+            tools.invoke(CASE_CHECK, {**check, "policy_evidence_ids": ["e2"]})
         self.assertEqual(tools.invoke(CASE_CHECK, check)["report"]["case_check"]["outcome"], "ready")
         with self.assertRaisesRegex(ValueError, "同时引用"):
-            tools.invoke(FINISH, {"evidence_ids": ["e1", "e2", "e4"], "narrative": "总结"})
+            tools.invoke(FINISH, {"evidence_ids": ["e2", "e3", "e4"], "narrative": "总结"})
         report = tools.invoke(FINISH, {"evidence_ids": ["e1", "e2", "e3", "e4"], "narrative": "总结"})
-        self.assertEqual(report.evidence["e4"].case_check["policy_evidence_ids"], ["e2", "e3"])
+        self.assertEqual(report.evidence["e4"].case_check["policy_evidence_ids"], ["e1", "e2"])
 
     def test_case_refreshes_changed_waybill_value_instead_of_mixing_snapshots(self):
         root = Path(self.enterContext(TemporaryDirectory())) / "support"
@@ -1641,29 +1706,28 @@ class SupportRAGTests(unittest.TestCase):
         kb = SupportKnowledge(root=root, models=FixtureNeuralSearch())
         self.addCleanup(kb.db.close)
         tools = self.case_tools(kb)
+        tools.invoke(SUPPORT_SEARCH, self.policy_search())
+        tools.invoke(PLAN, self.case_plan((WAYBILL, "按材料政策核对运单。")))
         tools.invoke(WAYBILL, {"number": "WB-1003"})
-        query = {"collection": "policy", "queries": ["保价包裹破损要提供什么材料"]}
-        tools.invoke(SUPPORT_SEARCH, {**query, "waybill_evidence": "e1"})
         path = root / "waybills.json"
         rows = json.loads(path.read_text())
         next(item for item in rows if item["id"] == "WB-1003")["value_cents"] = 21900
         path.write_text(json.dumps(rows, ensure_ascii=False))
         with self.assertRaisesRegex(ValueError, "货值记录已更新"):
-            tools.invoke(CASE_CHECK, {"waybill_evidence": "e1", "policy_evidence_ids": ["e2"],
+            tools.invoke(CASE_CHECK, {"waybill_evidence": "e2", "policy_evidence_ids": ["e1"],
                                       "assessments": self.damage_assessments()})
         waybill = tools.invoke(WAYBILL, {"number": "WB-1003"})
         self.assertEqual(waybill["report"]["case_facts"]["value_cents"], 21900)
-        tools.invoke(SUPPORT_SEARCH, {**query, "waybill_evidence": "e3"})
-        result = tools.invoke(CASE_CHECK, {"waybill_evidence": "e3", "policy_evidence_ids": ["e4"],
+        result = tools.invoke(CASE_CHECK, {"waybill_evidence": waybill["evidence_id"], "policy_evidence_ids": ["e1"],
                                            "assessments": self.damage_assessments()})
-        self.assertIn("219.00 元", "".join(result["report"]["facts"]))
+        self.assertEqual(result["report"]["case_check"]["waybill_evidence"], waybill["evidence_id"])
         self.assertNotIn("128.00 元", "".join(result["report"]["facts"]))
         assessments = self.damage_assessments()
         next(entry for entry in assessments if entry["check"] == "value_verified").update(decision="blocked", reason="价值凭证失效")
-        blocked = tools.invoke(CASE_CHECK, {"waybill_evidence": "e3", "policy_evidence_ids": ["e4"],
+        blocked = tools.invoke(CASE_CHECK, {"waybill_evidence": waybill["evidence_id"], "policy_evidence_ids": ["e1"],
                                             "assessments": assessments})
         facts = "".join(blocked["report"]["facts"])
-        self.assertIn("运单记录货值：219.00 元", facts)
+        self.assertEqual(blocked["report"]["case_check"]["outcome"], "blocked")
         self.assertIn("未通过：价值凭证失效", facts)
         self.assertNotIn("已核验价值凭证金额", facts)
 
@@ -1678,22 +1742,22 @@ class SupportRAGTests(unittest.TestCase):
         gateway = Gateway("test-model", client, today=lambda: self.TODAY, support=kb, customer="customer-alice")
         store = SessionStore(directory / "changed-value.sqlite3")
         self.addCleanup(store.close)
-        gateway.sessions, gateway.session_id = store, "claim"
+        gateway.sessions, gateway.session_id = store, "changed-value"
         script = iter([
-            tool_message((ROUTE, {"intent": "claim", "waybill_number": "WB-1003"})),
-            tool_message((BUSINESS_RULE, {"rule_id": "claim"})),
-            tool_message((PLAN, {"steps": [{"tools": [WAYBILL], "action": "核对运单。"}]})),
+            tool_message((ROUTE, {"intent": "support_case", "waybill_number": "WB-1003"})),
+            tool_message((SUPPORT_SEARCH, self.policy_search())),
+            tool_message((PLAN, self.case_plan((WAYBILL, "核对运单。")))),
             tool_message((WAYBILL, {"number": "WB-1003"})),
-            tool_message((SUPPORT_SEARCH, {"collection": "policy", "queries": ["保价包裹破损要提供什么材料"],
-                                          "waybill_evidence": "e1"})),
-            tool_message((CASE_CHECK, {"waybill_evidence": "e1", "policy_evidence_ids": ["e2"],
+            tool_message((CASE_CHECK, {"waybill_evidence": "e2", "policy_evidence_ids": ["e1"],
                                       "assessments": self.damage_assessments()})),
             finish("e1", "e2", "e3"), tool_message(("review_report", {"approved": True, "scope_matches": True, "issue": ""})),
-            finish("e1", "e2", "e3"),
+            finish("e1", "e2", "e3"), text_message("未完成查证。"), text_message("未完成查证。"),
         ])
 
         def respond(**request):
             if [tool["name"] for tool in request["tools"]] == ["review_report"]:
+                audit = json.loads(request["messages"][0]["content"])
+                self.assertEqual(audit["evidence"]["e2"]["case_facts"]["value_cents"], 12_800)
                 path = root / "waybills.json"
                 rows = json.loads(path.read_text())
                 next(item for item in rows if item["id"] == "WB-1003")["value_cents"] = 21900
@@ -1705,7 +1769,7 @@ class SupportRAGTests(unittest.TestCase):
         self.assertNotEqual(result.status, "complete")
         self.assertNotIn("128.00 元", result.text)
         ledger = store.latest().checkpoint["channel_values"]["ledger"].value
-        self.assertIn("货值记录已更新", ledger.invalid_evidence["e1"])
+        self.assertIn("货值记录已更新", ledger.invalid_evidence["e2"])
 
     def test_invalidated_parent_text_never_appears_in_fallback_or_budget_stop(self):
         for stop in (False, True):
@@ -1727,7 +1791,7 @@ class SupportRAGTests(unittest.TestCase):
 
                 def respond(**request):
                     if send.call_count == 5:
-                        document = root / "handbook-private.md"
+                        document = root / "help.md"
                         document.write_text(document.read_text().replace("蓝鲸寄件档案校验", "已更新的资料"))
                         if stop:
                             raise ModelBudgetExceeded("时间预算已耗尽。")
@@ -1771,56 +1835,6 @@ class SupportRAGTests(unittest.TestCase):
                     tools.invoke(FINISH, {"evidence_ids": ["e1"], "narrative": "先查到一份规则"})
         result = tools.invoke(FINISH, {"evidence_ids": ["e1", "e2"], "narrative": "两天的开箱录像要求不同。"})
         self.assertEqual(result.reply.status, "complete")
-
-    def test_rule_tool_rejects_a_mistyped_policy_version(self):
-        root = Path(self.enterContext(TemporaryDirectory())) / "support"
-        copytree(SUPPORT_ROOT, root)
-        path = root / "case_rules.json"
-        rules = json.loads(path.read_text())
-        checks = next(row for row in rules if row["id"] == "claim")["policy_checks"]
-        checks["damage-v01"] = checks.pop("damage-v1")
-        path.write_text(json.dumps(rules, ensure_ascii=False))
-        kb = SupportKnowledge(root=root, models=FixtureNeuralSearch())
-        self.addCleanup(kb.db.close)
-        tools = RequestTools("WB-1003 可赔吗？", 2026, self.data, Mock(), support=kb, customer="customer-alice")
-        tools.invoke(ROUTE, {"intent": "claim", "waybill_number": "WB-1003"})
-        with self.assertRaisesRegex(ValueError, "未登记的政策版本"):
-            tools.invoke(BUSINESS_RULE, {"rule_id": "claim"})
-        self.assertIsNone(tools.state.loaded_business_rule)
-
-    def test_rule_tool_reads_raw_json_and_checks_new_evidence_ids_without_code_changes(self):
-        root = Path(self.enterContext(TemporaryDirectory())) / "support"
-        copytree(SUPPORT_ROOT, root)
-        kb = SupportKnowledge(root=root, models=FixtureNeuralSearch())
-        self.addCleanup(kb.db.close)
-        tools = RequestTools("核查 WB-1004 改址", 2026, self.data, Mock(), today=self.TODAY, support=kb,
-                             customer="customer-bob")
-        tools.invoke(ROUTE, {"intent": "address_change", "waybill_number": "WB-1004"})
-        path = root / "case_rules.json"
-        rules = json.loads(path.read_text())
-        rule = next(row for row in rules if row["id"] == "address_change")
-        rule["version"] = "v3"
-        rule["requirements"].append("另核对客户授权资料的有效性。")
-        rule["checks"]["any"].append("new_customer_authorization")
-        path.write_text(json.dumps(rules, ensure_ascii=False))
-        receipt = tools.invoke(BUSINESS_RULE, {"rule_id": "address_change"})
-        self.assertEqual(receipt["rule"], rule)
-        self.assertNotIn("policy_checks", receipt["rule"])
-        tools.invoke(PLAN, {"steps": [{"tools": [WAYBILL], "action": "核对运单。"}]})
-        tools.invoke(WAYBILL, {"number": "WB-1004"})
-        policy = tools.invoke(SUPPORT_SEARCH, {"collection": "policy", "queries": ["在途改址"], "waybill_evidence": "e1"})
-        self.assertEqual(policy["status"], "complete")
-        assessments = [{"check": check, "decision": "met", "reason": "已核验证据"} for check in rule["checks"]["any"][:2]]
-        options = {"waybill_evidence": "e1", "policy_evidence_ids": ["e2"], "assessments": assessments}
-        with self.assertRaisesRegex(ValueError, "不能缺项"):
-            tools.invoke(CASE_CHECK, options)
-        assessments.append({"check": "new_customer_authorization", "decision": "missing", "reason": "缺客户授权资料"})
-        result = tools.invoke(CASE_CHECK, options)
-        self.assertEqual(result["report"]["case_check"]["outcome"], "missing")
-        rule["version"] = "v4"
-        path.write_text(json.dumps(rules, ensure_ascii=False))
-        with self.assertRaisesRegex(ValueError, "当前登记版本不符"):
-            tools.invoke(CASE_CHECK, options)
 
     def test_reranker_scores_the_tail_of_a_full_length_chunk(self):
         tokenizer = Tokenizer(models.WordLevel({"[UNK]": 0, "问": 1, "条": 2, "末尾例外": 3}, unk_token="[UNK]"))
@@ -1870,12 +1884,16 @@ class SupportRAGTests(unittest.TestCase):
         directory = Path(self.enterContext(TemporaryDirectory()))
         root = directory / "support"
         copytree(SUPPORT_ROOT, root)
-        path = root / "documents.json"
-        manifest = json.loads(path.read_text())
-        policy = next(row for row in manifest if row["id"] == "address-change-policy")
-        policy["sections"][0]["body"] += " 私有条款标识。"
-        policy["acl"] = "customer-alice"
-        path.write_text(json.dumps(manifest, ensure_ascii=False))
+        path = root / "publication.csv"
+        published = path.read_text(encoding="utf-8")
+        row = next(line for line in published.splitlines() if ",address-change-policy," in line)
+        self.assertTrue(row.endswith(",public"))
+        path.write_text(published.replace(row, row.removesuffix("public") + "customer-alice"), encoding="utf-8")
+        policy = root / "policy.md"
+        body = policy.read_text(encoding="utf-8")
+        original = "申请资格不等于改址已执行。"
+        self.assertIn(original, body)
+        policy.write_text(body.replace(original, original + " 私有条款标识。", 1), encoding="utf-8")
         old = SupportKnowledge(root=root, models=FixtureNeuralSearch())
         self.addCleanup(old.db.close)
         client = Mock()
@@ -1888,21 +1906,19 @@ class SupportRAGTests(unittest.TestCase):
             {"check": "not_dispatched", "decision": "blocked", "reason": "已发出不能改址"},
             {"check": "sender_approval", "decision": "met", "reason": "已有寄件方同意记录"},
         ]
-        verify = {"waybill_evidence": "e1", "policy_evidence_ids": ["e2"], "assessments": assessment}
+        verify = {"waybill_evidence": "e2", "policy_evidence_ids": ["e1"], "assessments": assessment}
         send.side_effect = [
-            tool_message((ROUTE, {"intent": "address_change", "waybill_number": "WB-1003"})),
-            tool_message((BUSINESS_RULE, {"rule_id": "address_change"})),
-            tool_message((PLAN, {"steps": [{"tools": [WAYBILL], "action": "核对运单。"}]})),
+            tool_message((ROUTE, {"intent": "support_case", "waybill_number": "WB-1003"})),
+            tool_message((SUPPORT_SEARCH, self.policy_search("在途改址"))),
+            tool_message((PLAN, self.case_plan((WAYBILL, "核对运单。")))),
             tool_message((WAYBILL, {"number": "WB-1003"})),
-            tool_message((SUPPORT_SEARCH, {"collection": "policy", "queries": ["在途改址"], "waybill_evidence": "e1"})),
             tool_message((CASE_CHECK, verify)), finish("e1", "e2", "e3"),
         ]
         agent = Agent(gateway, self.data)
         question = "核查 WB-1003 能否改址"
         self.assertIn("私有条款标识", agent.ask(question).text)
-        policy["acl"] = "customer-bob"
-        path.write_text(json.dumps(manifest, ensure_ascii=False))
-        with self.assertRaisesRegex(ValueError, "知识目录已变更"):
+        path.write_text(published.replace(row, row.removesuffix("public") + "customer-bob"), encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "知识发布元数据已变更"):
             old.search("policy", "在途改址", self.TODAY, customer="customer-alice")
         current = SupportKnowledge(root=root, models=FixtureNeuralSearch())
         self.addCleanup(current.db.close)
@@ -1916,7 +1932,7 @@ class SupportRAGTests(unittest.TestCase):
                 self.assertNotIn("私有条款标识", result.text)
         self.assertEqual(captured.getvalue(), "")
         self.assertIn("重新核验权限", agent.ask(question).text)
-        self.assertEqual(send.call_count, 7)
+        self.assertEqual(send.call_count, 6)
         tools = RequestTools(question, 2026, self.data, Mock(), today=self.TODAY, support=current, customer="customer-alice")
         tools.state = store.latest().checkpoint["channel_values"]["ledger"].value
         with self.assertRaisesRegex(ValueError, "当前无权访问"):
@@ -1931,23 +1947,23 @@ class SupportRAGTests(unittest.TestCase):
         wrong = [{"check": name, "decision": "met", "reason": "声称仍在途且已确认同意"}
                  for name in ("not_dispatched", "sender_approval")]
         send.side_effect = [
-            tool_message((ROUTE, {"intent": "address_change", "waybill_number": "WB-1002"})),
-            tool_message((BUSINESS_RULE, {"rule_id": "address_change"})),
-            tool_message((PLAN, {"steps": [{"tools": [WAYBILL], "action": "核对运单。"}]})),
+            tool_message((ROUTE, {"intent": "support_case", "waybill_number": "WB-1002"})),
+            tool_message((SUPPORT_SEARCH, self.policy_search("在途改址"))),
+            tool_message((PLAN, self.case_plan((WAYBILL, "核对运单。")))),
             tool_message((WAYBILL, {"number": "WB-1002"})),
-            tool_message((SUPPORT_SEARCH, {"collection": "policy", "queries": ["在途改址"], "waybill_evidence": "e1"})),
-            tool_message((CASE_CHECK, {"waybill_evidence": "e1", "policy_evidence_ids": ["e2"], "assessments": wrong})),
+            tool_message((CASE_CHECK, {"waybill_evidence": "e2", "policy_evidence_ids": ["e1"], "assessments": wrong})),
             finish("e1", "e2", "e3"),
             tool_message(("review_report", {"approved": False, "scope_matches": True, "issue": "运单实际已投递"})),
             text_message("仍可改址。"), text_message("仍可改址。"),
         ]
         result = Agent(gateway, self.data).ask("核查 WB-1002 能否改址")
-        self.assertEqual(result.status, "budget_exhausted", result.text)
-        self.assertIn("暂不发布", result.text)
+        self.assertEqual(result.status, "needs_input", result.text)
+        self.assertIn("暂不出具结论", result.text)
+        self.assertIn("建议由人工继续核查", result.text)
         self.assertNotIn("仍可改址", result.text)
-        self.assertNotIn("可请人工确定", result.text)
-        audit = json.loads(send.call_args_list[7].kwargs["messages"][0]["content"])
-        self.assertEqual(audit["evidence"]["e1"]["case_facts"]["stage"], "delivered")
+        self.assertNotIn("声称仍在途且已确认同意", result.text)
+        audit = json.loads(send.call_args_list[6].kwargs["messages"][0]["content"])
+        self.assertEqual(audit["evidence"]["e2"]["case_facts"]["stage"], "delivered")
         self.assertEqual(audit["evidence"]["e3"]["case_check"]["assessments"], wrong)
 
     def test_unverified_customer_answer_is_not_delivered(self):
@@ -2559,9 +2575,9 @@ class GatewayTests(unittest.TestCase):
         with patch.object(data, "sales", wraps=data.sales) as sales:
             result = agent.ask("A01 六月卖了多少？")
         sales.assert_called_once()
-        self.assertEqual(self.send.call_count, MAX_ROUNDS)
+        self.assertEqual(self.send.call_count, 16)
         self.assertEqual(result.status, "budget_exhausted")
-        self.assertIn("模型轮次上限", result.text)
+        self.assertIn("模型轮次上限（16 / 16）", result.text)
         self.assertIn("净销量 16 件", result.text)
 
     def test_transport_fault_with_time_left_is_error_without_another_tool_read(self):
@@ -2589,15 +2605,35 @@ class GatewayTests(unittest.TestCase):
         def finish_local_work(*args, **kwargs):
             nonlocal now
             result = read_sales(*args, **kwargs)
-            now = 31
+            now = 120
             return result
 
         with patch.object(data, "sales", side_effect=finish_local_work):
             reply = Agent(self.gateway, data).ask("A01 六月卖了多少？")
         self.assertEqual(reply.status, "budget_exhausted")
-        self.assertIn("30 秒时间预算", reply.text)
+        self.assertIn("120 秒时间预算", reply.text)
         self.assertIn("净销量 16 件", reply.text)
         self.send.assert_called_once()
+
+    def test_tool_can_finish_after_the_old_thirty_second_budget(self):
+        data = BusinessData()
+        self.addCleanup(data.db.close)
+        now = 0
+        self.gateway.clock = lambda: now
+        self.send.side_effect = [self.message({"kind": "actuals", "product": "A01", "period": "2026-06"}), finish("e1")]
+        read_sales = data.sales
+
+        def finish_local_work(*args, **kwargs):
+            nonlocal now
+            result = read_sales(*args, **kwargs)
+            now = 31
+            return result
+
+        with patch.object(data, "sales", side_effect=finish_local_work):
+            reply = Agent(self.gateway, data).ask("A01 六月卖了多少？")
+        self.assertEqual(reply.status, "complete", reply.text)
+        self.assertIn("净销量 16 件", reply.text)
+        self.assertEqual(self.send.call_count, 2)
 
     def test_malformed_follow_up_keeps_already_verified_results(self):
         data = BusinessData()

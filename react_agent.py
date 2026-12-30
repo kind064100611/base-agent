@@ -144,8 +144,6 @@ def _fallback(ledger: ToolState) -> Reply:
     if ledger.latest is None:
         raise IntentError("未取得可用于回答的证据。可以缩小查询范围，或用 /retry 重试。")
     report = ledger.evidence[ledger.latest]
-    if report.case_check is not None:
-        return Reply("partial", "个案核查结论未完成交付审核，暂不发布。")
     status = "partial" if report.status == "complete" else report.status
     return Reply(status, "模型未完成报告。以下仅为实际查证的结果，未确认是否完整回答原问。\n" + report.render())
 
@@ -177,7 +175,14 @@ def run_react(
         })
         return ToolMessage(content, name=call["name"], tool_call_id=call["id"], status="error")
 
+    def unfinished_case(ledger: ToolState) -> str:
+        if tools.awaiting_case_selection(ledger) and ledger.support_list_evidence is None:
+            return "本轮未能列出你名下的运单，尚未核查。请重试，或提供要核查的运单号。"
+        return "个案尚未完成核查或审核，暂不出具结论或赔付金额。建议由人工继续核查。"
+
     def fallback(state: ReActState, ledger: ToolState) -> Reply:
+        if tools.is_case_request(ledger):
+            return Reply("needs_input", unfinished_case(ledger))
         if ledger.latest in state["rejected_scope"]:
             return Reply("needs_input", "已查询的数据范围未通过报告核对，未用其他范围的数字作答。")
         if ledger.latest is not None:
@@ -188,6 +193,8 @@ def run_react(
         return _fallback(ledger)
 
     def stopped(state: ReActState, ledger: ToolState, status: str, reason: str) -> Reply:
+        if tools.is_case_request(ledger):
+            return Reply(status, reason + " " + unfinished_case(ledger))
         if ledger.latest is None or ledger.latest in state["rejected_scope"]:
             return Reply(status, reason)
         report = ledger.evidence[ledger.latest]
@@ -195,8 +202,6 @@ def run_react(
             tools.validate_evidence({ledger.latest: report}, ledger=ledger)
         except ValueError:
             return Reply(status, reason + " 此前依据已失效，未发布旧内容。")
-        if report.case_check is not None:
-            return Reply(status, reason + " 个案核查结论未完成交付审核，暂不发布。")
         return Reply(status, reason + "\n\n中断前已核验（不是完整报告）：\n" + report.render())
 
     def stop_for_tokens(state: ReActState, ledger: ToolState, used: int | None) -> Reply:
@@ -235,7 +240,8 @@ def run_react(
 
     def case_plan_instruction(ledger: ToolState) -> str:
         allowed = "、".join(sorted(tools.case_plan_tools(ledger)))
-        return f"请按已加载的规则编写本轮可执行的计划。本轮可规划的工具：{allowed}。依赖下一轮用户补充信息的动作不要列入本轮工具计划。"
+        return (f"请引用本轮检索到的政策正文回执，据此编写计划。本轮可规划的工具：{allowed}。"
+                "需要补查时才安排检索或续读；依赖下一轮用户补充信息的动作不要列入本轮计划。")
 
     @wrap_model_call(state_schema=ReActState)
     def stage(request, handler):
@@ -244,7 +250,7 @@ def run_react(
         offered = [tool for tool in request.tools if tool.name in allowed]
         last = request.messages[-1]
         instruction = None
-        if tools.is_case_request(ledger) and ledger.loaded_business_rule is not None and not ledger.planned_tools:
+        if tools.is_case_request(ledger) and PLAN in allowed and not tools.has_current_case_plan(ledger):
             instruction = case_plan_instruction(ledger)
         elif ledger.planned_tools and isinstance(last, ToolMessage) and last.name == PLAN and last.status != "error":
             next_action = ("根据已有证据选择下一项查证动作。" if tools.is_case_request(ledger)
@@ -316,6 +322,9 @@ def run_react(
                     else:
                         reply = Reply("complete" if intent == "general" else "needs_input", text)
                     return {**review_direct_reply(state, reply), "jump_to": "end"}
+                elif tools.is_case_request(ledger) and not tools.has_current_case_plan(ledger):
+                    instruction = (case_plan_instruction(ledger) if PLAN in tools.available(ledger) else
+                                   "请先用 search_support_docs 检索当天有效的政策正文，再引用回执编写计划。")
                 elif not ledger.planned_tools:
                     instruction = "先加载本轮对应的规则文档，再提交查证计划。不能直接承诺结果。"
             else:
@@ -331,19 +340,12 @@ def run_react(
                 if (text and not used_tools and not business_text(question)
                         and not (any(ch.isdecimal() for ch in text) and business_text(text))):
                     return {"reply": Reply("complete", text), "jump_to": "end"}
-            if ledger.latest is None:
-                if tools.is_case_request(ledger) and ledger.loaded_business_rule is not None and not ledger.planned_tools:
-                    instruction = case_plan_instruction(ledger)
-                elif ledger.planned_tools:
-                    instruction = "计划已展示，无需确认，请继续执行查证。"
+            if ledger.latest is None and ledger.planned_tools:
+                instruction = "计划已展示，无需确认，请继续执行查证。"
             previous = state["messages"][-2]
             if isinstance(previous, HumanMessage) and previous.content == instruction:
-                if ledger.latest is not None:
+                if ledger.latest is not None or tools.is_case_request(ledger):
                     reply = fallback(state, ledger)
-                elif tools.awaiting_case_selection(ledger):
-                    reply = Reply("needs_input", "本轮未能列出你名下的运单，尚未核查。请重试，或提供要核查的运单号。")
-                elif tools.is_case_request(ledger):
-                    reply = Reply("needs_input", "本轮未能查证该票运单，暂不能判断核查结果。请重试。")
                 else:
                     reply = Reply("needs_input", "未取得可核验证据。请明确要查询的事项和范围；若要比较，请明确比较基期。")
                 return {"reply": reply, "jump_to": "end"}
