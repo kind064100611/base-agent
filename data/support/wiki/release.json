@@ -1,0 +1,476 @@
+{
+  "catalog": {
+    "pages/address_change.v2.md": {
+      "links": [],
+      "meta": {
+        "acl": "public",
+        "category": "运单变更 > 改址",
+        "effective_from": "2026-01-01",
+        "effective_to": "9999-12-31",
+        "source_article": "改址申请资格",
+        "source_id": "address-change-policy",
+        "sources": [
+          {
+            "article": null,
+            "checksum": "2bd52506fcdbf268fc078bab4a80b65522b6fbf34d482b6d454e0cdb2af7f572",
+            "heading": [
+              "发出前改址"
+            ],
+            "quotes": [
+              "仅在运单尚未发出且已确认寄件方同意时，才具备交人工核查改址的基本条件。"
+            ]
+          }
+        ],
+        "status": "ACTIVE",
+        "summary": "核实尚未发出且寄件方同意，才可交人工核查改址；不得在对话中收集真实住址。",
+        "tenant_id": "logistics",
+        "title": "改址申请资格",
+        "version": "v2",
+        "wiki_id": "address_change"
+      },
+      "source_ids": [
+        "address-change-policy"
+      ],
+      "text": "---\nwiki_id: address_change\ntitle: 改址申请资格\ncategory: 运单变更 > 改址\nsummary: 核实尚未发出且寄件方同意，才可交人工核查改址；不得在对话中收集真实住址。\nversion: v2\neffective_from: \"2026-01-01\"\neffective_to: \"9999-12-31\"\nstatus: ACTIVE\ntenant_id: logistics\nacl: public\nsource_article: 改址申请资格\nsource_id: address-change-policy\nsources:\n  - heading: [发出前改址]\n    checksum: 2bd52506fcdbf268fc078bab4a80b65522b6fbf34d482b6d454e0cdb2af7f572\n    quotes:\n      - 仅在运单尚未发出且已确认寄件方同意时，才具备交人工核查改址的基本条件。\n---\n\n# 改址申请资格\n\n## 适用日期\n\n本文说明寄递异常的受理和核查口径。办理个案时按核查当天有效的条款处理；异常发生日期用于说明案情。查询历史规定时，以所查询日期适用的版本为准。\n\n## 发出前改址\n\n仅在运单尚未发出且已确认寄件方同意时，才具备交人工核查改址的基本条件。运单一旦发出即拒绝改址，运输中、已投递、退回或确认遗失不适用。阶段未核实不能视为未发出。不得在对话中收集真实住址；申请资格不等于改址已执行。\n"
+    },
+    "pages/claim_review.v1.md": {
+      "links": [
+        "domestic_parcel_exception"
+      ],
+      "meta": {
+        "acl": "public",
+        "category": "理赔管理 > 复核",
+        "effective_from": "2026-01-01",
+        "effective_to": "9999-12-31",
+        "source_article": "理赔复核",
+        "source_id": "appeal-policy",
+        "sources": [
+          {
+            "article": null,
+            "checksum": "290b958bd3b62b6e79e61d6080f6db068686704df41883e7ad2eed1615283d11",
+            "heading": [
+              "理赔复核手册",
+              "复核处理",
+              "第三条：对处理结论有异议"
+            ],
+            "quotes": [
+              "已收到演示理赔处理结论但认为事实核对不完整，可以提交复核。"
+            ]
+          },
+          {
+            "article": null,
+            "checksum": "0991c0fd91ad6ff8ceb8b0edb7f790e741c0c66a0f674c36442e5d74ff90d504",
+            "heading": [
+              "理赔复核手册",
+              "复核处理",
+              "第四条：补充材料"
+            ],
+            "quotes": [
+              "补充新的照片或价值凭证时，注明与原受理事项的关系。"
+            ]
+          }
+        ],
+        "status": "ACTIVE",
+        "summary": "处理结论已有但事实核对不完整时，核对原受理编号、异议和新证据；区分请求已记录和人工复核结论。",
+        "tenant_id": "logistics",
+        "title": "理赔处理结论复核",
+        "version": "v1",
+        "wiki_id": "claim_review"
+      },
+      "source_ids": [
+        "appeal-policy",
+        "appeal-policy"
+      ],
+      "text": "---\nwiki_id: claim_review\ntitle: 理赔处理结论复核\ncategory: 理赔管理 > 复核\nsummary: 处理结论已有但事实核对不完整时，核对原受理编号、异议和新证据；区分请求已记录和人工复核结论。\nversion: v1\neffective_from: \"2026-01-01\"\neffective_to: \"9999-12-31\"\nstatus: ACTIVE\ntenant_id: logistics\nacl: public\nsource_article: 理赔复核\nsource_id: appeal-policy\nsources:\n  - heading: [理赔复核手册, 复核处理, 第三条：对处理结论有异议]\n    checksum: 290b958bd3b62b6e79e61d6080f6db068686704df41883e7ad2eed1615283d11\n    quotes:\n      - 已收到演示理赔处理结论但认为事实核对不完整，可以提交复核。\n  - heading: [理赔复核手册, 复核处理, 第四条：补充材料]\n    checksum: 0991c0fd91ad6ff8ceb8b0edb7f790e741c0c66a0f674c36442e5d74ff90d504\n    quotes:\n      - 补充新的照片或价值凭证时，注明与原受理事项的关系。\n---\n\n# 理赔处理结论复核\n\n## 适用日期\n\n本文说明寄递异常的受理和核查口径。办理个案时按核查当天有效的条款处理；异常发生日期用于说明案情。查询历史规定时，以所查询日期适用的版本为准。\n\n## 第三条：对处理结论有异议\n\n已收到演示理赔处理结论但认为事实核对不完整，可以提交复核。先准备原受理编号、异议说明和能说明问题的新证据。复核只判断已有结论是否需要重新核验，不表示新申请已受理，也不改变原先的资料授权范围。\n\n提交后应区分“请求已记录”和“人工已经作出复核结论”。不能根据系统显示“提交成功”承诺调高赔付、修改记录或在固定天数内到账。\n\n## 第四条：补充材料\n\n补充新的照片或价值凭证时，注明与原受理事项的关系。已经提交的同一份材料无需反复提供。文档仅给出办理流程，不提供赔付金额或承诺；遇到与当时协议冲突的情况，交人工核对。\n\n## 关联词条\n\n普通国内寄递异常的补交材料和审核异议另见 [[domestic_parcel_exception]] 中适用的一般条款。\n"
+    },
+    "pages/delay_claim.v1.md": {
+      "links": [
+        "domestic_parcel_exception"
+      ],
+      "meta": {
+        "acl": "public",
+        "category": "异常核查 > 延误",
+        "effective_from": "2026-01-01",
+        "effective_to": "9999-12-31",
+        "source_article": "延误理赔",
+        "source_id": "delay-policy",
+        "sources": [
+          {
+            "article": null,
+            "checksum": "e73594d7575b676a23dc7f83539be0c5162a438c3fb8597a8909baae74aba852",
+            "heading": [
+              "第一条 延误理赔"
+            ],
+            "quotes": [
+              "运输超过约定时效不等于自动获得赔偿。"
+            ]
+          },
+          {
+            "article": null,
+            "checksum": "1c696c3359d7d6e303d7f38717bbf241857f3b8d94038d2e18bf0916e7697338",
+            "heading": [
+              "第二条 延误申诉资料"
+            ],
+            "quotes": [
+              "保留寄递订单中的时效约定和物流记录。"
+            ]
+          }
+        ],
+        "status": "ACTIVE",
+        "summary": "核对本单约定时效、揽收和预计送达时间及异常记录；超过约定不等于获得赔偿。",
+        "tenant_id": "logistics",
+        "title": "运输延误核查及理赔",
+        "version": "v1",
+        "wiki_id": "delay_claim"
+      },
+      "source_ids": [
+        "delay-policy",
+        "delay-policy"
+      ],
+      "text": "---\nwiki_id: delay_claim\ntitle: 运输延误核查及理赔\ncategory: 异常核查 > 延误\nsummary: 核对本单约定时效、揽收和预计送达时间及异常记录；超过约定不等于获得赔偿。\nversion: v1\neffective_from: \"2026-01-01\"\neffective_to: \"9999-12-31\"\nstatus: ACTIVE\ntenant_id: logistics\nacl: public\nsource_article: 延误理赔\nsource_id: delay-policy\nsources:\n  - heading: [第一条 延误理赔]\n    checksum: e73594d7575b676a23dc7f83539be0c5162a438c3fb8597a8909baae74aba852\n    quotes:\n      - 运输超过约定时效不等于自动获得赔偿。\n  - heading: [第二条 延误申诉资料]\n    checksum: 1c696c3359d7d6e303d7f38717bbf241857f3b8d94038d2e18bf0916e7697338\n    quotes:\n      - 保留寄递订单中的时效约定和物流记录。\n---\n\n# 运输延误核查及理赔\n\n## 适用日期\n\n本文说明寄递异常的受理和核查口径。办理个案时按核查当天有效的条款处理；异常发生日期用于说明案情。查询历史规定时，以所查询日期适用的版本为准。\n\n## 第一条 延误理赔\n\n运输超过约定时效不等于自动获得赔偿。先核对寄递产品的时效约定、揽收时间、预计送达时间和异常记录，再由人工判断是否存在约定范围内的延误。不要以网络上的平均运输时长替代本单约定。\n\n## 第二条 延误申诉资料\n\n保留寄递订单中的时效约定和物流记录。如确有额外损失，可准备损失说明及凭证等待核对。是否赔付与金额均需结合本单协议及责任认定，不在本演示手册中承诺。\n\n## 关联词条\n\n普通国内寄递的预计送达与查件处理另见 [[domestic_parcel_exception]]。\n"
+    },
+    "pages/domestic_parcel_exception.v1.md": {
+      "links": [
+        "pickup_packaging_damage"
+      ],
+      "meta": {
+        "acl": "public",
+        "category": "异常核查 > 普通国内寄递",
+        "effective_from": "2026-01-01",
+        "effective_to": "9999-12-31",
+        "source_article": "自提与国内寄递异常处理规则",
+        "source_id": "cursor-policy",
+        "sources": [
+          {
+            "article": null,
+            "checksum": "ad7c5c709ce13c9eb2d3ed970e162938312f9c579438ce9b3fc2c88e3894137f",
+            "heading": [
+              "国内寄递异常受理条件"
+            ],
+            "quotes": [
+              "以下为普通国内寄递的一般条款；自提包裹外包装破损有特别规定的，适用前述专项细则。"
+            ]
+          },
+          {
+            "article": null,
+            "checksum": "ab35cd9a6b0aa76206805c93cd2544e9d5f63179028685b252868b1f5e0aa93f",
+            "heading": [
+              "申报所需凭证与实物留存"
+            ],
+            "quotes": [
+              "申请人应提交运单号、异常经过和申请金额，并提供能够对应到涉事商品的价值凭证。"
+            ]
+          },
+          {
+            "article": null,
+            "checksum": "cdd2433aeb06580e702d6909954df130346f27485d4c374c4f4927c8418cf21d",
+            "heading": [
+              "延迟派送及查找中的包裹"
+            ],
+            "quotes": [
+              "预计送达时间用于安排收件，不等同于承诺送达时限。"
+            ]
+          },
+          {
+            "article": null,
+            "checksum": "1bc36c52ce3b09c974940b0760987552c1b76644189a96310e97d45ad739972d",
+            "heading": [
+              "不属于服务责任的情形"
+            ],
+            "quotes": [
+              "核验发现损失由禁寄物品、物品自身自然损耗或收件人确认接收后的保管不当造成，且没有证据表明寄递环节造成该部分损失的，该部分不按运输异常赔付。"
+            ]
+          },
+          {
+            "article": null,
+            "checksum": "5a53198a4caf8123991e3176f9435740eebf83aaff9f7c94a747aa780034b72d",
+            "heading": [
+              "金额核定与重复申请"
+            ],
+            "quotes": [
+              "核定以已证明的实际直接损失为基础，并按下单时确认的服务条款适用限额。"
+            ]
+          },
+          {
+            "article": null,
+            "checksum": "ac9d2974c684ff8c63f990b2e2da547c22d7b1e6486271a3367030472231f939",
+            "heading": [
+              "补充材料与审核异议"
+            ],
+            "quotes": [
+              "材料不足时，处理人员应在原工单列明缺项、补交方式与期限。"
+            ]
+          }
+        ],
+        "status": "ACTIVE",
+        "summary": "整件遗失、内件短少、物品受损、延迟查找及混合异常；核对申请授权、凭证、责任、金额、重复申请与复核。",
+        "tenant_id": "logistics",
+        "title": "普通国内寄递异常受理及核定",
+        "version": "v1",
+        "wiki_id": "domestic_parcel_exception"
+      },
+      "source_ids": [
+        "cursor-policy",
+        "cursor-policy",
+        "cursor-policy",
+        "cursor-policy",
+        "cursor-policy",
+        "cursor-policy"
+      ],
+      "text": "---\nwiki_id: domestic_parcel_exception\ntitle: 普通国内寄递异常受理及核定\ncategory: 异常核查 > 普通国内寄递\nsummary: 整件遗失、内件短少、物品受损、延迟查找及混合异常；核对申请授权、凭证、责任、金额、重复申请与复核。\nversion: v1\neffective_from: \"2026-01-01\"\neffective_to: \"9999-12-31\"\nstatus: ACTIVE\ntenant_id: logistics\nacl: public\nsource_article: 自提与国内寄递异常处理规则\nsource_id: cursor-policy\nsources:\n  - heading: [国内寄递异常受理条件]\n    checksum: ad7c5c709ce13c9eb2d3ed970e162938312f9c579438ce9b3fc2c88e3894137f\n    quotes:\n      - 以下为普通国内寄递的一般条款；自提包裹外包装破损有特别规定的，适用前述专项细则。\n  - heading: [申报所需凭证与实物留存]\n    checksum: ab35cd9a6b0aa76206805c93cd2544e9d5f63179028685b252868b1f5e0aa93f\n    quotes:\n      - 申请人应提交运单号、异常经过和申请金额，并提供能够对应到涉事商品的价值凭证。\n  - heading: [延迟派送及查找中的包裹]\n    checksum: cdd2433aeb06580e702d6909954df130346f27485d4c374c4f4927c8418cf21d\n    quotes:\n      - 预计送达时间用于安排收件，不等同于承诺送达时限。\n  - heading: [不属于服务责任的情形]\n    checksum: 1bc36c52ce3b09c974940b0760987552c1b76644189a96310e97d45ad739972d\n    quotes:\n      - 核验发现损失由禁寄物品、物品自身自然损耗或收件人确认接收后的保管不当造成，且没有证据表明寄递环节造成该部分损失的，该部分不按运输异常赔付。\n  - heading: [金额核定与重复申请]\n    checksum: 5a53198a4caf8123991e3176f9435740eebf83aaff9f7c94a747aa780034b72d\n    quotes:\n      - 核定以已证明的实际直接损失为基础，并按下单时确认的服务条款适用限额。\n  - heading: [补充材料与审核异议]\n    checksum: ac9d2974c684ff8c63f990b2e2da547c22d7b1e6486271a3367030472231f939\n    quotes:\n      - 材料不足时，处理人员应在原工单列明缺项、补交方式与期限。\n---\n\n# 普通国内寄递异常受理及核定\n\n## 适用日期\n\n本文说明寄递异常的受理和核查口径。办理个案时按核查当天有效的条款处理；异常发生日期用于说明案情。查询历史规定时，以所查询日期适用的版本为准。\n\n## 国内寄递异常受理条件\n\n原文所指的自提专项细则见本页关联词条。\n\n以下为普通国内寄递的一般条款；自提包裹外包装破损有特别规定的，适用前述专项细则。\n\n经揽收的包裹出现整件遗失、内件短少或物品受损时，寄件人可凭运单申请核查。收件人代为申请的，应提交寄件人授权或可供核验的订单关系证明。同一运单的同一异常由一个工单统一处理。\n\n只有面单创建记录、暂无交寄凭证或揽收扫描时，先核对网点是否已经收到实物；不能仅据面单创建记录认定运输途中遗失。\n\n## 申报所需凭证与实物留存\n\n申请人应提交运单号、异常经过和申请金额，并提供能够对应到涉事商品的价值凭证。组合商品只损坏其中一件的，应在清单中标出受损物品及可核验的单项价值。\n\n1. 整件未收到：提交交寄凭证与收件地址核对结果，说明是否已排查代收人及代收地点。\n2. 内件短少：提交发货清单和实际收到的物品清单，并保留封口、内衬和填充材料的照片。\n3. 物品受损：提交可辨认面单、外箱、内衬和损坏位置的照片；若主张修理费用，还应提交能对应到该物品的维修报价或票据。\n\n验视通知发出后，请按通知提供包裹和包装。处理结果公布前不要丢弃相关物品；无法补拍或留存的，应在原工单说明原因，由审核人员结合已有记录判断。\n\n## 延迟派送及查找中的包裹\n\n预计送达时间用于安排收件，不等同于承诺送达时限。超过预计时间时先发起查件；运单轨迹停滞、地址待核对或仍有退回记录的，不能仅凭延迟认定包裹遗失。\n\n有另行约定时效的服务，按下单时确认的条款核验超时原因与计费服务。查找期间如又出现有效派送记录，先确认是否交付、退回或转到站点，再决定是否进入遗失审核。\n\n## 不属于服务责任的情形\n\n核验发现损失由禁寄物品、物品自身自然损耗或收件人确认接收后的保管不当造成，且没有证据表明寄递环节造成该部分损失的，该部分不按运输异常赔付。\n\n外箱状态不是认定物品是否受损的唯一依据。包装、搬运或交付记录存在多种可能原因时，应结合验视和运输记录判定责任，不得仅凭其中一项自动拒绝申请。\n\n## 金额核定与重复申请\n\n核定以已证明的实际直接损失为基础，并按下单时确认的服务条款适用限额。物品可修复的，审核合理的修复费用；整件遗失或不能修复的，核验受损物品的可证明价值。未经约定的误工、订单利润等间接损失不计入。\n\n若同一运单先申请短少、后发现损坏，可在原工单补充新情况。已有退款或赔付款项与本次申请涉及同一损失的，只核验尚未补偿的部分；不同物品分别列明，避免重复核定。\n\n## 补充材料与审核异议\n\n材料不足时，处理人员应在原工单列明缺项、补交方式与期限。收到补充材料后继续沿用原工单编号审核；若截至通知所列期限仍无法核验关键事实，应告知申请人具体原因。\n\n申请人对一般寄递异常的处理决定有异议时，可从原结果页提出复核，注明争议事项并提交此前未核验的凭证或提出可核查的记录。申请期限和送达方式按适用服务条款及通知执行；专项细则另有明确规定的，从其规定。\n\n## 关联词条\n\n签收前发现的自提包裹外包装破损，另查专项细则 [[pickup_packaging_damage]]。\n"
+    },
+    "pages/parcel_damage.v1.md": {
+      "links": [
+        "pickup_packaging_damage"
+      ],
+      "meta": {
+        "acl": "public",
+        "category": "理赔管理 > 普通包裹",
+        "effective_from": "2026-01-01",
+        "effective_to": "2026-06-30",
+        "source_article": "破损理赔申请规则（历史版）",
+        "source_id": "damage-v1",
+        "sources": [
+          {
+            "article": null,
+            "checksum": "83f685b96ef36532abd9d89f394eddbbef67985e982f38c95f0700fe347dc960",
+            "heading": [
+              "历史申报材料"
+            ],
+            "quotes": [
+              "旧版样例规则要求外包装照片与原始开箱录像。"
+            ]
+          }
+        ],
+        "status": "DEPRECATED",
+        "summary": "查询旧版破损申报材料时使用；不是新发生破损的材料要求。",
+        "tenant_id": "logistics",
+        "title": "普通包裹运输破损理赔（历史版）",
+        "version": "v1",
+        "wiki_id": "parcel_damage"
+      },
+      "source_ids": [
+        "damage-v1"
+      ],
+      "text": "---\nwiki_id: parcel_damage\ntitle: 普通包裹运输破损理赔（历史版）\ncategory: 理赔管理 > 普通包裹\nsummary: 查询旧版破损申报材料时使用；不是新发生破损的材料要求。\nversion: v1\neffective_from: \"2026-01-01\"\neffective_to: \"2026-06-30\"\nstatus: DEPRECATED\ntenant_id: logistics\nacl: public\nsource_article: 破损理赔申请规则（历史版）\nsource_id: damage-v1\nsources:\n  - heading: [历史申报材料]\n    checksum: 83f685b96ef36532abd9d89f394eddbbef67985e982f38c95f0700fe347dc960\n    quotes:\n      - 旧版样例规则要求外包装照片与原始开箱录像。\n---\n\n# 普通包裹运输破损理赔（历史版）\n\n## 适用日期\n\n本文说明寄递异常的受理和核查口径。办理个案时按核查当天有效的条款处理；异常发生日期用于说明案情。查询历史规定时，以所查询日期适用的版本为准。\n\n## 历史申报材料\n\n旧版样例规则要求外包装照片与原始开箱录像。本条仅覆盖旧版有效期间，不可作为新发生破损的材料要求。\n\n该历史小节仅给出材料要求，未载明赔付公式或结果，不以现行版补写历史条款。\n\n## 关联词条\n\n自提包裹外包装破损另查专项条款 [[pickup_packaging_damage]]。\n"
+    },
+    "pages/parcel_damage.v2.md": {
+      "links": [
+        "pickup_packaging_damage",
+        "domestic_parcel_exception"
+      ],
+      "meta": {
+        "acl": "public",
+        "category": "理赔管理 > 普通包裹",
+        "effective_from": "2026-07-01",
+        "effective_to": "9999-12-31",
+        "source_article": "破损理赔申请规则",
+        "source_id": "damage-v2",
+        "sources": [
+          {
+            "article": null,
+            "checksum": "0e3f2386fbfb6f46040e065ee2735b92c6a394623942f9ffb57387bf4c4cfa38",
+            "heading": [
+              "破损申报材料与处理边界"
+            ],
+            "quotes": [
+              "包裹运输途中破损时，可发起核查。"
+            ]
+          },
+          {
+            "article": null,
+            "checksum": "8f1e7f79b9cd17c4e5f94b08a3eadf4f00b391f36412ef2f1aabe7ca4ab7f8ca",
+            "heading": [
+              "保价与金额"
+            ],
+            "quotes": [
+              "已保价和未保价运单应分别核验。"
+            ]
+          },
+          {
+            "article": "自提与国内寄递异常处理规则",
+            "checksum": "ad7c5c709ce13c9eb2d3ed970e162938312f9c579438ce9b3fc2c88e3894137f",
+            "heading": [
+              "国内寄递异常受理条件"
+            ],
+            "quotes": [
+              "以下为普通国内寄递的一般条款；自提包裹外包装破损有特别规定的，适用前述专项细则。",
+              "经揽收的包裹出现整件遗失、内件短少或物品受损时，寄件人可凭运单申请核查。收件人代为申请的，应提交寄件人授权或可供核验的订单关系证明。同一运单的同一异常由一个工单统一处理。"
+            ]
+          },
+          {
+            "article": "自提与国内寄递异常处理规则",
+            "checksum": "ab35cd9a6b0aa76206805c93cd2544e9d5f63179028685b252868b1f5e0aa93f",
+            "heading": [
+              "申报所需凭证与实物留存"
+            ],
+            "quotes": [
+              "申请人应提交运单号、异常经过和申请金额，并提供能够对应到涉事商品的价值凭证。组合商品只损坏其中一件的，应在清单中标出受损物品及可核验的单项价值。",
+              "物品受损：提交可辨认面单、外箱、内衬和损坏位置的照片；若主张修理费用，还应提交能对应到该物品的维修报价或票据。",
+              "验视通知发出后，请按通知提供包裹和包装。处理结果公布前不要丢弃相关物品；无法补拍或留存的，应在原工单说明原因，由审核人员结合已有记录判断。"
+            ]
+          },
+          {
+            "article": "自提与国内寄递异常处理规则",
+            "checksum": "1bc36c52ce3b09c974940b0760987552c1b76644189a96310e97d45ad739972d",
+            "heading": [
+              "不属于服务责任的情形"
+            ],
+            "quotes": [
+              "核验发现损失由禁寄物品、物品自身自然损耗或收件人确认接收后的保管不当造成，且没有证据表明寄递环节造成该部分损失的，该部分不按运输异常赔付。",
+              "外箱状态不是认定物品是否受损的唯一依据。包装、搬运或交付记录存在多种可能原因时，应结合验视和运输记录判定责任，不得仅凭其中一项自动拒绝申请。"
+            ]
+          },
+          {
+            "article": "自提与国内寄递异常处理规则",
+            "checksum": "5a53198a4caf8123991e3176f9435740eebf83aaff9f7c94a747aa780034b72d",
+            "heading": [
+              "金额核定与重复申请"
+            ],
+            "quotes": [
+              "核定以已证明的实际直接损失为基础，并按下单时确认的服务条款适用限额。物品可修复的，审核合理的修复费用；整件遗失或不能修复的，核验受损物品的可证明价值。未经约定的误工、订单利润等间接损失不计入。"
+            ]
+          }
+        ],
+        "status": "ACTIVE",
+        "summary": "运输途中破损时核对申报材料、开箱录像、保价和承诺边界；普通国内寄递另核对申请授权、修理凭证及责任。",
+        "tenant_id": "logistics",
+        "title": "普通包裹运输破损理赔",
+        "version": "v2",
+        "wiki_id": "parcel_damage"
+      },
+      "source_ids": [
+        "damage-v2",
+        "damage-v2",
+        "cursor-policy",
+        "cursor-policy",
+        "cursor-policy",
+        "cursor-policy"
+      ],
+      "text": "---\nwiki_id: parcel_damage\ntitle: 普通包裹运输破损理赔\ncategory: 理赔管理 > 普通包裹\nsummary: 运输途中破损时核对申报材料、开箱录像、保价和承诺边界；普通国内寄递另核对申请授权、修理凭证及责任。\nversion: v2\neffective_from: \"2026-07-01\"\neffective_to: \"9999-12-31\"\nstatus: ACTIVE\ntenant_id: logistics\nacl: public\nsource_article: 破损理赔申请规则\nsource_id: damage-v2\nsources:\n  - heading: [破损申报材料与处理边界]\n    checksum: 0e3f2386fbfb6f46040e065ee2735b92c6a394623942f9ffb57387bf4c4cfa38\n    quotes:\n      - 包裹运输途中破损时，可发起核查。\n  - heading: [保价与金额]\n    checksum: 8f1e7f79b9cd17c4e5f94b08a3eadf4f00b391f36412ef2f1aabe7ca4ab7f8ca\n    quotes:\n      - 已保价和未保价运单应分别核验。\n  - heading: [国内寄递异常受理条件]\n    article: 自提与国内寄递异常处理规则\n    checksum: ad7c5c709ce13c9eb2d3ed970e162938312f9c579438ce9b3fc2c88e3894137f\n    quotes:\n      - 以下为普通国内寄递的一般条款；自提包裹外包装破损有特别规定的，适用前述专项细则。\n      - 经揽收的包裹出现整件遗失、内件短少或物品受损时，寄件人可凭运单申请核查。收件人代为申请的，应提交寄件人授权或可供核验的订单关系证明。同一运单的同一异常由一个工单统一处理。\n  - heading: [申报所需凭证与实物留存]\n    article: 自提与国内寄递异常处理规则\n    checksum: ab35cd9a6b0aa76206805c93cd2544e9d5f63179028685b252868b1f5e0aa93f\n    quotes:\n      - 申请人应提交运单号、异常经过和申请金额，并提供能够对应到涉事商品的价值凭证。组合商品只损坏其中一件的，应在清单中标出受损物品及可核验的单项价值。\n      - 物品受损：提交可辨认面单、外箱、内衬和损坏位置的照片；若主张修理费用，还应提交能对应到该物品的维修报价或票据。\n      - 验视通知发出后，请按通知提供包裹和包装。处理结果公布前不要丢弃相关物品；无法补拍或留存的，应在原工单说明原因，由审核人员结合已有记录判断。\n  - heading: [不属于服务责任的情形]\n    article: 自提与国内寄递异常处理规则\n    checksum: 1bc36c52ce3b09c974940b0760987552c1b76644189a96310e97d45ad739972d\n    quotes:\n      - 核验发现损失由禁寄物品、物品自身自然损耗或收件人确认接收后的保管不当造成，且没有证据表明寄递环节造成该部分损失的，该部分不按运输异常赔付。\n      - 外箱状态不是认定物品是否受损的唯一依据。包装、搬运或交付记录存在多种可能原因时，应结合验视和运输记录判定责任，不得仅凭其中一项自动拒绝申请。\n  - heading: [金额核定与重复申请]\n    article: 自提与国内寄递异常处理规则\n    checksum: 5a53198a4caf8123991e3176f9435740eebf83aaff9f7c94a747aa780034b72d\n    quotes:\n      - 核定以已证明的实际直接损失为基础，并按下单时确认的服务条款适用限额。物品可修复的，审核合理的修复费用；整件遗失或不能修复的，核验受损物品的可证明价值。未经约定的误工、订单利润等间接损失不计入。\n---\n\n# 普通包裹运输破损理赔\n\n## 适用日期\n\n本文说明寄递异常的受理和核查口径。办理个案时按核查当天有效的条款处理；异常发生日期用于说明案情。查询历史规定时，以所查询日期适用的版本为准。\n\n## 破损申报材料与处理边界\n\n包裹运输途中破损时，可发起核查。请保留外包装、面单与内容物，提交外包装及破损照片和价值凭证；开箱录像有则提供，并非必填。材料仅用于核查，不代表一定赔付；最终由人工核验运输责任及协议。\n\n## 保价与金额\n\n已保价和未保价运单应分别核验。已保价也不能直接按保价金额承诺全额赔偿；未保价的赔付依据须查当时寄件协议与责任认定。样例文档没有真实赔偿金额或到账时限。\n\n## 普通国内寄递的一般条款\n\n仅在本单适用普通国内寄递一般条款时一并核验；自提包裹外包装破损的专项范围见关联词条。\n\n### 国内寄递异常受理条件\n\n以下为普通国内寄递的一般条款；自提包裹外包装破损有特别规定的，适用前述专项细则。\n\n经揽收的包裹出现整件遗失、内件短少或物品受损时，寄件人可凭运单申请核查。收件人代为申请的，应提交寄件人授权或可供核验的订单关系证明。同一运单的同一异常由一个工单统一处理。\n\n### 申报所需凭证与实物留存\n\n申请人应提交运单号、异常经过和申请金额，并提供能够对应到涉事商品的价值凭证。组合商品只损坏其中一件的，应在清单中标出受损物品及可核验的单项价值。\n\n物品受损：提交可辨认面单、外箱、内衬和损坏位置的照片；若主张修理费用，还应提交能对应到该物品的维修报价或票据。\n\n验视通知发出后，请按通知提供包裹和包装。处理结果公布前不要丢弃相关物品；无法补拍或留存的，应在原工单说明原因，由审核人员结合已有记录判断。\n\n### 不属于服务责任的情形\n\n核验发现损失由禁寄物品、物品自身自然损耗或收件人确认接收后的保管不当造成，且没有证据表明寄递环节造成该部分损失的，该部分不按运输异常赔付。\n\n外箱状态不是认定物品是否受损的唯一依据。包装、搬运或交付记录存在多种可能原因时，应结合验视和运输记录判定责任，不得仅凭其中一项自动拒绝申请。\n\n### 金额核定与重复申请\n\n核定以已证明的实际直接损失为基础，并按下单时确认的服务条款适用限额。物品可修复的，审核合理的修复费用；整件遗失或不能修复的，核验受损物品的可证明价值。未经约定的误工、订单利润等间接损失不计入。\n\n## 关联词条\n\n如问题仅涉及签收前发现的自提包裹外包装破损，查阅专项条款 [[pickup_packaging_damage]]。\n\n普通国内寄递涉及更多凭证、补交材料或多项异常时，可查 [[domestic_parcel_exception]] 的完整一般条款。\n"
+    },
+    "pages/pickup_packaging_damage.v1.md": {
+      "links": [
+        "parcel_damage"
+      ],
+      "meta": {
+        "acl": "public",
+        "category": "理赔管理 > 自提",
+        "effective_from": "2026-01-01",
+        "effective_to": "9999-12-31",
+        "source_article": "自提与国内寄递异常处理规则",
+        "source_id": "cursor-policy",
+        "sources": [
+          {
+            "article": null,
+            "checksum": "04f81d40d123b88cc8bd24dae275e5e66e981ae5690555b714edbd634358ebf7",
+            "heading": [
+              "自提包裹外包装破损处理细则"
+            ],
+            "quotes": [
+              "本条款仅涵盖签收前已经发现的外包装破损。",
+              "按核验后的包装修复费用计，不超过三十元。",
+              "对初次审核有异议的，请在收到通知后七个自然日内提出复核。"
+            ]
+          }
+        ],
+        "status": "ACTIVE",
+        "summary": "仅适用于签收前发现的自提外包装破损；核对修复费用上限、不适用情形及人工复核期限。",
+        "tenant_id": "logistics",
+        "title": "自提包裹外包装破损专项处理",
+        "version": "v1",
+        "wiki_id": "pickup_packaging_damage"
+      },
+      "source_ids": [
+        "cursor-policy"
+      ],
+      "text": "---\nwiki_id: pickup_packaging_damage\ntitle: 自提包裹外包装破损专项处理\ncategory: 理赔管理 > 自提\nsummary: 仅适用于签收前发现的自提外包装破损；核对修复费用上限、不适用情形及人工复核期限。\nversion: v1\neffective_from: \"2026-01-01\"\neffective_to: \"9999-12-31\"\nstatus: ACTIVE\ntenant_id: logistics\nacl: public\nsource_article: 自提与国内寄递异常处理规则\nsource_id: cursor-policy\nsources:\n  - heading: [自提包裹外包装破损处理细则]\n    checksum: 04f81d40d123b88cc8bd24dae275e5e66e981ae5690555b714edbd634358ebf7\n    quotes:\n      - 本条款仅涵盖签收前已经发现的外包装破损。\n      - 按核验后的包装修复费用计，不超过三十元。\n      - 对初次审核有异议的，请在收到通知后七个自然日内提出复核。\n---\n\n# 自提包裹外包装破损专项处理\n\n## 适用日期\n\n本文说明寄递异常的受理和核查口径。办理个案时按核查当天有效的条款处理；异常发生日期用于说明案情。查询历史规定时，以所查询日期适用的版本为准。\n\n## 自提包裹外包装破损处理细则\n\n【适用范围】本条款仅涵盖签收前已经发现的外包装破损。\n\n【赔偿计算】按核验后的包装修复费用计，不超过三十元。\n\n【不适用情形】\n\n1. 包装有正常搬运磨损且不影响使用。\n2. 损坏是在客户拆包后才发生的。\n\n【复核时限】对初次审核有异议的，请在收到通知后七个自然日内提出复核。\n\n【结果通知】复核结果通过申请时预留的联系方式发送。\n\n【内部归档】内部留存的卷宗使用按季度独立编号。\n\n内部归档不是申请人需要提供的材料。\n\n## 关联词条\n\n运输途中发生的普通包裹破损另查 [[parcel_damage]]，不可套用外包装修复限额。\n"
+    },
+    "pages/signed_dispute.v1.md": {
+      "links": [
+        "suspected_loss"
+      ],
+      "meta": {
+        "acl": "public",
+        "category": "异常核查 > 投递签收",
+        "effective_from": "2026-01-01",
+        "effective_to": "9999-12-31",
+        "source_article": "已签收但未收到核查规则",
+        "source_id": "signed",
+        "sources": [
+          {
+            "article": null,
+            "checksum": "6dd60d1d93ce0c2cfe1cdf72e2367e5e46ca7c1425b0467fc4aff5e1fc37b937",
+            "heading": [
+              "签收争议"
+            ],
+            "quotes": [
+              "签收扫描与收件人确认收货是两类记录，不能用扫描代替收件确认。"
+            ]
+          }
+        ],
+        "status": "ACTIVE",
+        "summary": "核对收件确认和投递凭证，区分扫描已签收和实际收货；缺记录不能直接认定违规、遗失或应赔。",
+        "tenant_id": "logistics",
+        "title": "已签收但未收到（签收争议）",
+        "version": "v1",
+        "wiki_id": "signed_dispute"
+      },
+      "source_ids": [
+        "signed"
+      ],
+      "text": "---\nwiki_id: signed_dispute\ntitle: 已签收但未收到（签收争议）\ncategory: 异常核查 > 投递签收\nsummary: 核对收件确认和投递凭证，区分扫描已签收和实际收货；缺记录不能直接认定违规、遗失或应赔。\nversion: v1\neffective_from: \"2026-01-01\"\neffective_to: \"9999-12-31\"\nstatus: ACTIVE\ntenant_id: logistics\nacl: public\nsource_article: 已签收但未收到核查规则\nsource_id: signed\nsources:\n  - heading: [签收争议]\n    checksum: 6dd60d1d93ce0c2cfe1cdf72e2367e5e46ca7c1425b0467fc4aff5e1fc37b937\n    quotes:\n      - 签收扫描与收件人确认收货是两类记录，不能用扫描代替收件确认。\n---\n\n# 已签收但未收到（签收争议）\n\n## 适用日期\n\n本文说明寄递异常的受理和核查口径。办理个案时按核查当天有效的条款处理；异常发生日期用于说明案情。查询历史规定时，以所查询日期适用的版本为准。\n\n## 签收争议\n\n签收扫描与收件人确认收货是两类记录，不能用扫描代替收件确认。扫描已签收但收件人未确认、无确认记录或明确反馈未收到时，作为签收争议核查。\n\n先核对本票的收件确认和投递凭证，确认是否有本人接收、获授权代收或站点交付的依据；资料不齐时请人工复核。没有确认却登记签收可能涉及未经确认签收，但缺记录不能单独认定快递员违规、包裹遗失或应予赔付。\n\n## 关联词条\n\n后续另有疑似遗失线索时，再查 [[suspected_loss]]；签收争议本身不等于遗失。\n"
+    },
+    "pages/suspected_loss.v1.md": {
+      "links": [
+        "domestic_parcel_exception"
+      ],
+      "meta": {
+        "acl": "public",
+        "category": "异常核查 > 遗失",
+        "effective_from": "2026-01-01",
+        "effective_to": "9999-12-31",
+        "source_article": "疑似遗失核查及理赔规则",
+        "source_id": "lost",
+        "sources": [
+          {
+            "article": null,
+            "checksum": "c39da6e2e45d24e7e39e90f78034d4a17922996f97e0490649911933419e4586",
+            "heading": [
+              "未更新不等于遗失"
+            ],
+            "quotes": [
+              "长时间未更新物流时可申请运营核查，先确认最后一条运输扫描及中转节点。"
+            ]
+          }
+        ],
+        "status": "ACTIVE",
+        "summary": "轨迹停滞时核对末次扫描和中转节点；人工确认遗失并认定责任后才进入赔付审核，并核对保价和货值。",
+        "tenant_id": "logistics",
+        "title": "疑似遗失核查及理赔",
+        "version": "v1",
+        "wiki_id": "suspected_loss"
+      },
+      "source_ids": [
+        "lost"
+      ],
+      "text": "---\nwiki_id: suspected_loss\ntitle: 疑似遗失核查及理赔\ncategory: 异常核查 > 遗失\nsummary: 轨迹停滞时核对末次扫描和中转节点；人工确认遗失并认定责任后才进入赔付审核，并核对保价和货值。\nversion: v1\neffective_from: \"2026-01-01\"\neffective_to: \"9999-12-31\"\nstatus: ACTIVE\ntenant_id: logistics\nacl: public\nsource_article: 疑似遗失核查及理赔规则\nsource_id: lost\nsources:\n  - heading: [未更新不等于遗失]\n    checksum: c39da6e2e45d24e7e39e90f78034d4a17922996f97e0490649911933419e4586\n    quotes:\n      - 长时间未更新物流时可申请运营核查，先确认最后一条运输扫描及中转节点。\n---\n\n# 疑似遗失核查及理赔\n\n## 适用日期\n\n本文说明寄递异常的受理和核查口径。办理个案时按核查当天有效的条款处理；异常发生日期用于说明案情。查询历史规定时，以所查询日期适用的版本为准。\n\n## 未更新不等于遗失\n\n长时间未更新物流时可申请运营核查，先确认最后一条运输扫描及中转节点。轨迹停滞不能认定遗失；只有人工核查确认遗失并认定责任后，才进入对应的赔付审核。申请赔付时还须核对该票的保价记录和货值凭证；提交材料不等于获赔，不承诺赔付金额。\n\n## 关联词条\n\n如适用普通国内寄递一般条款，向 [[domestic_parcel_exception]] 核对受理、申报凭证及金额核定。\n"
+    }
+  },
+  "inputs": {
+    "policy.md": "c2896c80987572f7cc36778f2175ffa31e9997565f7b7724ecb8566711829523",
+    "publication.csv": "b6cdb6e461e42fc3661afc19a084920fea79f6a224646f94df5fd50dc3327a80"
+  },
+  "pages": {
+    "pages/address_change.v2.md": "01120c276dcbea3e489d4999e8b2ad3dc568ff91e71963a2aa58394708a08ba4",
+    "pages/claim_review.v1.md": "5a4f7adbdd37107659c12561285288b3b046c2c5544e7109d883ffbc1627c459",
+    "pages/delay_claim.v1.md": "e982daea52341e7565a4bbc729eefe121d0f54c13457188a1ae2e1329d5901cf",
+    "pages/domestic_parcel_exception.v1.md": "40281b664d332e474cf7441740cacd4d66e9d533501fc5c5887da8c4f9684473",
+    "pages/parcel_damage.v1.md": "ad2cb22715bee79289c8ad008a8b4019f858f675e58e614a916734eae25ecafd",
+    "pages/parcel_damage.v2.md": "c7a61d7e626f6856b600a048730a498ebfdc85b804c7c11f9a7ca0224d3f7420",
+    "pages/pickup_packaging_damage.v1.md": "e03975b5e824ad133007ea968f99c75481d098b30b9f5d33cf1f88b5415f49d0",
+    "pages/signed_dispute.v1.md": "f4f4804c9f4a7bc65ae3d69d22068eb7b379e0fa8a99d60c252a93fc4cf617a4",
+    "pages/suspected_loss.v1.md": "26413f96038f90ab5f3c780a7a436dba0b137f978a3193832699fc2fa5df2df1"
+  },
+  "schema_version": 2
+}

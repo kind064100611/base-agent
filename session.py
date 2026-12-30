@@ -54,7 +54,7 @@ class SessionStore:
     def previous(saved) -> Intent | None:
         values = saved.checkpoint["channel_values"]
         ledger = values["ledger"].value
-        if ledger.latest in values.get("rejected_scope", ()):
+        if ledger.latest in values.get("rejected_scope", ()) or ledger.latest in values.get("unconfirmed_scope", ()):
             return None
         if ledger.latest:
             report = ledger.evidence[ledger.latest]
@@ -127,8 +127,10 @@ def render_trace(history: Iterable[StateSnapshot], question: str) -> Reply:
                 fields = ("status", "reason", "window_id", "current", "baseline", "scope_id", "skus", "evidence_id", "source",
                           "intent", "waybill_number", "rule_id", "rule_source", "rule", "policy_evidence_ids")
                 summary = {field: result[field] for field in fields if field in result}
-                summary.update({field: report[field] for field in ("facts", "notes", "source", "source_selection", "case_check", "cursor_from")
-                                if report.get(field)})
+                summary.update({field: report[field] for field in ("facts", "notes", "source", "source_selection",
+                                "case_check", "cursor_from", "wiki_from", "wiki_index") if report.get(field)})
+                if page := report.get("wiki_policy"):
+                    summary["wiki_policy"] = {key: value for key, value in page.items() if key != "text"}
                 if retrieval := report.get("retrieval"):
                     summary["retrieval"] = {**retrieval, "matches": [
                         {key: value for key, value in match.items() if key != "text"} for match in retrieval["matches"]

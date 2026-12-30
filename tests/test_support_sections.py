@@ -164,7 +164,6 @@ class SupportSectionTests(unittest.TestCase):
 
     def test_search_and_cursor_stay_in_the_original_same_named_section(self):
         root = Path(self.enterContext(TemporaryDirectory()))
-        (root / "waybills.json").write_text("[]", encoding="utf-8")
         bodies = {fruit: f"{fruit} evidence!\n\n" + (f"Context for {fruit}. " * 16).strip()
                   for fruit in ("apricot", "boysenberry")}
         sections = "\n\n".join(f"### Chapter\n\n#### Step\n\n{body}" for body in bodies.values())

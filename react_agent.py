@@ -135,6 +135,7 @@ class ReActState(AgentState):
     cache_read_tokens: int
     model_token_limit: int
     rejected_scope: frozenset[str]
+    unconfirmed_scope: frozenset[str]
     reply: Reply | None
     approved_calls: frozenset[str]
     requires_approval: bool
@@ -185,6 +186,8 @@ def run_react(
             return Reply("needs_input", unfinished_case(ledger))
         if ledger.latest in state["rejected_scope"]:
             return Reply("needs_input", "已查询的数据范围未通过报告核对，未用其他范围的数字作答。")
+        if ledger.latest in state.get("unconfirmed_scope", ()):
+            return Reply("needs_input", "尚未确认查询范围是否符合原问，未发布这些结果。")
         if ledger.latest is not None:
             try:
                 tools.validate_evidence({ledger.latest: ledger.evidence[ledger.latest]}, ledger=ledger)
@@ -195,7 +198,8 @@ def run_react(
     def stopped(state: ReActState, ledger: ToolState, status: str, reason: str) -> Reply:
         if tools.is_case_request(ledger):
             return Reply(status, reason + " " + unfinished_case(ledger))
-        if ledger.latest is None or ledger.latest in state["rejected_scope"]:
+        if (ledger.latest is None or ledger.latest in state["rejected_scope"]
+                or ledger.latest in state.get("unconfirmed_scope", ())):
             return Reply(status, reason)
         report = ledger.evidence[ledger.latest]
         try:
@@ -236,29 +240,45 @@ def run_react(
                 or (used_rounds == max_rounds - 2 and FINISH not in tools.available(ledger))):
             reply = stopped(state, ledger, "budget_exhausted", "剩余预算不足以提交并审核有效报告。")
             return {"reply": reply, "jump_to": "end"}
+        if tools.policy_wiki is not None:
+            wiki_receipts = {key: report for key, report in ledger.evidence.items()
+                             if report.wiki_policy is not None or report.wiki_index is not None}
+            try:
+                tools.validate_evidence(wiki_receipts, ledger=ledger)
+            except ValueError:
+                reply = Reply("needs_input", "此前 Wiki 依据已失效，请用 /new 重新查证；未发布旧内容。")
+                return {"reply": reply, "jump_to": "end"}
         return {"turn": state["turn"] + 1}
 
-    def case_plan_instruction(ledger: ToolState) -> str:
-        allowed = "、".join(sorted(tools.case_plan_tools(ledger)))
-        return (f"请引用本轮检索到的政策正文回执，据此编写计划。本轮可规划的工具：{allowed}。"
-                "需要补查时才安排检索或续读；依赖下一轮用户补充信息的动作不要列入本轮计划。")
+    def case_model_messages(messages, ledger: ToolState):
+        """Keep the saved history intact, but do not send obsolete case receipts again."""
+        current = False
+        result = []
+        for message in messages:
+            if isinstance(message, HumanMessage) and message.content == initial_message:
+                current = True
+            if current and isinstance(message, ToolMessage):
+                payload = json.loads(message.content)
+                receipt = payload.get("report") or {}
+                policy = receipt.get("wiki_policy") or receipt.get("wiki_index")
+                stale_policy = policy is not None and policy["as_of"] != str(tools.case_policy_day)
+                stale_check = receipt.get("case_check") is not None and (
+                    payload["evidence_id"] not in ledger.evidence or any(
+                        (basis := ledger.evidence.get(key)) is None or basis.wiki_policy["as_of"] != str(tools.case_policy_day)
+                        for key in receipt["case_check"]["policy_evidence_ids"]))
+                if stale_policy or stale_check:
+                    message = message.model_copy(update={"status": "error", "content": receipts.validated_json(
+                        ERROR_VALIDATOR, {"status": "not_executed", "reason": "该个案依据已被替换，请用当前计划和核查日的新回执。"})})
+            result.append(message)
+        return result
 
     @wrap_model_call(state_schema=ReActState)
     def stage(request, handler):
         ledger = request.state["ledger"].value
         allowed = offered_tools(request.state)
         offered = [tool for tool in request.tools if tool.name in allowed]
-        last = request.messages[-1]
-        instruction = None
-        if tools.is_case_request(ledger) and PLAN in allowed and not tools.has_current_case_plan(ledger):
-            instruction = case_plan_instruction(ledger)
-        elif ledger.planned_tools and isinstance(last, ToolMessage) and last.name == PLAN and last.status != "error":
-            next_action = ("根据已有证据选择下一项查证动作。" if tools.is_case_request(ledger)
-                           else "本轮请调用计划的第一批查证工具。")
-            instruction = "公开执行计划已展示，不需要用户确认。" + next_action
-        if instruction is not None:
-            system = request.system_message.text if request.system_message else ""
-            request = request.override(system_message=SystemMessage(system + "\n" + instruction))
+        if tools.is_case_request(ledger):
+            request = request.override(messages=case_model_messages(request.messages, ledger))
         try:
             return handler(request.override(tools=offered))
         except ModelError as exc:
@@ -309,7 +329,7 @@ def run_react(
         ledger = state["ledger"].value
         if not message.tool_calls:
             text = message.text.strip()
-            instruction = "业务问题须先用工具查证，多步先展示计划，再用报告工具提交。缺关键信息才澄清。"
+            instruction = "请依据本轮回执和当前可用工具选择下一步：继续执行、调整计划，或说明缺口。"
             if tools.support is not None:
                 intent = ledger.request_intent
                 if intent is None:
@@ -322,11 +342,8 @@ def run_react(
                     else:
                         reply = Reply("complete" if intent == "general" else "needs_input", text)
                     return {**review_direct_reply(state, reply), "jump_to": "end"}
-                elif tools.is_case_request(ledger) and not tools.has_current_case_plan(ledger):
-                    instruction = (case_plan_instruction(ledger) if PLAN in tools.available(ledger) else
-                                   "请先用 search_support_docs 检索当天有效的政策正文，再引用回执编写计划。")
                 elif not ledger.planned_tools:
-                    instruction = "先加载本轮对应的规则文档，再提交查证计划。不能直接承诺结果。"
+                    instruction = "请根据当前可用工具补齐业务依据；不要把尚未核实的内容作为结果。"
             else:
                 if not text and not (ledger.planned_tools and ledger.latest is None):
                     return {"reply": fallback(state, ledger), "jump_to": "end"}
@@ -449,8 +466,17 @@ def run_react(
                         update["model_tokens"] = used
                         update["cache_read_tokens"] = state.get("cache_read_tokens", 0) + audited.cache_read_tokens
                         review = audited.review
-                        if review is not None and not review.scope_matches:
-                            update["rejected_scope"] = state["rejected_scope"].union(result.evidence)
+                        if review is not None:
+                            pending = frozenset(state.get("unconfirmed_scope", ()))
+                            if review.scope_matches:
+                                update["unconfirmed_scope"] = pending.difference(result.evidence)
+                            else:
+                                # Uncertain evidence is not used in a fallback, but only a concrete
+                                # underlying conflict bars a later report from citing that receipt.
+                                update["unconfirmed_scope"] = pending.union(result.evidence)
+                                mismatched = {conflict.evidence_id for conflict in review.scope_conflicts}
+                                if mismatched and mismatched <= result.evidence.keys():
+                                    update["rejected_scope"] = state["rejected_scope"].union(mismatched)
                         if audited.tokens is None:
                             update["reply"] = stop_for_tokens(state, tools.state, None)
                         elif review is None:
@@ -547,7 +573,7 @@ def run_react(
         input_state = {"messages": [HumanMessage(initial_message)],
                        "ledger": Ledger(version, ToolState(fiscal_pending=previous_fiscal, pending_case=pending_case)), "turn": 0,
                        "reviews": 0, "model_tokens": 0, "cache_read_tokens": 0, "model_token_limit": model_token_limit,
-                       "rejected_scope": frozenset(), "reply": None,
+                       "rejected_scope": frozenset(), "unconfirmed_scope": frozenset(), "reply": None,
                        "approved_calls": frozenset(), "requires_approval": requires_approval}
     with tracing_context(enabled=False):
         result = agent.invoke(input_state, config=config, durability="sync" if checkpoint is not None else None)

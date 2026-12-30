@@ -4,6 +4,8 @@ import json
 from jsonschema import Draft202012Validator, FormatChecker
 from jsonschema.exceptions import best_match
 
+from wiki_tool.wire_schema import WIKI_INDEX, WIKI_POLICY
+
 
 class ToolResultError(RuntimeError):
     """A tool produced an invalid receipt, not an invalid user request."""
@@ -59,14 +61,14 @@ CHUNK_INDEX = {"type": "integer", "minimum": 0}
 SECTION_FIELDS = dict(document_id=NONEMPTY, document_version=NONEMPTY, parent_id=NONEMPTY,
                       title_path=array(NONEMPTY, 1), source_uri=NONEMPTY, effective_at=DATE, expires_at=nullable(DATE),
                       tenant_id=NONEMPTY, acl=NONEMPTY, language=NONEMPTY, mime_type=NONEMPTY, topic=NONEMPTY,
-                      content_type={"enum": ["policy", "help", "api", "example", "incident"]}, document_hash=HASH)
+                      content_type={"enum": ["help", "api", "example", "incident"]}, document_hash=HASH)
 CHUNK_FIELDS = dict(chunk_id=NONEMPTY, chunk_index=CHUNK_INDEX, checksum=HASH)
 SECTION_PAGE = obj(**SECTION_FIELDS, start_index=CHUNK_INDEX, end_index=CHUNK_INDEX, total_chunks=RANK,
                    chunks={**array(obj(**CHUNK_FIELDS, text=NONEMPTY), 1), "maxItems": 3})
 RETRIEVAL_FIELDS = dict(**SECTION_FIELDS, **CHUNK_FIELDS, recall_rank=RANK, lexical_rank=nullable(RANK), bm25=nullable({"type": "number"}),
                         vector_rank=nullable(RANK), vector_distance=nullable({"type": "number"}), fusion_score={"type": "number"},
                         rerank_score={"type": "number", "minimum": 0, "maximum": 1})
-RETRIEVAL = obj(collection={"enum": ["help", "policy"]}, as_of=DATE, topic=nullable(NONEMPTY),
+RETRIEVAL = obj(collection={"const": "help"}, as_of=DATE, topic=nullable(NONEMPTY),
                 candidates=array(obj(**RETRIEVAL_FIELDS)), matches=array(obj(**RETRIEVAL_FIELDS, rank=RANK, text=NONEMPTY)),
                 section_pages={**array(SECTION_PAGE), "maxItems": 1},
                 config=obj(recall_k=RANK, top_k=RANK, min_score={"type": "number"},
@@ -76,9 +78,10 @@ RETRIEVAL = obj(collection={"enum": ["help", "policy"]}, as_of=DATE, topic=nulla
 REPORT = obj(status=STATUS, facts=array(TEXT), notes=array(TEXT), source=TEXT,
              sales=nullable(SALES), source_selection=nullable(SOURCE), retrieval=nullable(RETRIEVAL), cursor_from=EVIDENCE_ID,
              domain={"const": "support"}, waybill_number=WAYBILL_NUMBER, waybill_revision=HASH, case_facts=CASE_FACTS,
-             case_check=CASE_CHECK)
+             case_check=CASE_CHECK, wiki_policy=WIKI_POLICY, wiki_index=WIKI_INDEX, wiki_from=EVIDENCE_ID)
 # These fields are only present on applicable evidence types.
-for field in ("source_selection", "retrieval", "cursor_from", "domain", "waybill_number", "waybill_revision", "case_facts", "case_check"):
+for field in ("source_selection", "retrieval", "cursor_from", "domain", "waybill_number", "waybill_revision", "case_facts",
+              "case_check", "wiki_policy", "wiki_index", "wiki_from"):
     REPORT["required"].remove(field)
 EVIDENCE = obj(status=STATUS, evidence_id=EVIDENCE_ID, report=REPORT)
 LIMITED_EVIDENCE = {"allOf": [EVIDENCE, {"properties": {"status": {"enum": ["needs_input", "insufficient_data", "unsupported"]}}}]}

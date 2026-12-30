@@ -12,10 +12,8 @@ PUBLICATION_FIELDS = ("collection", "heading", "id", "topic", "version", "effect
 
 
 def write_corpus(root, articles):
-    for collection in ("help", "policy"):
-        entries = "\n".join(f'## {row["heading"]}\n\n{body}\n' for row, body in articles
-                            if row["collection"] == collection)
-        (root / f"{collection}.md").write_text(f"# {collection.title()}\n\n{entries}", encoding="utf-8")
+    entries = "\n".join(f'## {row["heading"]}\n\n{body}\n' for row, body in articles)
+    (root / "help.md").write_text(f"# Help\n\n{entries}", encoding="utf-8")
     defaults = {"version": "v1", "effective_at": "2026-01-01", "expires_at": "", "tenant_id": "logistics", "acl": "public"}
     with (root / "publication.csv").open("w", encoding="utf-8", newline="") as handle:
         writer = csv.DictWriter(handle, fieldnames=PUBLICATION_FIELDS)
@@ -127,11 +125,17 @@ class SupportBatchTests(unittest.TestCase):
     def test_coverage_reports_unread_chunks_of_cited_sections_only(self):
         first = "needle heading.\n\n" + "Original primary context. " * 110 + "Primary conclusion."
         second = "anchor heading. Secondary conclusion."
-        doc = self.document("rules", f"{first}\n\n### Secondary\n\n{second}", section="Primary", collection="policy")
+        doc = self.document("manual", f"{first}\n\n### Secondary\n\n{second}", section="Primary")
         kb, _ = self.knowledge([doc], {"needle": {"needle": 0.99}, "anchor": {"anchor": 0.95}})
-        result = kb.search_many("policy", ["needle", "anchor"], self.TODAY)
+        result = kb.search_many("help", ["needle", "anchor"], self.TODAY)
         self.assertEqual([page["title_path"][-1] for page in result["section_pages"]], ["Primary"])
         self.assertEqual(kb.incomplete_sections(result["section_pages"]), ["Primary"])
+
+    def test_policy_collection_is_not_searchable(self):
+        kb, models = self.knowledge([self.document("manual", "Help guidance.")], {})
+        with self.assertRaises(ValueError):
+            kb.search_many("policy", ["policy"], self.TODAY)
+        self.assertEqual(models.query_batches, [])
 
     def test_query_bounds_and_single_query_wrapper(self):
         kb, models = self.knowledge([self.document("primary", "needle guidance."),

@@ -7,16 +7,19 @@ import os
 from pathlib import Path
 import shlex
 import sqlite3
+import sys
 from uuid import uuid4
 
 from agent import Agent, Intent, IntentError, ModelError, Reply, model_error_reply
 from campaign import CampaignPlan
 from data import BusinessData
 from gateway import MAX_MODEL_TOKENS, Gateway
+from knowledge_runtime import KnowledgeRefresh
 from query_scope import is_month
 from rag_tool.knowledge import SupportKnowledge
 from session import DEFAULT_SESSION_DB, SessionStore
 from waybills import read_waybills
+from wiki_tool import PolicyWiki
 
 DEFAULT_MODEL = "anthropic/openai/gpt-6.2-sol"
 DEFAULT_CUSTOMER = "customer-alice"  # Local fixture identity, not OS authentication.
@@ -175,7 +178,7 @@ def session_command(agent: Agent, model: Gateway, text: str) -> Reply:
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="本地销售问数和客服 RAG")
+    parser = argparse.ArgumentParser(description="本地销售问数和客服知识查询")
     parser.add_argument("--model", default=os.environ.get("BASE_AGENT_MODEL") or DEFAULT_MODEL,
                         help=f"覆盖默认模型（{DEFAULT_MODEL}）")
     parser.add_argument("--offline", action="store_true", help="只启用离线命令，不加载模型或客服身份")
@@ -190,23 +193,28 @@ def main() -> None:
         parser.error("--max-model-tokens 必须是正整数。")
     online = bool(args.model and not args.offline)
     if not online and (args.rag_config or args.customer):
-        parser.error("客服问答需要配置在线模型；离线检索请运行 python -m rag_tool。")
+        parser.error("客服问答需要配置在线模型；离线检索请运行 python -m rag_tool 或 python -m wiki_tool。")
     try:
         data = BusinessData()
     except (OSError, ValueError, csv.Error, sqlite3.Error) as exc:
         parser.exit(1, f"[error]\n无法加载业务数据：{exc}\n")
-    sessions = support = model = None
+    sessions = support = model = refresh = None
     try:
         if online:
             customer = DEFAULT_CUSTOMER if args.customer is None else args.customer
             try:
-                support = SupportKnowledge(args.rag_config)
+                support = SupportKnowledge.open_prebuilt(args.rag_config, allow_unavailable=True)
                 waybills = read_waybills(support.root)
+                wiki = PolicyWiki(source_root=support.root, allow_unavailable=True,
+                                  verification_cache=args.session_db.with_name("wiki-verified.json"))
             except (OSError, ValueError) as exc:
                 parser.exit(1, f"[error]\n无法加载客服资料：{exc}\n")
             if customer and not any(item.owner == customer for item in waybills.values()):
                 parser.error("客服数据中没有当前配置的客户身份。")
-            model = Gateway(args.model, catalog=data.intent_catalog(), support=support, customer=customer or None)
+            model = Gateway(args.model, catalog=data.intent_catalog(), support=support, customer=customer or None,
+                            policy_wiki=wiki)
+            refresh = KnowledgeRefresh(support, wiki, lambda text: print(text, file=sys.stderr, flush=True))
+            refresh.start()
         if getattr(model, "sessions", False) is None:
             try:
                 sessions = SessionStore(args.session_db)
@@ -249,6 +257,8 @@ def main() -> None:
             if not question:
                 continue
             tool_rounds.clear()
+            if refresh is not None:
+                refresh.lock.acquire()
             try:
                 name = question.split(maxsplit=1)[0]
                 if name == "/trace":
@@ -275,16 +285,21 @@ def main() -> None:
                 reply = model_error_reply(exc)
             except Exception as exc:
                 reply = Reply("error", f"执行命令异常（{type(exc).__name__}），本次未完成。")
+            finally:
+                if refresh is not None:
+                    refresh.lock.release()
             if name != "/trace":
                 awaiting_approval = reply.status == "awaiting_approval"
             if tool_rounds:
                 print(f"[工具汇总] {len(tool_rounds)} 轮提交工具，共 {sum(tool_rounds)} 个请求。")
             print(f"[{reply.status}]\n{reply.text}")
     finally:
+        if refresh is not None:
+            refresh.close()
         if sessions is not None:
             sessions.close()
         if support is not None:
-            support.db.close()
+            support.close()
         data.db.close()
 
 

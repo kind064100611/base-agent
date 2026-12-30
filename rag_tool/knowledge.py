@@ -7,7 +7,8 @@ from io import StringIO
 import json
 from pathlib import Path
 import re
-from threading import Lock
+from tempfile import NamedTemporaryFile
+from threading import RLock
 from typing import Annotated, Literal
 import unicodedata
 
@@ -16,13 +17,15 @@ import sqlite_vec
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from .chunks import Offsets, Section, parse_sections, section_paths, semantic_chunks
-from .models import MODELS, NeuralSearch
+from .models import MODELS, NeuralSearch, RAGSetupError
 
-ROOT = Path(__file__).resolve().parents[1] / "data" / "support"
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
+ROOT = PROJECT_ROOT / "data" / "support"
 DEFAULT_CONFIG_PATH = Path(__file__).with_name("config.json")
+DEFAULT_INDEX_PATH = PROJECT_ROOT / ".business-state" / "help-rag.sqlite3"
 DEFAULT_TENANT = "logistics"
-Collection = Literal["policy", "help"]
-COLLECTIONS: tuple[Collection, ...] = ("policy", "help")
+BUILD_HINT = "请运行 python -m rag_tool build。"
+Collection = Literal["help"]
 MAX_SEARCH_QUERIES = 3
 MAX_SEARCH_QUERY_LENGTH = 240
 INITIAL_WINDOW = 3
@@ -48,7 +51,6 @@ class ChunkConfig(Config):
 
 
 class RAGConfig(Config):
-    policy: ChunkConfig
     help: ChunkConfig
     recall_k: Annotated[int, Field(ge=1, le=60)]
     min_score: Annotated[float, Field(ge=0, le=1)]
@@ -64,9 +66,8 @@ def load_config(config_path: Path | None = None) -> RAGConfig:
     if not isinstance(overrides, dict):
         raise ValueError("RAG 配置必须是 JSON 对象。")
     values = defaults.model_dump()
-    for collection in COLLECTIONS:
-        if isinstance(overrides.get(collection), dict):
-            overrides[collection] = values[collection] | overrides[collection]
+    if isinstance(overrides.get("help"), dict):
+        overrides["help"] = values["help"] | overrides["help"]
     return RAGConfig.model_validate(values | overrides)
 
 
@@ -83,7 +84,7 @@ class Document(Config):
     acl: Annotated[str, Field(pattern=r"^(public|customer-[a-z]+)$")] = "public"
     tenant_id: Annotated[str, Field(pattern=r"^[a-z0-9-]+$")] = DEFAULT_TENANT
     language: Annotated[str, Field(min_length=1)] = "zh-CN"
-    content_type: Literal["policy", "help", "api", "example", "incident"] | None = None
+    content_type: Literal["help", "api", "example", "incident"] | None = None
     source: str = ""
     mime_type: str = "application/json"
     document_hash: str = ""
@@ -128,23 +129,22 @@ def tokens(text: str) -> list[str]:
 PUBLICATION_COLUMNS = ["collection", "heading", "id", "topic", "version", "effective_at", "expires_at", "tenant_id", "acl"]
 
 
-def read_publication(content: bytes) -> dict[str, dict[str, dict]]:
+def read_publication(content: bytes) -> dict[str, dict]:
     """Read publication metadata; this table has no document text or retrieval instructions."""
     reader = csv.reader(StringIO(content.decode("utf-8-sig"), newline=""), strict=True)
     if next(reader, None) != PUBLICATION_COLUMNS:
         raise ValueError("publication.csv 的发布元数据列不正确。")
-    result = {collection: {} for collection in COLLECTIONS}
+    result = {}
     for row in reader:
-        if not row:
+        if not row or row[0].strip() != "help":
             continue
         if len(row) != len(PUBLICATION_COLUMNS):
             raise ValueError(f"publication.csv:{reader.line_num} 发布元数据字段不齐。")
-        collection, heading, key, topic, version, start, end, tenant, acl = (field.strip() for field in row)
-        if (collection not in result or not all((heading, key, topic, version, start, tenant, acl))
-                or heading in result[collection]):
+        _, heading, key, topic, version, start, end, tenant, acl = (field.strip() for field in row)
+        if not all((heading, key, topic, version, start, tenant, acl)) or heading in result:
             raise ValueError(f"publication.csv:{reader.line_num} 发布元数据无效或文章标题重复。")
-        result[collection][heading] = dict(id=key, topic=topic, version=version, valid_from=start,
-                                          valid_to=end or None, tenant_id=tenant, acl=acl)
+        result[heading] = dict(id=key, topic=topic, version=version, valid_from=start,
+                               valid_to=end or None, tenant_id=tenant, acl=acl)
     return result
 
 
@@ -154,7 +154,7 @@ def load_corpus(collection: Collection, content: bytes, published: dict[str, dic
     for section in sections:
         path = section.node_path
         if len(path) < 2:
-            continue  # File heading and preamble are not help/policy articles.
+            continue  # File heading and preamble are not help articles.
         article_path = path[:2]
         title = article_path[-1][0]
         if paths.setdefault(title, article_path) != article_path:
@@ -197,85 +197,375 @@ def chunks(doc: Document, config: ChunkConfig, offsets: Offsets):
             yield Chunk(f"{parent_id}:{index}:{checksum}", doc, parent_id, index, path, text, checksum, indexed_title)
 
 
+Stamp = tuple[str, int, int, int, int, int]
+
+
+def _stamp(path: Path) -> Stamp:
+    stat = path.stat()
+    return str(path), stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns
+
+
+def _source_paths(root: Path, config_path: Path | None) -> dict[str, Path]:
+    paths = {"help": (root / "help.md").absolute(), "publication": (root / "publication.csv").absolute(),
+             "defaults": DEFAULT_CONFIG_PATH}
+    if config_path is not None:
+        paths["overrides"] = config_path.absolute()
+    return paths
+
+
+def _stamps(paths: dict[str, Path]) -> dict[str, Stamp]:
+    return {key: _stamp(path) for key, path in paths.items()}
+
+
+def _publication_hash(published: dict[str, dict]) -> str:
+    return sha256(json.dumps(published, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
+
+
+class _Manifest(Config):
+    version: Literal[1]
+    tenant_id: str
+    models: dict[str, tuple[str, str]]
+    config: RAGConfig
+    help_hash: str
+    publication_hash: str
+    stamps: dict[str, Stamp]
+
+
+class _Snapshot:
+    def __init__(self, db: apsw.Connection, manifest: _Manifest, documents: list[Document], parts: list[Chunk]):
+        self.db, self.manifest, self.documents = db, manifest, documents
+        self.chunks = {part.id: part for part in parts}
+        self.row_ids = list(self.chunks)
+        self.sections: dict[str, list[Chunk]] = {}
+        for part in parts:
+            self.sections.setdefault(part.parent_id, []).append(part)
+
+
+def _load_vec(db: apsw.Connection) -> None:
+    db.enableloadextension(True)
+    try:
+        db.loadextension(sqlite_vec.loadable_path())
+    finally:
+        db.enableloadextension(False)
+
+
+def _compile(db: apsw.Connection, root: Path, config_path: Path | None, models: NeuralSearch | None,
+             tenant_id: str) -> _Snapshot:
+    paths = _source_paths(root, config_path)
+    stamps = _stamps(paths)
+    config = load_config(config_path)
+    published = read_publication(paths["publication"].read_bytes())
+    content = paths["help"].read_bytes()
+    manifest = _Manifest(version=1, tenant_id=tenant_id, models=MODELS, config=config, help_hash=sha256(content).hexdigest(),
+                         publication_hash=_publication_hash(published), stamps=stamps)
+    docs = [doc for doc in load_corpus("help", content, published) if doc.tenant_id == tenant_id]
+    if not docs:
+        raise ValueError("当前租户的客服 Markdown 没有可索引的文章。")
+    if len({doc.id for doc in docs}) != len(docs):
+        raise ValueError("客服文档 ID 重复。")
+    for doc in docs:
+        if doc.valid_to is not None and doc.valid_to < doc.valid_from:
+            raise ValueError(f"{doc.id} 的生效区间无效。")
+    models = NeuralSearch() if models is None else models
+    parts = [part for doc in docs for part in chunks(doc, config.help, models.offsets)]
+    if len({part.id for part in parts}) != len(parts):
+        raise ValueError("客服资料包含重复的切片 ID。")
+    vectors = models.embed([f"{part.title}\n{part.text}" for part in parts])
+    if len(vectors) != len(parts) or not vectors:
+        raise ValueError("客服语料没有生成完整的向量索引。")
+    _load_vec(db)
+    with db:
+        db.execute("CREATE TABLE manifest(data TEXT NOT NULL)")
+        db.execute("INSERT INTO manifest VALUES (?)", (manifest.model_dump_json(),))
+        db.execute("CREATE TABLE documents(data TEXT NOT NULL)")
+        db.executemany("INSERT INTO documents VALUES (?)", ((doc.model_dump_json(exclude={"sections"}),) for doc in docs))
+        db.execute("CREATE TABLE chunks(id TEXT NOT NULL UNIQUE, doc_id TEXT NOT NULL, parent_id TEXT NOT NULL, "
+                   "chunk_index INTEGER NOT NULL, heading_path TEXT NOT NULL, body TEXT NOT NULL, "
+                   "checksum TEXT NOT NULL, title TEXT NOT NULL)")
+        db.executemany("INSERT INTO chunks VALUES (?, ?, ?, ?, ?, ?, ?, ?)", (
+            (part.id, part.doc.id, part.parent_id, part.chunk_index, json.dumps(part.heading_path), part.text,
+             part.checksum, part.title) for part in parts
+        ))
+        db.execute("CREATE VIRTUAL TABLE help USING fts5(id UNINDEXED, valid_from UNINDEXED, "
+                   "valid_to UNINDEXED, acl UNINDEXED, topic UNINDEXED, title, body)")
+        db.executemany("INSERT INTO help VALUES (?, ?, ?, ?, ?, ?, ?)", (
+            (part.id, part.doc.valid_from.toordinal(), (part.doc.valid_to or date.max).toordinal(),
+             part.doc.acl, part.doc.topic, " ".join(tokens(" ".join((*part.heading_path, *part.doc.aliases)))),
+             " ".join(tokens(part.text))) for part in parts
+        ))
+        db.execute(f"CREATE VIRTUAL TABLE dense_help USING vec0(embedding float[{len(vectors[0])}] "
+                   "distance_metric=cosine, valid_from integer, valid_to integer, acl text, topic text)")
+        db.executemany("INSERT INTO dense_help(rowid, embedding, valid_from, valid_to, acl, topic) "
+                       "VALUES (?, ?, ?, ?, ?, ?)", (
+            (row_id, sqlite_vec.serialize_float32(vector), part.doc.valid_from.toordinal(),
+             (part.doc.valid_to or date.max).toordinal(), part.doc.acl, part.doc.topic)
+            for row_id, (part, vector) in enumerate(zip(parts, vectors, strict=True), 1)
+        ))
+    if _stamps(paths) != stamps:
+        raise ValueError("构建期间帮助文档、发布信息或配置发生变化，请重试。")
+    return _Snapshot(db, manifest, docs, parts)
+
+
+def _read_snapshot(index_path: Path, tenant_id: str) -> _Snapshot:
+    db = apsw.Connection(f"{index_path.as_uri()}?immutable=1", flags=apsw.SQLITE_OPEN_READONLY | apsw.SQLITE_OPEN_URI)
+    try:
+        _load_vec(db)
+        (row,), = db.execute("SELECT data FROM manifest")
+        manifest = _Manifest.model_validate_json(row)
+        if manifest.tenant_id != tenant_id:
+            raise ValueError("帮助索引的租户与当前配置不一致。")
+        if manifest.models != MODELS:
+            raise ValueError("帮助索引的模型版本与当前配置不一致。")
+        docs = [Document.model_validate_json(row) for row, in db.execute("SELECT data FROM documents ORDER BY rowid")]
+        by_id = {doc.id: doc for doc in docs}
+        parts = [Chunk(key, by_id[doc_id], parent, index, tuple(json.loads(path)), text, checksum, title)
+                 for key, doc_id, parent, index, path, text, checksum, title in db.execute("SELECT * FROM chunks ORDER BY rowid")]
+        if not parts or not docs or any(doc.tenant_id != tenant_id for doc in docs):
+            raise ValueError("帮助索引的文档或切片元数据不完整。")
+        return _Snapshot(db, manifest, docs, parts)
+    except BaseException:
+        db.close()
+        raise
+
+
+def build_index(config_path: Path | None = None, root: Path = ROOT, *, index_path: Path = DEFAULT_INDEX_PATH,
+                models: NeuralSearch | None = None, tenant_id: str = DEFAULT_TENANT) -> Path:
+    """Compile help offline and publish a complete SQLite snapshot by atomic replacement."""
+    index_path = index_path.absolute()
+    temporary = None
+    try:
+        index_path.parent.mkdir(parents=True, exist_ok=True)
+        with NamedTemporaryFile(dir=index_path.parent, prefix=f".{index_path.name}.", delete=False) as handle:
+            temporary = Path(handle.name)
+        db = apsw.Connection(str(temporary))
+        try:
+            built = _compile(db, root, config_path, models, tenant_id)
+        finally:
+            db.close()
+        candidate = _read_snapshot(temporary, tenant_id)
+        try:
+            # Exercise both real indexes through the same read-only path as serving.
+            candidate.db.execute("SELECT rowid FROM help WHERE help MATCH 'test' LIMIT 1").fetchone()
+            (vector,), = candidate.db.execute("SELECT embedding FROM dense_help WHERE rowid = 1")
+            if candidate.db.execute("SELECT rowid FROM dense_help WHERE embedding MATCH ? AND k = 1 ORDER BY distance",
+                                    (vector,)).fetchone() is None:
+                raise ValueError("帮助向量索引没有可读取的条目。")
+        finally:
+            candidate.db.close()
+        if _stamps(_source_paths(root, config_path)) != built.manifest.stamps:
+            raise ValueError("发布前帮助文档、发布信息或配置发生变化，请重试。")
+        temporary.replace(index_path)
+        return index_path
+    except RAGSetupError:
+        raise
+    except Exception as exc:
+        # Model backends, SQLite and source parsers use different exception types.
+        raise RAGSetupError(f"帮助索引构建失败：{exc}") from exc
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
+
+
 class SupportKnowledge:
     def __init__(self, config_path: Path | None = None, root: Path = ROOT, *, models: NeuralSearch | None = None,
                  tenant_id: str = DEFAULT_TENANT):
+        """Explicit in-memory build for callers supplying fixtures; production opens a release."""
+        self._initialize(config_path, root, models, tenant_id, None)
+        db = apsw.Connection(":memory:")
+        try:
+            self._snapshot = _compile(db, root, config_path, self._search_models(), tenant_id)
+        except BaseException:
+            db.close()
+            raise
+        self._checked_stamps = self._snapshot.manifest.stamps
+
+    def _initialize(self, config_path, root, models, tenant_id, index_path):
         self.tenant_id, self.root = tenant_id, root
-        self.config = load_config(config_path)
-        publication = (root / "publication.csv").read_bytes()
-        self._publication_hash = sha256(publication).digest()
-        published = read_publication(publication)
-        self._corpus_hashes = {}
-        docs = []
-        for collection in COLLECTIONS:
-            content = (root / f"{collection}.md").read_bytes()
-            self._corpus_hashes[collection] = sha256(content).digest()
-            docs.extend(doc for doc in load_corpus(collection, content, published[collection]) if doc.tenant_id == self.tenant_id)
-        if not docs:
-            raise ValueError("当前租户的客服 Markdown 没有可索引的文章。")
-        self._documents = {doc.id: doc for doc in docs}
-        if len(self._documents) != len(docs):
-            raise ValueError("客服文档 ID 重复。")
-        self._parent_docs = {parent_id: doc.id for doc in docs for parent_id, _ in _parent_sections(doc)}
-        self._sections: dict[str, list[Chunk]] = {}
-        previous = {}
-        for doc in sorted(docs, key=lambda item: item.valid_from):
-            if doc.valid_to is not None and doc.valid_to < doc.valid_from:
-                raise ValueError(f"{doc.id} 的生效区间无效。")
-            if doc.collection == "policy":
-                prior = previous.get(doc.topic)
-                if prior is not None and (prior.valid_to is None or prior.valid_to >= doc.valid_from):
-                    raise ValueError(f"{doc.topic} 有重叠的生效版本。")
-                previous[doc.topic] = doc
-        self.documents = docs
-        self.chunks: dict[str, Chunk] = {}
-        self._lock = Lock()
+        self._config_path, self._index_path = config_path, index_path
+        self._paths = _source_paths(root, config_path)
         self._models = models
-        self._row_ids: list[str] = []
-        self.db = apsw.Connection(":memory:")
+        self._lock = RLock()
+        self._snapshot: _Snapshot | None = None
+        self._release_stamp: Stamp | None = None
+        self._attempted_stamps: dict[str, Stamp] | None = None
+        self._checked_stamps: dict[str, Stamp] = {}
+        self._source_error: str | None = None
+        self._open_error: str | None = None
+
+    @classmethod
+    def open_prebuilt(cls, config_path: Path | None = None, root: Path = ROOT, *, index_path: Path = DEFAULT_INDEX_PATH,
+                      models: NeuralSearch | None = None, tenant_id: str = DEFAULT_TENANT,
+                      allow_unavailable: bool = False) -> "SupportKnowledge":
+        """Open a local release; never parse, split or embed the help corpus here."""
+        self = cls.__new__(cls)
+        self._initialize(config_path, root, models, tenant_id, index_path.absolute())
+        try:
+            self._open_release()
+        except RAGSetupError:
+            if not allow_unavailable:
+                raise
+        return self
+
+    def _open_release(self, *, require_current: bool = False) -> bool:
+        try:
+            self._release_stamp = _stamp(self._index_path)
+            snapshot = _read_snapshot(self._index_path, self.tenant_id)
+        except (OSError, ValueError, apsw.Error, KeyError) as exc:
+            self._open_error = f"帮助索引尚未就绪或无法读取。{BUILD_HINT}"
+            raise RAGSetupError(self._open_error) from exc
+        stamps = snapshot.manifest.stamps
+        if require_current:
+            try:
+                stamps, error = self._check_sources(snapshot.manifest, stamps, None)
+            except ValueError:
+                error = "帮助索引来源不可用。"
+            if error:
+                snapshot.db.close()
+                return False
+        previous, self._snapshot = self._snapshot, snapshot
+        self._checked_stamps, self._source_error, self._open_error = stamps, None, None
+        if previous is not None:
+            previous.db.close()
+        return True
+
+    def close(self) -> None:
+        with self._lock:
+            if self._snapshot is not None:
+                self._snapshot.db.close()
+                self._snapshot = None
+
+    def _require_snapshot(self) -> _Snapshot:
+        if self._snapshot is None:
+            raise RAGSetupError(self._open_error or f"帮助索引尚未就绪。{BUILD_HINT}")
+        return self._snapshot
+
+    @property
+    def ready(self) -> bool:
+        with self._lock:
+            try:
+                self._validate_corpus("help")
+            except ValueError:
+                return False
+            return True
+
+    @property
+    def db(self) -> apsw.Connection:
+        return self._require_snapshot().db
+
+    @property
+    def config(self) -> RAGConfig:
+        return self._require_snapshot().manifest.config
+
+    @property
+    def documents(self) -> list[Document]:
+        return self._require_snapshot().documents
+
+    @property
+    def chunks(self) -> dict[str, Chunk]:
+        return self._require_snapshot().chunks
+
+    def _search_models(self) -> NeuralSearch:
+        if self._models is None:
+            self._models = NeuralSearch()
+        return self._models
+
+    def refresh_if_changed(self) -> bool:
+        """Refresh only at an explicit boundary; a missing release must be built offline first."""
+        with self._lock:
+            if self._index_path is None or self.ready:
+                return False
+            try:
+                release_stamp = _stamp(self._index_path)
+            except FileNotFoundError:
+                return False  # A missing release is never created by refresh.
+            if release_stamp != self._release_stamp:
+                try:
+                    if self._open_release(require_current=self._snapshot is not None) and self.ready:
+                        return True
+                except RAGSetupError:
+                    if self._snapshot is None:
+                        raise
+            if self._snapshot is None:
+                return False  # Require a valid explicit publication on first use.
+            try:
+                stamps = _stamps(self._paths)
+            except OSError as exc:
+                raise RAGSetupError(f"帮助索引来源不可用。{BUILD_HINT}") from exc
+            if stamps == self._attempted_stamps:
+                return False
+            self._attempted_stamps = stamps
+            build_index(self._config_path, self.root, index_path=self._index_path, models=self._models,
+                        tenant_id=self.tenant_id)
+            if not self._open_release(require_current=True):
+                raise RAGSetupError(f"帮助索引在发布后已失效。{BUILD_HINT}")
+            return True
 
     def _validate_corpus(self, collection: Collection) -> None:
+        if collection != "help":
+            raise ValueError("RAG 仅检索帮助文档。")
+        if self._snapshot is None:
+            raise ValueError(self._open_error or f"帮助索引尚未就绪。{BUILD_HINT}")
+        self._checked_stamps, self._source_error = self._check_sources(
+            self._snapshot.manifest, self._checked_stamps, self._source_error)
+        if self._source_error:
+            raise ValueError(f"{self._source_error}{BUILD_HINT}")
+
+    def _check_sources(self, manifest: _Manifest, previous: dict[str, Stamp], error: str | None
+                       ) -> tuple[dict[str, Stamp], str | None]:
         try:
-            publication = (self.root / "publication.csv").read_bytes()
-        except OSError:
-            publication = b""
-        if sha256(publication).digest() != self._publication_hash:
-            raise ValueError("知识发布元数据已变更或不可用，请重载知识库后重新查证。")
-        try:
-            content = (self.root / f"{collection}.md").read_bytes()
-            unchanged = sha256(content).digest() == self._corpus_hashes[collection]
-        except OSError:
-            unchanged = False
-        if not unchanged:
-            raise ValueError("知识正文已变更或不可用，请重载知识库后重新查证。")
+            stamps = _stamps(self._paths)
+        except OSError as exc:
+            raise ValueError(f"帮助索引来源不可用。{BUILD_HINT}") from exc
+        if stamps != previous:
+            baseline = manifest.stamps if error else previous
+            error = None
+            try:
+                if (stamps["help"] != baseline.get("help")
+                        and sha256(self._paths["help"].read_bytes()).hexdigest() != manifest.help_hash):
+                    error = "帮助正文已变更。"
+                elif (stamps["publication"] != baseline.get("publication")
+                        and _publication_hash(read_publication(self._paths["publication"].read_bytes())) != manifest.publication_hash):
+                    error = "帮助发布元数据已变更。"
+                elif (any(stamps.get(key) != baseline.get(key) for key in ("defaults", "overrides"))
+                        and load_config(self._config_path) != manifest.config):
+                    error = "帮助检索配置已变更。"
+            except (OSError, ValueError, csv.Error):
+                error = "帮助索引来源不可用。"
+            try:
+                stable = _stamps(self._paths) == stamps
+            except OSError:
+                stable = False
+            if not stable:
+                raise ValueError(f"帮助索引来源在校验时变更或不可用。{BUILD_HINT}")
+        return stamps, error
 
     def validate_retrieval(self, retrieval: dict, customer: str | None) -> None:
-        """Revalidate a saved receipt before it is reused or shown."""
-        self._validate_corpus(retrieval["collection"])
-        day = date.fromisoformat(retrieval["as_of"])
-        for row in (*retrieval["candidates"], *retrieval["matches"], *retrieval["section_pages"]):
-            doc = self._documents.get(row["document_id"])
-            if (doc is None or doc.acl not in ("public", customer) or doc.collection != retrieval["collection"]
-                    or not doc.valid_from <= day <= (doc.valid_to or date.max)
-                    or (doc.acl, doc.tenant_id, doc.version, doc.document_hash, doc.source, doc.topic)
-                    != (row["acl"], row["tenant_id"], row["document_version"], row["document_hash"], row["source_uri"], row["topic"])
-                    or (doc.valid_from, doc.valid_to) != (date.fromisoformat(row["effective_at"]),
-                                                         date.fromisoformat(row["expires_at"]) if row["expires_at"] else None)
-                    or self._parent_docs.get(row["parent_id"]) != doc.id):
-                raise ValueError("历史资料已变更或当前无权访问。请用 /new 重新查证。")
-        if retrieval["section_pages"]:
-            with self._lock:
-                self._prepare_chunks()
-        for page in retrieval["section_pages"]:
-            start, end, total = page["start_index"], page["end_index"], page["total_chunks"]
-            section = self._sections.get(page["parent_id"], ())
-            if (not 0 <= start <= end < total or total != len(section)
-                    or page != self._section_page(page["parent_id"], start, end)):
-                raise ValueError("条款游标的范围或正文已失效，请重新检索。")
+        """Revalidate a saved receipt against the source fence and active snapshot."""
+        with self._lock:
+            self._validate_corpus(retrieval["collection"])
+            snapshot = self._require_snapshot()
+            day = date.fromisoformat(retrieval["as_of"])
+
+            def accessible(part):
+                return (part.doc.acl in ("public", customer)
+                        and part.doc.valid_from <= day <= (part.doc.valid_to or date.max))
+
+            for row in (*retrieval["candidates"], *retrieval["matches"]):
+                part = snapshot.chunks.get(row["chunk_id"])
+                if (part is None or not accessible(part)
+                        or any(row[key] != value for key, value in part.metadata().items())
+                        or ("text" in row and row["text"] != part.text)):
+                    raise ValueError("历史资料已变更或当前无权访问。请用 /new 重新查证。")
+            for page in retrieval["section_pages"]:
+                start, end, total = page["start_index"], page["end_index"], page["total_chunks"]
+                section = snapshot.sections.get(page["parent_id"], ())
+                if (not 0 <= start <= end < total or total != len(section) or not accessible(section[0])
+                        or page != self._section_page(page["parent_id"], start, end)):
+                    raise ValueError("条款游标的范围或正文已失效，请重新检索。")
 
     @staticmethod
     def incomplete_sections(pages: list[dict]) -> list[str]:
-        """Check coverage of the cited sections, without inferring what policy should apply."""
+        """Check coverage of the cited help sections."""
         coverage, headings = {}, {}
         for page in pages:
             key = (page["document_id"], page["document_version"], page["document_hash"], page["parent_id"], page["total_chunks"])
@@ -287,57 +577,10 @@ class SupportKnowledge:
         part = self.chunks[chunk_id]
         return f"{part.title}\n{part.text}"
 
-    def _prepare_chunks(self):
-        if self.chunks:
-            return
-        if self._models is None:
-            self._models = NeuralSearch()
-        indexed, sections = {}, {}
-        for doc in self.documents:
-            for part in chunks(doc, getattr(self.config, doc.collection), self._models.offsets):
-                if part.id in indexed:
-                    raise ValueError("客服资料包含重复的切片 ID。")
-                indexed[part.id] = part
-                sections.setdefault(part.parent_id, []).append(part)
-        self.chunks, self._sections = indexed, sections
-
-    def _index_vectors(self):
-        if self._row_ids:
-            return
-        self._prepare_chunks()
-        ids = list(self.chunks)
-        vectors = self._models.embed([self.passage(key) for key in ids])
-        if len(vectors) != len(ids) or not vectors:
-            raise RuntimeError("客服语料没有生成完整的向量索引。")
-        self.db.enableloadextension(True)
-        try:
-            self.db.loadextension(sqlite_vec.loadable_path())
-        finally:
-            self.db.enableloadextension(False)
-        with self.db:
-            for collection in ("policy", "help"):
-                self.db.execute(f"CREATE VIRTUAL TABLE {collection} USING fts5(id UNINDEXED, valid_from UNINDEXED, "
-                                "valid_to UNINDEXED, acl UNINDEXED, topic UNINDEXED, title, body)")
-                self.db.executemany(f"INSERT INTO {collection} VALUES (?, ?, ?, ?, ?, ?, ?)", (
-                    (chunk.id, chunk.doc.valid_from.toordinal(), (chunk.doc.valid_to or date.max).toordinal(),
-                     chunk.doc.acl, chunk.doc.topic,
-                     " ".join(tokens(" ".join((*chunk.heading_path, *chunk.doc.aliases)))), " ".join(tokens(chunk.text)))
-                    for chunk in self.chunks.values() if chunk.doc.collection == collection
-                ))
-                self.db.execute(f"CREATE VIRTUAL TABLE dense_{collection} USING vec0(embedding float[{len(vectors[0])}] "
-                                "distance_metric=cosine, valid_from integer, valid_to integer, acl text, topic text)")
-                self.db.executemany(f"INSERT INTO dense_{collection}(rowid, embedding, valid_from, valid_to, acl, topic) "
-                                    "VALUES (?, ?, ?, ?, ?, ?)", (
-                    (row_id, sqlite_vec.serialize_float32(vector), doc.valid_from.toordinal(),
-                     (doc.valid_to or date.max).toordinal(), doc.acl, doc.topic)
-                    for row_id, (key, vector) in enumerate(zip(ids, vectors), 1)
-                    if (doc := self.chunks[key].doc).collection == collection
-                ))
-        self._row_ids = ids
-
-    def _recall(self, collection: Collection, query: str, vector: list[float], day: int,
+    def _recall(self, query: str, vector: list[float], day: int,
                 audiences: tuple[str, ...], topic: str | None) -> dict[str, dict]:
-        config = self.config
+        snapshot = self._require_snapshot()
+        config = snapshot.manifest.config
         terms = set(tokens(query))
         topic_filter = " AND topic = ?" if topic is not None else ""
         topic_args = (topic,) if topic is not None else ()
@@ -345,21 +588,21 @@ class SupportKnowledge:
         if terms:
             expression = " OR ".join(f'"{term}"' for term in sorted(terms))
             placeholders = ",".join("?" for _ in audiences)
-            lexical = self.db.execute(
-                f"SELECT id, bm25({collection}) AS score FROM {collection} WHERE {collection} MATCH ? "
+            lexical = snapshot.db.execute(
+                "SELECT id, bm25(help) AS score FROM help WHERE help MATCH ? "
                 f"AND valid_from <= ? AND valid_to >= ? AND acl IN ({placeholders}){topic_filter} ORDER BY score, id LIMIT ?",
                 (expression, day, day, *audiences, *topic_args, config.recall_k),
             )
             rows.update({key: {"lexical_rank": rank, "bm25": score} for rank, (key, score) in enumerate(lexical, 1)})
         embedding = sqlite_vec.serialize_float32(vector)
-        dense = [row for audience in audiences for row in self.db.execute(
-            f"SELECT rowid, distance FROM dense_{collection} WHERE embedding MATCH ? AND k = ? "
+        dense = [row for audience in audiences for row in snapshot.db.execute(
+            "SELECT rowid, distance FROM dense_help WHERE embedding MATCH ? AND k = ? "
             f"AND valid_from <= ? AND valid_to >= ? AND acl = ?{topic_filter} ORDER BY distance",
             (embedding, config.recall_k, day, day, audience, *topic_args),
         )]
         dense.sort(key=lambda row: (row[1], row[0]))
         for rank, (row_id, distance) in enumerate(dense[:config.recall_k], 1):
-            rows.setdefault(self._row_ids[row_id - 1], {}).update(vector_rank=rank, vector_distance=distance)
+            rows.setdefault(snapshot.row_ids[row_id - 1], {}).update(vector_rank=rank, vector_distance=distance)
         for row in rows.values():
             row["fusion_score"] = sum(weight / (config.rrf_k + row[method]) for weight, method in
                                       ((config.lexical_weight, "lexical_rank"),
@@ -368,11 +611,15 @@ class SupportKnowledge:
         return {key: rows[key] for key in keys}
 
     def _section_page(self, parent_id: str, start: int, end: int) -> dict:
-        parts = self._sections[parent_id]
+        parts = self._require_snapshot().sections[parent_id]
         return {**parts[0].section_metadata(), "start_index": start, "end_index": end, "total_chunks": len(parts),
                 "chunks": [{**part.chunk_metadata(), "text": part.text} for part in parts[start:end + 1]]}
 
     def read_section(self, receipt: dict, parent_id: str, start: int, end: int, *, customer: str | None = None) -> dict:
+        with self._lock:
+            return self._read_section(receipt, parent_id, start, end, customer)
+
+    def _read_section(self, receipt: dict, parent_id: str, start: int, end: int, customer: str | None) -> dict:
         page = next((row for row in receipt["section_pages"] if row["parent_id"] == parent_id), None)
         if page is None:
             raise ValueError("只能续读本轮回执中的同一文档小节。")
@@ -392,27 +639,32 @@ class SupportKnowledge:
     def search_many(self, collection: Collection, queries: list[str], today: date, *, customer: str | None = None,
                     topic: str | None = None) -> dict:
         """Return one receipt whose representatives use each parent's best child across the queries."""
-        if collection not in ("policy", "help"):
-            raise ValueError("未知客服资料集合。")
+        with self._lock:
+            return self._search_many(collection, queries, today, customer, topic)
+
+    def _search_many(self, collection: Collection, queries: list[str], today: date, customer: str | None,
+                     topic: str | None) -> dict:
+        if collection != "help":
+            raise ValueError("RAG 仅检索帮助文档。")
         if not isinstance(queries, list) or not 1 <= len(queries) <= MAX_SEARCH_QUERIES:
             raise ValueError(f"请提供 1 至 {MAX_SEARCH_QUERIES} 条检索查询。")
         if any(not isinstance(query, str) or not 1 <= len(query.strip()) <= MAX_SEARCH_QUERY_LENGTH for query in queries):
             raise ValueError(f"每条检索查询必须非空且不超过 {MAX_SEARCH_QUERY_LENGTH} 字符。")
         queries = list(dict.fromkeys(query.strip() for query in queries))
         config = self.config
+        self._validate_corpus(collection)
         day = today.toordinal()
         audiences = ("public", customer) if customer and customer != "public" else ("public",)
         scored = {}
-        with self._lock:
-            self._index_vectors()
-            vectors = self._models.embed(queries, query=True)
-            for query, vector in zip(queries, vectors, strict=True):
-                rows = self._recall(collection, query, vector, day, audiences, topic)
-                scores = self._models.rerank(query, [self.passage(key) for key in rows])
-                for (key, row), score in zip(rows.items(), scores, strict=True):
-                    previous = scored.get(key)
-                    if previous is None or (score, row["fusion_score"]) > (previous["rerank_score"], previous["fusion_score"]):
-                        scored[key] = {**row, "rerank_score": score}
+        models = self._search_models()
+        vectors = models.embed(queries, query=True)
+        for query, vector in zip(queries, vectors, strict=True):
+            rows = self._recall(query, vector, day, audiences, topic)
+            scores = models.rerank(query, [self.passage(key) for key in rows])
+            for (key, row), score in zip(rows.items(), scores, strict=True):
+                previous = scored.get(key)
+                if previous is None or (score, row["fusion_score"]) > (previous["rerank_score"], previous["fusion_score"]):
+                    scored[key] = {**row, "rerank_score": score}
 
         def recall_order(key):
             return -scored[key]["fusion_score"], key
@@ -443,7 +695,7 @@ class SupportKnowledge:
         result = {"collection": collection, "as_of": str(today), "topic": topic,
                   "candidates": list(candidates.values()), "matches": matches, "section_pages": pages,
                   "config": {"recall_k": config.recall_k, "top_k": 1, "min_score": config.min_score,
-                             "chunk": getattr(config, collection).model_dump(), "lexical_weight": config.lexical_weight,
+                             "chunk": config.help.model_dump(), "lexical_weight": config.lexical_weight,
                              "rrf_k": config.rrf_k, "embedding_model": MODELS["embedding"][0],
                              "reranker_model": MODELS["reranker"][0]}}
         self.validate_retrieval(result, customer)

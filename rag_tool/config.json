@@ -1,5 +1,4 @@
 {
-  "policy": {"chunk_size": 480, "overlap": 0},
   "help": {"chunk_size": 480, "overlap": 0},
   "recall_k": 16,
   "min_score": 0.45,

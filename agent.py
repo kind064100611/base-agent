@@ -145,6 +145,9 @@ class Report:
     waybill_revision: str | None = None
     case_facts: dict | None = None
     case_check: dict | None = None
+    wiki_policy: dict | None = None
+    wiki_index: dict | None = None
+    wiki_from: str | None = None
 
     def render(self) -> str:
         return "\n".join(filter(None, (*self.facts, *self.notes, self.source)))
@@ -411,6 +414,8 @@ def window_sales_report(data: BusinessData, window: dict, skus: Sequence[str], m
     actuals = total(current_channels)
     sources.extend(files)
     facts = [title, fmt_sales(actuals, metrics) + "。"]
+    if region is None:
+        facts.append("未按地区筛选，按已加载数据的覆盖范围汇总。")
     if eligible_only:
         facts.append(f"外卖商品：{'、'.join(current_skus)}（外卖渠道）。")
     if baseline_window is not None:
