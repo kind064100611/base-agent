@@ -22,9 +22,10 @@ from agent import (INHERIT_FIELDS, CampaignIssue, Intent, IntentError, PlanPrevi
 from campaign import PRODUCTS, activity_reference, campaign_years
 from data import DEFAULT_DATA, BusinessData, SourceCapabilityError
 from query_scope import NEEDS_BASELINE
-from support_rag import (Collection, MAX_SEARCH_QUERIES, MAX_SEARCH_QUERY_LENGTH, MAX_SECTION_READ,
-                         SupportKnowledge, Waybill)
+from rag_tool.knowledge import (Collection, MAX_SEARCH_QUERIES, MAX_SEARCH_QUERY_LENGTH, MAX_SECTION_READ,
+                                SupportKnowledge)
 import tool_results as receipts
+from waybills import Waybill, read_waybills
 
 MONTHLY = "query_sales_data"
 FINISH = "finish_report"
@@ -704,7 +705,7 @@ class RequestTools:
         return sha256(item.model_dump_json().encode()).hexdigest()
 
     def _current_waybill_for(self, report: Report) -> Waybill:
-        item = self.support.read_waybills().get(report.waybill_number)
+        item = read_waybills(self.support.root).get(report.waybill_number)
         if item is None or item.owner != self.customer:
             raise ValueError("当前客户无权读取该票运单。")
         if report.waybill_revision != self._waybill_revision(item):
@@ -778,7 +779,7 @@ class RequestTools:
             raise ValueError("请先展示查询名下运单的计划。")
         if self.is_case_request(self.state):
             self._case_policy_evidence(list(self.state.case_policy_ids))
-        items = [item for item in self.support.read_waybills().values() if item.owner == self.customer]
+        items = [item for item in read_waybills(self.support.root).values() if item.owner == self.customer]
         if self.customer is None:
             result = self._support_report(Report("needs_input", (), ("未绑定客户，请先从宿主配置客户身份。",), ""))
         elif not items:
@@ -799,7 +800,7 @@ class RequestTools:
         if self.customer is None:
             return self._support_report(Report("needs_input", (), ("未绑定客户，请先从宿主配置客户身份。",), "",
                                                waybill_number=number.upper()))
-        item = self.support.read_waybills().get(number.upper())
+        item = read_waybills(self.support.root).get(number.upper())
         if item is None or item.owner != self.customer:
             return self._support_report(Report("insufficient_data", (), ("没有找到当前客户可查看的该运单。",),
                                                "来源：data/support/waybills.json。", waybill_number=number.upper()))

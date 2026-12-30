@@ -85,7 +85,7 @@ SDK 用本机代理的客户端 key（可设 `BASE_AGENT_PROXY_KEY`）。在线�
 销售和客服都走默认的在线 Agent。首次查客服文档前，单独下载固定版本的公开 ONNX 权重（约 306 MB，放在 Git 忽略的 `.business-state/rag-models/`）；正常问数不会自动下载模型。
 
 ```bash
-.venv/bin/python rag_models.py
+.venv/bin/python -m rag_tool.models
 .venv/bin/python main.py
 ```
 
@@ -105,17 +105,18 @@ SDK 用本机代理的客户端 key（可设 `BASE_AGENT_PROXY_KEY`）。在线�
 
 同节仍缺信息时，模型用 `read_section_chunks(evidence_id, parent_id, start_index, end_index)` 续读最多 3 个相邻的未读块，索引从 0 开始且包含末尾。程序从证据账本扣除重叠的已读块；全读过则提示剩余索引，不消耗续读额度。程序将分页与实际原文切片核对，校验版本和权限，拒绝跳页或换节；缺另一节时重新检索。每个请求最多检索两次、续读两次，与原有模型预算和审核预留共存。引用小节未读全，或仍缺适用条款、例外或运单证据时，不给出无依据的结论或赔付金额。
 
-正常 CLI 和游标测试使用同一份语料：`data/support/help.md` 是客服指南，`data/support/policy.md` 是政策条款。两份正文都是普通 Markdown，不含程序标签或代码示例。`data/support/publication.csv` 只保存文章标题与 ID、主题、版本、有效期、租户和访问权限，不存正文、不指定检索结果。读者从 Markdown 阅读，检索器按普通标题定位小节，再保留完整段落、列表组、表格和微标题关联正文；超长单元才按条目、行、句子和实际 Token 预算继续拆。默认每块最多 480 Token（含用于检索的标题），可配置至 500，为 512 Token 的向量模型留出特殊标记空间。不兼容旧 RAG 配置。游标块不重叠，携带 `chunk_index`、块与文档指纹、`parent_id`、标题路径、文档版本、来源、有效期、ACL 等元数据。同名小节用不同结构 ID；重排分数不改变片段阅读顺序。重排输入过长时分窗打分，不静默丢掉块尾。
+切片、知识块索引和本地模型代码在 [`rag_tool/`](rag_tool/) 中；知识块和 SQLite 索引仍按需在内存构建，运单记录不进文档索引。正常 CLI 和游标测试使用同一份语料：`data/support/help.md` 是客服指南，`data/support/policy.md` 是政策条款。两份正文都是普通 Markdown，不含程序标签或代码示例。`data/support/publication.csv` 保存文章标题、ID、主题、版本、有效期、租户和访问权限，不存正文、不指定检索结果。
+
+[`rag_tool/config.json`](rag_tool/config.json) 分别配置 `help` 和 `policy` 的 `chunk_size`、`overlap`，单位均为 Token。`chunk_size` 默认 480（含检索标题），上限 500。`overlap` 默认 0；设为正数时，只有同一超长语义单元的续片可共享上块末尾的至多 `overlap` 个 Token，不跨语义单元或小节，仍受块预算限制。启动时 `main.py --rag-config` 可覆盖配置；旧字段 `size` 不兼容。游标按 `chunk_index` 续读，并保留块与文档指纹、`parent_id`、标题路径、文档版本、来源、有效期和 ACL。同名小节用不同结构 ID；重排不改变片段阅读顺序，输入过长时单独分窗打分。
 
 不调用生成模型即可评测、调参：
 
 ```bash
-.venv/bin/python support_rag.py --config data/support/rag.example.json \
-  --collection policy --date 2026-12-28 '保价包裹破损要提供什么材料'
-.venv/bin/python support_rag.py --config data/support/rag.example.json
+.venv/bin/python -m rag_tool --collection policy --date 2026-12-28 '保价包裹破损要提供什么材料'
+.venv/bin/python -m rag_tool
 ```
 
-第一条显示候选排名和初始窗口；第二条在固定日期的检索标注集上输出 Recall@K、首位排序指标和无命中拒答数。可调每类 Token `size`、`recall_k`、`min_score`、`lexical_weight` 和 `rrf_k`。联调用例 `test_support_cursor.py` 复制 CLI 实际读取的两份 Markdown 和发布元数据到临时目录，覆盖首次读取、按需续读及未加载的尾段，不维护一套测试专用正文。帮助和政策正文为本地测试资料；主题参考公开的 [USPS 包裹拦截帮助](https://www.usps.com/manage/package-intercept.htm)、[USPS 理赔帮助](https://www.usps.com/help/claims.htm) 和[国内邮件理赔手册](https://pe.usps.com/text/dmm300/609.htm)，不代表承运商政策。
+第一条显示候选排名和初始窗口；第二条在固定日期的检索标注集上输出 Recall@K、首位排序指标和无命中拒答数。独立检索命令也可用 `--config` 覆盖默认设置。联调用例 `tests/test_support_cursor.py` 复制 CLI 实际读取的两份 Markdown 和发布元数据到临时目录，覆盖首次读取、按需续读及未加载的尾段，不维护一套测试专用正文。帮助和政策正文为本地测试资料；主题参考公开的 [USPS 包裹拦截帮助](https://www.usps.com/manage/package-intercept.htm)、[USPS 理赔帮助](https://www.usps.com/help/claims.htm) 和[国内邮件理赔手册](https://pe.usps.com/text/dmm300/609.htm)，不代表承运商政策。
 
 ## 工具回执校验
 
@@ -136,11 +137,11 @@ SDK 用本机代理的客户端 key（可设 `BASE_AGENT_PROXY_KEY`）。在线�
 BASE_AGENT_LIVE_EVAL=0 .venv/bin/python -m unittest -v
 ```
 
-离线套件包含原有 `golden.jsonl` 的 30 个用例，并覆盖 60 个月、品类可比性、模型返回的条件校验、本地词典、活动工具编排、故障注入和本机模拟 Messages 服务。离线通过不等于测量了真实模型的意图准确率。联网复验仅在测试中固定日期，以匹配黄金集的相对月份预期。显式启用时才会使用上游额度：
+离线套件包含原有 `tests/golden.jsonl` 的 30 个用例，并覆盖 60 个月、品类可比性、模型返回的条件校验、本地词典、活动工具编排、故障注入和本机模拟 Messages 服务。离线通过不等于测量了真实模型的意图准确率。联网复验仅在测试中固定日期，以匹配黄金集的相对月份预期。显式启用时才会使用上游额度：
 
 ```bash
 BASE_AGENT_MODEL='代理返回的完整模型 ID' BASE_AGENT_LIVE_EVAL=1 \
-  .venv/bin/python -m unittest -v test_agent.GoldenTests.test_live_model_on_same_questions
+  .venv/bin/python -m unittest -v tests.test_agent.GoldenTests.test_live_model_on_same_questions
 ```
 
-同样设置后，也可单独运行 `test_agent.CampaignDeliveryTests.test_live_consecutive_questions_preserve_channel_scope`，复验先问秋奶外卖、再问秋奶期间晨光销售时不沿用外卖渠道。
+同样设置后，也可单独运行 `tests.test_agent.CampaignDeliveryTests.test_live_consecutive_questions_preserve_channel_scope`，复验先问秋奶外卖、再问秋奶期间晨光销售时不沿用外卖渠道。

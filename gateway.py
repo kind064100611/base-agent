@@ -16,13 +16,13 @@ from agent_tools import ReportDraft, ReportReview, RequestTools, report_payload
 from data import BusinessData
 from react_agent import MeteredReview, reported_usage, run_react
 from session import SessionStore
-from support_rag import SupportKnowledge
+from rag_tool.knowledge import SupportKnowledge
 
 PROXY_URL = "http://127.0.0.1:8082"
 MAX_ROUNDS = 16
 MAX_EXECUTION_SECONDS = 120
 MAX_MODEL_TOKENS = 640_000
-TOOL_SCHEMA = 16
+TOOL_SCHEMA = 17
 
 INTENT_PROMPT = """当前年月：{current_month}。
 {routing}

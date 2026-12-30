@@ -14,8 +14,9 @@ from campaign import CampaignPlan
 from data import BusinessData
 from gateway import MAX_MODEL_TOKENS, Gateway
 from query_scope import is_month
+from rag_tool.knowledge import SupportKnowledge
 from session import DEFAULT_SESSION_DB, SessionStore
-from support_rag import SupportKnowledge
+from waybills import read_waybills
 
 DEFAULT_MODEL = "anthropic/openai/gpt-6.2-sol"
 DEFAULT_CUSTOMER = "customer-alice"  # Local fixture identity, not OS authentication.
@@ -189,7 +190,7 @@ def main() -> None:
         parser.error("--max-model-tokens 必须是正整数。")
     online = bool(args.model and not args.offline)
     if not online and (args.rag_config or args.customer):
-        parser.error("客服问答需要配置在线模型；离线检索请运行 support_rag.py。")
+        parser.error("客服问答需要配置在线模型；离线检索请运行 python -m rag_tool。")
     try:
         data = BusinessData()
     except (OSError, ValueError, csv.Error, sqlite3.Error) as exc:
@@ -200,9 +201,10 @@ def main() -> None:
             customer = DEFAULT_CUSTOMER if args.customer is None else args.customer
             try:
                 support = SupportKnowledge(args.rag_config)
+                waybills = read_waybills(support.root)
             except (OSError, ValueError) as exc:
-                parser.exit(1, f"[error]\n无法加载客服知识资料：{exc}\n")
-            if customer and not any(item.owner == customer for item in support.waybills.values()):
+                parser.exit(1, f"[error]\n无法加载客服资料：{exc}\n")
+            if customer and not any(item.owner == customer for item in waybills.values()):
                 parser.error("客服数据中没有当前配置的客户身份。")
             model = Gateway(args.model, catalog=data.intent_catalog(), support=support, customer=customer or None)
         if getattr(model, "sessions", False) is None:

@@ -13,8 +13,8 @@ from agent import Agent, ModelBudgetExceeded
 from agent_tools import BUSINESS_RULE, CASE_CHECK, FINISH, PLAN, ROUTE, SUPPORT_SEARCH, WAYBILL, RequestTools
 from data import BusinessData
 from gateway import Gateway
-from support_rag import ROOT, SupportKnowledge
-from test_agent import finish, tool_message
+from rag_tool.knowledge import ROOT, SupportKnowledge
+from tests.test_agent import finish, tool_message
 
 
 READ = "read_section_chunks"

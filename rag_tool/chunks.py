@@ -446,23 +446,24 @@ def _hard_parts(text: str, size: int, offsets: Offsets, fits: Callable[[str], bo
         text = text[end:]
 
 
-def semantic_chunks(text: str, size: int, offsets: Offsets) -> Iterator[str]:
-    """Yield complete semantic units, falling back to smaller nonoverlapping source slices."""
-    if size <= 0:
-        raise ValueError("切片 Token 上限必须为正数。")
+def semantic_chunks(text: str, size: int, offsets: Offsets, *, overlap: int) -> Iterator[str]:
+    """Keep semantic units whole; only continuations of oversized units may overlap."""
+    if not 0 <= overlap < size:
+        raise ValueError("正文切片 Token 上限必须大于非负 overlap。")
 
     title = ""
     for kind, parts in _semantic_blocks(text):
         if kind == "title":
             title += parts[0]
             continue
-        yield from _split_semantic_block(kind, title, parts, size, offsets)
+        yield from _split_semantic_block(kind, title, parts, size, overlap, offsets)
         title = ""
     if title:
-        yield from _split_semantic_block("paragraph", "", [title], size, offsets)
+        yield from _split_semantic_block("paragraph", "", [title], size, overlap, offsets)
 
 
-def _split_semantic_block(kind: str, title: str, parts: list[str], size: int, offsets: Offsets) -> Iterator[str]:
+def _split_semantic_block(kind: str, title: str, parts: list[str], size: int, overlap: int,
+                          offsets: Offsets) -> Iterator[str]:
     def clean(value):
         return value.strip() if kind == "paragraph" else value.strip("\r\n")
 
@@ -486,14 +487,20 @@ def _split_semantic_block(kind: str, title: str, parts: list[str], size: int, of
             # Keep a multi-line list item or header intact unless it is itself too large.
             smaller = _sentences(part) if kind == "paragraph" else part.splitlines(keepends=True)
             for piece in smaller:
-                yield from _hard_parts(piece, size, offsets, fits)
+                if fits(piece):
+                    yield piece
+                else:
+                    room = size - overlap
+                    yield from _hard_parts(piece, room, offsets, lambda part: len(offsets(clean(part))) <= room)
 
     buffered = ""
     for piece in pieces():
         if buffered and not fits(buffered + piece):
             if buffered.strip():
                 yield clean(buffered)
-            buffered = ""
+            # Keep as much of the previous tail as fits without breaking the next semantic piece.
+            tail = offsets(buffered)[-overlap:] if overlap else ()
+            buffered = next((buffered[start:] for start, _ in tail if fits(buffered[start:] + piece)), "")
         buffered += piece
     if buffered.strip():
         yield clean(buffered)

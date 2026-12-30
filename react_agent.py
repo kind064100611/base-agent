@@ -20,7 +20,7 @@ from agent import IntentError, ModelBudgetExceeded, ModelError, Reply, ToolTrace
 from agent_tools import (FINISH, MY_WAYBILLS, PLAN, WAYBILL, WINDOW, ReportDraft, ReportReview,
                          RequestTools, ToolState, requests_sales)
 from data import SourceCapabilityError
-from rag_models import RAGSetupError
+from rag_tool.models import RAGSetupError
 from session import render_trace
 import tool_results as receipts
 

@@ -1,5 +1,4 @@
 """Local customer-support retrieval. No network, real tracking, or payout operations."""
-import argparse
 import csv
 from dataclasses import dataclass
 from datetime import date
@@ -14,12 +13,13 @@ import unicodedata
 
 import apsw
 import sqlite_vec
-from pydantic import BaseModel, ConfigDict, Field, StrictBool, StringConstraints
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
-from rag_models import MODELS, NeuralSearch
-from support_chunks import Offsets, Section, parse_sections, section_paths, semantic_chunks
+from .chunks import Offsets, Section, parse_sections, section_paths, semantic_chunks
+from .models import MODELS, NeuralSearch
 
-ROOT = Path(__file__).resolve().parent / "data" / "support"
+ROOT = Path(__file__).resolve().parents[1] / "data" / "support"
+DEFAULT_CONFIG_PATH = Path(__file__).with_name("config.json")
 DEFAULT_TENANT = "logistics"
 Collection = Literal["policy", "help"]
 COLLECTIONS: tuple[Collection, ...] = ("policy", "help")
@@ -27,7 +27,6 @@ MAX_SEARCH_QUERIES = 3
 MAX_SEARCH_QUERY_LENGTH = 240
 INITIAL_WINDOW = 3
 MAX_SECTION_READ = 3
-DEFAULT_CHUNK_SIZE = 480
 # Chinese runs are indexed as overlapping bigrams; Latin words and codes stay intact.
 RUNS = re.compile(r"[\u3400-\u9fff]+|[a-z0-9]+")
 
@@ -38,16 +37,37 @@ class Config(BaseModel):
 
 class ChunkConfig(Config):
     # Leave room for special tokens in the 512-token embedding model.
-    size: Annotated[int, Field(ge=30, le=500)]
+    chunk_size: Annotated[int, Field(strict=True, ge=30, le=500)]
+    overlap: Annotated[int, Field(strict=True, ge=0)]
+
+    @model_validator(mode="after")
+    def validate_overlap(self):
+        if self.overlap >= self.chunk_size - self.chunk_size // 3:
+            raise ValueError("overlap 必须小于为标题预留空间后的正文切片上限。")
+        return self
 
 
 class RAGConfig(Config):
-    policy: ChunkConfig = ChunkConfig(size=DEFAULT_CHUNK_SIZE)
-    help: ChunkConfig = ChunkConfig(size=DEFAULT_CHUNK_SIZE)
-    recall_k: Annotated[int, Field(ge=1, le=60)] = 16
-    min_score: Annotated[float, Field(ge=0, le=1)] = 0.45
-    lexical_weight: Annotated[float, Field(gt=0, lt=1)] = 0.5
-    rrf_k: Annotated[int, Field(ge=1, le=120)] = 30
+    policy: ChunkConfig
+    help: ChunkConfig
+    recall_k: Annotated[int, Field(ge=1, le=60)]
+    min_score: Annotated[float, Field(ge=0, le=1)]
+    lexical_weight: Annotated[float, Field(gt=0, lt=1)]
+    rrf_k: Annotated[int, Field(ge=1, le=120)]
+
+
+def load_config(config_path: Path | None = None) -> RAGConfig:
+    defaults = RAGConfig.model_validate_json(DEFAULT_CONFIG_PATH.read_bytes())
+    if config_path is None:
+        return defaults
+    overrides = json.loads(config_path.read_bytes())
+    if not isinstance(overrides, dict):
+        raise ValueError("RAG 配置必须是 JSON 对象。")
+    values = defaults.model_dump()
+    for collection in COLLECTIONS:
+        if isinstance(overrides.get(collection), dict):
+            overrides[collection] = values[collection] | overrides[collection]
+    return RAGConfig.model_validate(values | overrides)
 
 
 class Document(Config):
@@ -67,29 +87,6 @@ class Document(Config):
     source: str = ""
     mime_type: str = "application/json"
     document_hash: str = ""
-
-
-ProofRef = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
-
-
-class Waybill(Config):
-    id: Annotated[str, Field(pattern=r"^WB-[0-9]{4}$")]
-    owner: Annotated[str, Field(pattern=r"^customer-[a-z]+$")]
-    status: str
-    scanned_at: str
-    declared_value: bool | None = None
-    stage: Literal["pending_dispatch", "in_transit", "delivered", "lost", "returned", "unknown"] = "unknown"
-    delivered_on: date | None = None
-    recipient_confirmed: StrictBool | None = None
-    incident: Literal["damage", "loss"] | None = None
-    incident_on: date | None = None
-    value_cents: Annotated[int, Field(gt=0)] | None = None
-    value_proof: ProofRef | None = None
-    damage_proof: ProofRef | None = None
-    opening_video: ProofRef | None = None
-    delivery_proof: ProofRef | None = None
-    loss_proof: ProofRef | None = None
-    sender_approval: ProofRef | None = None
 
 
 @dataclass(frozen=True)
@@ -192,10 +189,10 @@ def chunks(doc: Document, config: ChunkConfig, offsets: Offsets):
         # Keep the full heading path in metadata. Search text reserves room for body tokens.
         heading = " ".join((*reversed(path), *doc.aliases))
         heading_tokens = offsets(heading)
-        limit = config.size // 3
+        limit = config.chunk_size // 3
         indexed_title = heading[:heading_tokens[limit - 1][1]] if len(heading_tokens) > limit else heading
-        body_size = config.size - len(offsets(indexed_title))
-        for index, text in enumerate(semantic_chunks(section.body, body_size, offsets)):
+        body_size = config.chunk_size - len(offsets(indexed_title + "\n"))
+        for index, text in enumerate(semantic_chunks(section.body, body_size, offsets, overlap=config.overlap)):
             checksum = sha256(text.encode()).hexdigest()
             yield Chunk(f"{parent_id}:{index}:{checksum}", doc, parent_id, index, path, text, checksum, indexed_title)
 
@@ -204,8 +201,7 @@ class SupportKnowledge:
     def __init__(self, config_path: Path | None = None, root: Path = ROOT, *, models: NeuralSearch | None = None,
                  tenant_id: str = DEFAULT_TENANT):
         self.tenant_id, self.root = tenant_id, root
-        self.config = (RAGConfig.model_validate_json(config_path.read_text(encoding="utf-8"))
-                       if config_path else RAGConfig())
+        self.config = load_config(config_path)
         publication = (root / "publication.csv").read_bytes()
         self._publication_hash = sha256(publication).digest()
         published = read_publication(publication)
@@ -231,21 +227,12 @@ class SupportKnowledge:
                 if prior is not None and (prior.valid_to is None or prior.valid_to >= doc.valid_from):
                     raise ValueError(f"{doc.topic} 有重叠的生效版本。")
                 previous[doc.topic] = doc
-        self.waybills = self.read_waybills()
         self.documents = docs
         self.chunks: dict[str, Chunk] = {}
         self._lock = Lock()
         self._models = models
         self._row_ids: list[str] = []
         self.db = apsw.Connection(":memory:")
-
-    def read_waybills(self) -> dict[str, Waybill]:
-        rows = json.loads((self.root / "waybills.json").read_text(encoding="utf-8"))
-        waybills = [Waybill.model_validate(row) for row in rows]
-        by_id = {item.id: item for item in waybills}
-        if len(by_id) != len(waybills):
-            raise ValueError("运单号重复。")
-        return by_id
 
     def _validate_corpus(self, collection: Collection) -> None:
         try:
@@ -481,18 +468,3 @@ def evaluate(kb: SupportKnowledge) -> dict:
     return {"answerable": len(recall), "no_hit": len(rejected), "recall_at_k": sum(recall) / len(recall),
             "hybrid_mrr_at_top_k": sum(before) / len(before), "reranked_mrr_at_top_k": sum(after) / len(after),
             "no_hit_rejected": sum(rejected)}
-
-
-if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="本地客服 RAG 检索与评测")
-    parser.add_argument("--config", type=Path)
-    parser.add_argument("--collection", choices=("policy", "help"), default="help")
-    parser.add_argument("--date", type=date.fromisoformat, default=date.today())
-    parser.add_argument("query", nargs="?", help="不传查询时运行标注集评测")
-    args = parser.parse_args()
-    kb = SupportKnowledge(args.config)
-    try:
-        print(json.dumps(kb.search(args.collection, args.query, args.date) if args.query else evaluate(kb),
-                         ensure_ascii=False, indent=2))
-    finally:
-        kb.db.close()

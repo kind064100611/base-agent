@@ -70,7 +70,7 @@ RETRIEVAL = obj(collection={"enum": ["help", "policy"]}, as_of=DATE, topic=nulla
                 candidates=array(obj(**RETRIEVAL_FIELDS)), matches=array(obj(**RETRIEVAL_FIELDS, rank=RANK, text=NONEMPTY)),
                 section_pages={**array(SECTION_PAGE), "maxItems": 1},
                 config=obj(recall_k=RANK, top_k=RANK, min_score={"type": "number"},
-                           chunk=obj(size=RANK),
+                           chunk=obj(chunk_size=RANK, overlap=CHUNK_INDEX),
                            lexical_weight={"type": "number"}, rrf_k=RANK,
                            embedding_model=NONEMPTY, reranker_model=NONEMPTY))
 REPORT = obj(status=STATUS, facts=array(TEXT), notes=array(TEXT), source=TEXT,

@@ -5,7 +5,7 @@ from datetime import date
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from support_rag import INITIAL_WINDOW, MAX_SEARCH_QUERY_LENGTH, SupportKnowledge
+from rag_tool.knowledge import INITIAL_WINDOW, MAX_SEARCH_QUERY_LENGTH, SupportKnowledge
 
 
 PUBLICATION_FIELDS = ("collection", "heading", "id", "topic", "version", "effective_at", "expires_at", "tenant_id", "acl")
@@ -57,13 +57,29 @@ class SupportBatchTests(unittest.TestCase):
     def knowledge(self, docs, scores, **config):
         root = Path(self.enterContext(TemporaryDirectory()))
         write_corpus(root, docs)
-        (root / "waybills.json").write_text("[]", encoding="utf-8")
         path = root / "config.json"
         path.write_text(json.dumps(config), encoding="utf-8")
         models = BatchSearchModels(scores)
         kb = SupportKnowledge(path, root=root, models=models)
         self.addCleanup(kb.db.close)
         return kb, models
+
+    def test_json_chunk_settings_control_indexed_text_and_receipts(self):
+        text = "".join(chr(0x4E00 + index) for index in range(90))
+        kb, models = self.knowledge([self.document("manual", text, section="Needle")],
+                                    {"Needle": {"Needle": 0.9}}, help={"chunk_size": 36, "overlap": 4})
+        result = kb.search("help", "Needle", self.TODAY)
+        self.assertEqual(result["config"]["chunk"], {"chunk_size": 36, "overlap": 4})
+        parts = list(kb.chunks.values())
+        self.assertGreater(len(parts), 1)
+        self.assertEqual(parts[1].text[:4], parts[0].text[-4:])
+        self.assertEqual(parts[0].text + "".join(part.text[4:] for part in parts[1:]), text)
+        self.assertTrue(all(len(models.offsets(kb.passage(part.id))) <= 36 for part in parts))
+
+    def test_invalid_json_chunk_settings_are_rejected(self):
+        for settings in ({"overlap": -1}, {"chunk_size": 30, "overlap": 20}, {"chunk_size": 512}, {"size": 75}):
+            with self.subTest(settings=settings), self.assertRaises(ValueError):
+                self.knowledge([self.document("manual", "A valid source.")], {}, help=settings)
 
     def test_best_child_across_queries_anchors_only_one_bounded_section(self):
         original = "needle opening.\n\n" + "Additional context for the complete original text. " * 35 + "\n\nspear ending."

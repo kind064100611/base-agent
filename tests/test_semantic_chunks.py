@@ -2,7 +2,7 @@
 import re
 import unittest
 
-from support_chunks import parse_sections, semantic_chunks
+from rag_tool.chunks import parse_sections, semantic_chunks
 
 
 def char_offsets(text):
@@ -11,7 +11,7 @@ def char_offsets(text):
 
 class SemanticChunkTests(unittest.TestCase):
     def assert_chunks(self, text, expected, size=200):
-        parts = list(semantic_chunks(text, size, char_offsets))
+        parts = list(semantic_chunks(text, size, char_offsets, overlap=0))
         self.assertEqual(parts, expected)
         cursor = 0
         for part in parts:
@@ -59,7 +59,7 @@ class SemanticChunkTests(unittest.TestCase):
                 return [(0, 1), (1, 2), (2, 5)]
             return char_offsets(text)
 
-        self.assertEqual(list(semantic_chunks("abcde", 2, offsets)), ["a", "bc", "de"])
+        self.assertEqual(list(semantic_chunks("abcde", 2, offsets, overlap=0)), ["a", "bc", "de"])
 
     def test_over_budget_lists_keep_logical_items_and_indentation(self):
         part1 = "1. Alpha\n   continues"
@@ -85,10 +85,17 @@ class SemanticChunkTests(unittest.TestCase):
     def test_repeated_units_keep_both_source_occurrences(self):
         self.assert_chunks("Repeated paragraph.\n\nRepeated paragraph.", ["Repeated paragraph."] * 2)
 
+    def test_overlap_only_carries_source_text_within_an_oversized_block(self):
+        text = "Start.\n\nabcdefghijklmnop\n\nEnd."
+        self.assertEqual(list(semantic_chunks(text, 7, char_offsets, overlap=2)),
+                         ["Start.", "abcde", "defghij", "ijklmno", "nop", "End."])
+        self.assertEqual(list(semantic_chunks(text, 7, char_offsets, overlap=0)),
+                         ["Start.", "abcdefg", "hijklmn", "op", "End."])
+
     def test_blank_input_and_nonpositive_budget(self):
         self.assert_chunks(" \t\n\n", [])
         with self.assertRaises(ValueError):
-            list(semantic_chunks("paragraph", 0, char_offsets))
+            list(semantic_chunks("paragraph", 0, char_offsets, overlap=0))
 
 
 if __name__ == "__main__":

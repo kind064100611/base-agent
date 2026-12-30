@@ -6,11 +6,11 @@ import numpy as np
 import onnxruntime as ort
 from tokenizers import Tokenizer
 
-from support_chunks import token_chunks
+from .chunks import token_chunks
 
 
 MODEL_TOKEN_LIMIT = 512
-MODEL_ROOT = Path(__file__).resolve().parent / ".business-state" / "rag-models"
+MODEL_ROOT = Path(__file__).resolve().parents[1] / ".business-state" / "rag-models"
 MODELS = {
     "embedding": ("Xenova/bge-small-zh-v1.5", "75c43b069aac4d136ba6bc1122f995fedcfd2781"),
     "reranker": ("Xenova/bge-reranker-base", "280bcc27a84e0b898c251e06fddb25171bd9b101"),
@@ -47,7 +47,7 @@ class NeuralSearch:
             directory = root / kind
             paths = tuple(directory / Path(name).name for name in FILES)
             if not all(path.is_file() for path in paths):
-                raise RAGSetupError("客服 RAG 缺少本地向量或重排模型；请先运行 python rag_models.py。")
+                raise RAGSetupError("客服 RAG 缺少本地向量或重排模型；请先运行 python -m rag_tool.models。")
             tokenizer = Tokenizer.from_file(str(paths[0]))
             if kind == "embedding":
                 self.chunk_tokenizer = Tokenizer.from_str(tokenizer.to_str())

@@ -5,9 +5,9 @@ import re
 from tempfile import TemporaryDirectory
 import unittest
 
-from support_chunks import parse_sections
-from support_rag import ChunkConfig, Document, SupportKnowledge, chunks
-from test_support_batch import write_corpus
+from rag_tool.chunks import parse_sections
+from rag_tool.knowledge import ChunkConfig, Document, SupportKnowledge, chunks
+from tests.test_support_batch import write_corpus
 
 
 DOC = {"id": "sections", "topic": "example", "collection": "help", "title": "Manual",
@@ -32,7 +32,7 @@ class SupportSectionTests(unittest.TestCase):
     def file_chunks(self, suffix, text):
         _, sections = parse_sections(text, suffix)
         doc = Document.model_validate({**DOC, "sections": sections})
-        return list(chunks(doc, ChunkConfig(size=300), LocalSearchStub.offsets))
+        return list(chunks(doc, ChunkConfig(chunk_size=300, overlap=0), LocalSearchStub.offsets))
 
     def assert_distinct_parents(self, parts, expected_path):
         self.assertEqual([part.metadata()["title_path"] for part in parts], [expected_path] * len(parts))
@@ -150,7 +150,7 @@ class SupportSectionTests(unittest.TestCase):
         separate = {**repeated, "parents": ["Other"], "body": "Other branch."}
         original = Document.model_validate({**DOC, "sections": [repeated, repeated]})
         updated = Document.model_validate({**DOC, "sections": [separate, repeated, repeated]})
-        config = ChunkConfig(size=300)
+        config = ChunkConfig(chunk_size=300, overlap=0)
         original_parts = list(chunks(original, config, LocalSearchStub.offsets))
         self.assert_distinct_parents(original_parts, ["Manual", "Branch", "Step"])
         self.assertEqual([part.id for part in original_parts],
@@ -159,7 +159,7 @@ class SupportSectionTests(unittest.TestCase):
     def test_untitled_inline_parent_id_differs_from_literal_display_label(self):
         sections = [{"parents": [title], "heading": "Step", "body": "Same text."} for title in ("", "未命名")]
         doc = Document.model_validate({**DOC, "sections": sections})
-        parts = list(chunks(doc, ChunkConfig(size=300), LocalSearchStub.offsets))
+        parts = list(chunks(doc, ChunkConfig(chunk_size=300, overlap=0), LocalSearchStub.offsets))
         self.assert_distinct_parents(parts, ["Manual", "未命名", "Step"])
 
     def test_search_and_cursor_stay_in_the_original_same_named_section(self):

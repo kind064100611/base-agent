@@ -24,11 +24,11 @@ from campaign import CampaignPlan
 from data import DAILY_COLUMNS, DEFAULT_DATA, BusinessData, SourceCapabilityError
 from gateway import MAX_ROUNDS, Gateway
 from main import command, main, session_command
+from rag_tool.chunks import parse_sections
+from rag_tool.knowledge import ROOT as SUPPORT_ROOT, SupportKnowledge, chunks
+from rag_tool.models import MODEL_TOKEN_LIMIT, NeuralSearch
 from react_agent import MeteredReview
 from session import SessionStore
-from support_chunks import parse_sections
-from rag_models import MODEL_TOKEN_LIMIT, NeuralSearch
-from support_rag import ROOT as SUPPORT_ROOT, SupportKnowledge, chunks
 from tokenizers import Tokenizer, models, pre_tokenizers
 from tool_results import ToolResultError
 
@@ -1057,7 +1057,7 @@ class SupportRAGTests(unittest.TestCase):
     def test_config_changes_chunk_sizes_and_number_of_results(self):
         directory = Path(self.enterContext(TemporaryDirectory()))
         config = directory / "rag.json"
-        config.write_text('{"help":{"size":75},"recall_k":2}', encoding="utf-8")
+        config.write_text('{"help":{"chunk_size":75},"recall_k":2}', encoding="utf-8")
         models = FixtureNeuralSearch()
         kb = SupportKnowledge(config, models=models)
         self.addCleanup(kb.db.close)
@@ -2762,7 +2762,7 @@ RECOVERY_CHILD = r'''
 import json, os, signal, sys
 from datetime import date
 from pathlib import Path
-from test_agent import FixtureGateway, Mock, WINDOW, PRODUCTS, SALES, FINISH, PLAN, finish, plan_call, text_message, tool_message
+from tests.test_agent import FixtureGateway, Mock, WINDOW, PRODUCTS, SALES, FINISH, PLAN, finish, plan_call, text_message, tool_message
 from data import BusinessData
 import gateway as gateway_module
 import react_agent
@@ -2904,7 +2904,7 @@ class DurableSessionTests(unittest.TestCase):
 
     def child(self, path, phase):
         return subprocess.run([sys.executable, "-c", RECOVERY_CHILD, str(path), phase],
-                              cwd=Path(__file__).resolve().parent, capture_output=True, text=True, timeout=15)
+                              cwd=Path(__file__).resolve().parents[1], capture_output=True, text=True, timeout=15)
 
     def test_resume_needs_no_id_and_selects_the_newest_saved_conversation(self):
         data = BusinessData()
