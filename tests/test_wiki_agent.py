@@ -15,13 +15,15 @@ from gateway import Gateway
 from main import session_command
 from rag_tool.knowledge import SupportKnowledge
 from session import SessionStore
-from tests.test_agent import FixtureNeuralSearch, finish, tool_message
+from tests.test_agent import FixtureNeuralSearch, finish, latest_receipt, text_message, tool_message
 from wiki_tool import PolicyWiki
 
 
 TODAY = date(2026, 12, 30)
 OLD = "2026-05-19"
-AUDIT = tool_message(("review_report", {"approved": True, "scope_matches": True, "issue": ""}))
+AUDIT = tool_message(("review_report", {"approved": True, "scope_matches": True, "answer_complete": True, "issue": ""}))
+CASE_AUDIT = tool_message(("review_report", {"approved": True, "scope_matches": True, "answer_complete": True,
+                                             "policy_coverage_complete": True, "issue": ""}))
 INFO_PLAN = tool_message((PLAN, {"steps": [
     {"tools": [WIKI_INDEX], "action": "查看指定日期的政策目录。"},
     {"tools": [WIKI_LOOKUP], "action": "读取适用词条的完整条款。"},
@@ -46,6 +48,18 @@ class WikiAgentTests(unittest.TestCase):
         return [{tool["name"] for tool in call.kwargs["tools"]} for call in self.send.call_args_list]
 
     def case_script(self, number="WB-1003", wiki_id="parcel_damage", assessments=None, narrative=None):
+        if assessments is None:
+            assessments = [
+                {"check": "materials", "decision": "met", "reason": "货值及破损凭证均登记；当日条款不强制开箱录像。"},
+                {"check": "declared_value", "decision": "met", "reason": "保价状态已核验，不能直接承诺全额赔偿。"},
+            ]
+        quotes = {
+            "materials": "提交外包装及破损照片和价值凭证；开箱录像有则提供，并非必填。",
+            "declared_value": "已保价也不能直接按保价金额承诺全额赔偿",
+            "signed_dispute": "扫描已签收但收件人未确认、无确认记录或明确反馈未收到时，作为签收争议核查。",
+            "recipient_confirmation": "签收扫描与收件人确认收货是两类记录，不能用扫描代替收件确认。",
+            "delivery_proof": "先核对本票的收件确认和投递凭证，确认是否有本人接收、获授权代收或站点交付的依据",
+        }
         return [
             tool_message((ROUTE, {"intent": "support_case", "waybill_number": number})),
             tool_message((PLAN, {"steps": [
@@ -57,10 +71,9 @@ class WikiAgentTests(unittest.TestCase):
             tool_message((WAYBILL, {"number": number})),
             tool_message((WIKI_INDEX, {})),
             tool_message((WIKI_LOOKUP, {"wiki_id": wiki_id})),
-            tool_message((CASE_CHECK, {"waybill_evidence": "e1", "policy_evidence_ids": ["e3"], "assessments": assessments or [
-                {"check": "materials", "decision": "met", "reason": "货值及破损凭证均登记；当日条款不强制开箱录像。"},
-                {"check": "declared_value", "decision": "met", "reason": "保价状态已核验，不能直接承诺全额赔偿。"},
-            ]})),
+            tool_message((CASE_CHECK, {"waybill_evidence": "e1", "policy_evidence_ids": ["e3"], "assessments": assessments,
+                                      "conditions": [{"check": row["check"], "policy_evidence_id": "e3",
+                                                      "quote": quotes[row["check"]]} for row in assessments]})),
             finish("e1", "e3", "e4", narrative=narrative or {
                 "finding": "已核对破损和货值凭证。", "conclusion_boundary": "未提交工单、赔付或执行变更。",
             }),
@@ -72,7 +85,7 @@ class WikiAgentTests(unittest.TestCase):
         gateway.sessions = SessionStore(temp / "wiki.sqlite3")
         gateway.session_id = "pilot"
         self.addCleanup(gateway.sessions.close)
-        self.send.side_effect = [*self.case_script(), AUDIT]
+        self.send.side_effect = [*self.case_script(), CASE_AUDIT]
         with patch.object(self.kb, "search_many", wraps=self.kb.search_many) as rag:
             agent = Agent(gateway, self.data)
             reply = agent.ask("请按现行条款核查 WB-1003 的包装破损理赔。")
@@ -82,7 +95,7 @@ class WikiAgentTests(unittest.TestCase):
         self.assertIn("未提交工单、赔付或执行变更", reply.text)
         self.assertNotIn("三十元", reply.text)
         offered = self.offered()
-        self.assertEqual(offered[:3], [{ROUTE}, {PLAN}, {PLAN, WAYBILL}])
+        self.assertEqual(offered[:3], [{ROUTE}, {PLAN}, {PLAN, WAYBILL, WIKI_INDEX}])
         self.assertIn(WIKI_INDEX, offered[3])
         self.assertNotIn(WIKI_LOOKUP, offered[3])
         self.assertIn(WIKI_LOOKUP, offered[4])
@@ -94,6 +107,11 @@ class WikiAgentTests(unittest.TestCase):
         audit = json.loads(self.send.call_args.kwargs["messages"][0]["content"])["evidence"]
         self.assertEqual(audit["e3"]["wiki_policy"], page)
         self.assertEqual(audit["e4"]["case_check"]["policy_evidence_ids"], ["e3"])
+        conditions = audit["e4"]["case_check"]["conditions"]
+        self.assertEqual([row["check"] for row in conditions], ["materials", "declared_value"])
+        for condition in conditions:
+            self.assertEqual(condition["policy_evidence_id"], "e3")
+            self.assertIn(condition["quote"], page["text"])
         trace = session_command(agent, gateway, "/trace")
         self.assertIn("lookup_wiki", trace.text)
         self.assertIn("parcel_damage.v2.md", trace.text)
@@ -112,13 +130,13 @@ class WikiAgentTests(unittest.TestCase):
         boundary = "目前不能据此认定违规、遗失或应赔。"
         self.send.side_effect = [*self.case_script("WB-1005", "signed_dispute", assessments, narrative={
             "finding": finding, "evidence_gap": merged, "conclusion_boundary": boundary,
-        }), AUDIT]
+        }), CASE_AUDIT]
         agent = Agent(self.gateway(), self.data)
         agent.on_model_plan = Mock()
         with patch.object(self.kb, "search_many", wraps=self.kb.search_many) as rag:
             result = agent.ask("我的快递WB-1005显示签收了, 但是我没看到货。")
         rag.assert_not_called()
-        self.assertEqual(self.offered()[:3], [{ROUTE}, {PLAN}, {PLAN, WAYBILL}])
+        self.assertEqual(self.offered()[:3], [{ROUTE}, {PLAN}, {PLAN, WAYBILL, WIKI_INDEX}])
         agent.on_model_plan.assert_called_once()
         self.assertEqual(result.status, "partial", result.text)
         self.assertEqual(result.text.count("待核实："), 1)
@@ -147,11 +165,11 @@ class WikiAgentTests(unittest.TestCase):
 
     def test_checked_case_report_requires_model_to_summarize_missing_evidence(self):
         steps = self.case_script("WB-1005", "signed_dispute", [
-            {"check": "receipt", "decision": "missing", "reason": "尚不能确认本人收到。"},
-            {"check": "proof", "decision": "missing", "reason": "缺少投递凭证。"},
+            {"check": "recipient_confirmation", "decision": "missing", "reason": "尚不能确认本人收到。"},
+            {"check": "delivery_proof", "decision": "missing", "reason": "缺少投递凭证。"},
         ], narrative={"finding": "有签收扫描。", "evidence_gap": "尚不能确认本人收到，且缺少投递凭证。"})
         self.send.side_effect = [*steps[:-1], finish("e1", "e3", "e4", narrative={"finding": "有签收扫描。"}),
-                                 steps[-1], AUDIT]
+                                 steps[-1], CASE_AUDIT]
         reply = Agent(self.gateway(), self.data).ask("我的快递 WB-1005 显示签收但没有收到。")
         self.assertEqual(reply.status, "partial", reply.text)
         feedback = json.loads(self.send.call_args_list[7].kwargs["messages"][-1]["content"][0]["content"])
@@ -165,15 +183,18 @@ class WikiAgentTests(unittest.TestCase):
         route, _, lookup, *_ = self.case_script("WB-1005", "signed_dispute")
         self.send.side_effect = [route, tool_message((PLAN, {"steps": [
             {"tools": [WAYBILL], "action": "只核实本票运单事实。"},
-        ]})), lookup, finish("e1", narrative="本票记录缺少投递凭证，未核实适用政策，不判断责任或赔付。"), AUDIT]
+        ]})), lookup, finish("e1", "e2", narrative="本票记录缺少投递凭证，未核实适用政策，不判断责任或赔付。"), AUDIT]
         reply = Agent(gateway, self.data).ask("WB-1005 显示签收但是我没收到。")
         self.assertEqual(reply.status, "partial", reply.text)
         self.assertEqual(reply.text.split("\n\n")[0], "本票记录缺少投递凭证，未核实适用政策，不判断责任或赔付。")
+        evidence = json.loads(self.send.call_args.kwargs["messages"][0]["content"])["evidence"]
+        self.assertEqual(evidence["e1"]["knowledge_gap"], {"kind": "policy", "as_of": str(TODAY), "reason": "backend_unavailable"})
+        self.assertEqual(evidence["e2"]["waybill_number"], "WB-1005")
         self.assertTrue(all({WIKI_INDEX, WIKI_LOOKUP, CASE_CHECK}.isdisjoint(names) for names in self.offered()))
 
     def test_public_comparison_reads_both_versions_of_the_same_wiki_id(self):
         self.send.side_effect = [
-            tool_message((ROUTE, {"intent": "support_info", "policy_dates": [OLD, TODAY.isoformat()]})),
+            tool_message((ROUTE, {"intent": "support_info", "knowledge_scope": "policy", "policy_dates": [OLD, TODAY.isoformat()]})),
             tool_message((BUSINESS_RULE, {"rule_id": "support_info"})), INFO_PLAN,
             tool_message((WIKI_INDEX, {"target_date": OLD})),
             tool_message((WIKI_LOOKUP, {"wiki_id": "parcel_damage", "target_date": OLD})),
@@ -191,12 +212,12 @@ class WikiAgentTests(unittest.TestCase):
 
     def test_no_covered_page_does_not_fall_back_to_policy_rag(self):
         self.send.side_effect = [
-            tool_message((ROUTE, {"intent": "support_info", "policy_dates": []})),
+            tool_message((ROUTE, {"intent": "support_info", "knowledge_scope": "policy", "policy_dates": []})),
             tool_message((BUSINESS_RULE, {"rule_id": "support_info"})), INFO_PLAN,
             tool_message((WIKI_INDEX, {})),
             tool_message((SUPPORT_SEARCH, {"collection": "policy", "queries": ["国际航空锂电池运输赔付"]})),
             finish("e1", narrative="国际航空锂电池运输政策已核查，可以赔付。"),
-            tool_message(("review_report", {"approved": False, "scope_matches": True, "issue": "目录不能证明赔付。"})),
+            tool_message(("review_report", {"approved": False, "scope_matches": True, "answer_complete": False, "issue": "目录不能证明赔付。"})),
             finish("e1", narrative="未取得适用的政策 Wiki 词条，无法判断赔付。"), AUDIT,
         ]
         with patch.object(self.kb, "search_many", wraps=self.kb.search_many) as rag:
@@ -208,7 +229,7 @@ class WikiAgentTests(unittest.TestCase):
 
     def test_policy_wiki_keeps_help_retrieval(self):
         self.send.side_effect = [
-            tool_message((ROUTE, {"intent": "support_info", "policy_dates": []})),
+            tool_message((ROUTE, {"intent": "support_info", "knowledge_scope": "help", "policy_dates": []})),
             tool_message((BUSINESS_RULE, {"rule_id": "support_info"})),
             tool_message((PLAN, {"steps": [{"tools": [SUPPORT_SEARCH], "action": "读取客服操作指引。"}]})),
             tool_message((SUPPORT_SEARCH, {"collection": "help", "queries": ["地址写错改地址"]})),
@@ -221,7 +242,7 @@ class WikiAgentTests(unittest.TestCase):
     def test_link_dependencies_repeated_pages_and_navigation_cap(self):
         tools = RequestTools("查询政策", TODAY.year, self.data, Mock(), today=TODAY,
                              support=self.kb, policy_wiki=self.wiki)
-        tools.invoke(ROUTE, {"intent": "support_info", "policy_dates": [OLD, TODAY.isoformat()]})
+        tools.invoke(ROUTE, {"intent": "support_info", "knowledge_scope": "policy", "policy_dates": [OLD, TODAY.isoformat()]})
         tools.invoke(BUSINESS_RULE, {"rule_id": "support_info"})
         tools.invoke(PLAN, {"steps": [{"tools": [WIKI_INDEX], "action": "查看政策。"}]})
         tools.invoke(WIKI_INDEX, {"target_date": OLD})
@@ -249,9 +270,9 @@ class WikiAgentTests(unittest.TestCase):
 
         def change_then_approve(**kwargs):
             original.write_text(original.read_text(encoding="utf-8") + "\n修改来源。\n", encoding="utf-8")
-            return AUDIT
+            return CASE_AUDIT
 
-        script = iter(self.case_script())
+        script = iter([*self.case_script(), text_message("未能重新核实政策。"), text_message("未能重新核实政策。")])
 
         def respond(**kwargs):
             return change_then_approve(**kwargs) if kwargs["tools"][0]["name"] == "review_report" else next(script)
@@ -259,6 +280,10 @@ class WikiAgentTests(unittest.TestCase):
         self.send.side_effect = respond
         reply = Agent(self.gateway(), self.data).ask("核查 WB-1003 的破损理赔。")
         self.assertEqual(reply.status, "needs_input", reply.text)
-        self.assertIn("未发布旧内容", reply.text)
+        self.assertIn("暂不出具结论", reply.text)
+        self.assertNotIn("已核对破损和货值凭证", reply.text)
         self.assertNotIn("并非必填", reply.text)
-        self.assertEqual(self.send.call_count, 8)
+        self.assertEqual(self.send.call_count, 10)
+        resumed_request = self.send.call_args_list[8].kwargs["messages"]
+        self.assertEqual(latest_receipt(resumed_request)["status"], "not_executed")
+        self.assertNotIn("并非必填", json.dumps(resumed_request, ensure_ascii=False))

@@ -42,6 +42,11 @@ SOURCE = obj(id=NONEMPTY, executor=NONEMPTY, grain=NONEMPTY,
 RANK = {"type": "integer", "minimum": 1}
 HASH = {"type": "string", "pattern": "^[0-9a-f]{64}$"}
 RULE_ID = {"type": "string", "pattern": "^[a-z][a-z0-9_]*$"}
+KNOWLEDGE_KIND = {"enum": ["help", "policy"]}
+KNOWLEDGE_TARGET = obj(kind=KNOWLEDGE_KIND, as_of=DATE)
+KNOWLEDGE_GAP = {**obj(kind=KNOWLEDGE_KIND, as_of=DATE, reason={"enum": ["backend_unavailable", "search_limit"]}),
+                 "if": {"properties": {"reason": {"const": "search_limit"}}},
+                 "then": {"properties": {"kind": {"const": "help"}}}}
 WAYBILL_NUMBER = {"type": "string", "pattern": "^WB-[0-9]{4}$"}
 RULE_CATALOG = array({"type": "object", "properties": {"id": RULE_ID, "goal": NONEMPTY}, "required": ["id", "goal"]}, 1)
 LOOKUP_RULE_DOCUMENT = obj(id={"enum": ["sales", "waybill", "support_info"]}, version=NONEMPTY, goal=NONEMPTY,
@@ -49,8 +54,10 @@ LOOKUP_RULE_DOCUMENT = obj(id={"enum": ["sales", "waybill", "support_info"]}, ve
 BUSINESS_RULE = obj(status={"const": "rule_loaded"}, source=NONEMPTY, rule=LOOKUP_RULE_DOCUMENT)
 CASE_CHECK = obj(waybill_number=WAYBILL_NUMBER,
                  waybill_evidence=EVIDENCE_ID, policy_evidence_ids={**array(EVIDENCE_ID, 1), "uniqueItems": True, "maxItems": 8},
-                 outcome={"enum": ["ready", "missing", "blocked"]},
-                 assessments=array(obj(check=NONEMPTY, decision={"enum": ["met", "missing", "blocked"]}, reason=NONEMPTY), 1))
+                 outcome={"enum": ["ready", "missing", "blocked", "not_applicable"]},
+                 conditions={**array(obj(check=RULE_ID, policy_evidence_id=EVIDENCE_ID, quote=NONEMPTY), 1), "uniqueItems": True},
+                 assessments={**array(obj(check=RULE_ID, decision={"enum": ["met", "missing", "blocked", "not_applicable"]},
+                                          reason=NONEMPTY), 1), "uniqueItems": True})
 CASE_FACTS = obj(stage=NONEMPTY, incident=nullable(NONEMPTY), incident_on=nullable(DATE), delivered_on=nullable(DATE),
                  recipient_confirmed=nullable({"type": "boolean"}), declared_value=nullable({"type": "boolean"}),
                  value_cents=nullable({"type": "integer", "minimum": 1}),
@@ -78,12 +85,22 @@ RETRIEVAL = obj(collection={"const": "help"}, as_of=DATE, topic=nullable(NONEMPT
 REPORT = obj(status=STATUS, facts=array(TEXT), notes=array(TEXT), source=TEXT,
              sales=nullable(SALES), source_selection=nullable(SOURCE), retrieval=nullable(RETRIEVAL), cursor_from=EVIDENCE_ID,
              domain={"const": "support"}, waybill_number=WAYBILL_NUMBER, waybill_revision=HASH, case_facts=CASE_FACTS,
-             case_check=CASE_CHECK, wiki_policy=WIKI_POLICY, wiki_index=WIKI_INDEX, wiki_from=EVIDENCE_ID)
+             case_check=CASE_CHECK, wiki_policy=WIKI_POLICY, wiki_index=WIKI_INDEX, wiki_from=EVIDENCE_ID,
+             knowledge_gap=KNOWLEDGE_GAP, waybill_list_revision=HASH)
 # These fields are only present on applicable evidence types.
 for field in ("source_selection", "retrieval", "cursor_from", "domain", "waybill_number", "waybill_revision", "case_facts",
-              "case_check", "wiki_policy", "wiki_index", "wiki_from"):
+              "case_check", "wiki_policy", "wiki_index", "wiki_from", "knowledge_gap", "waybill_list_revision"):
     REPORT["required"].remove(field)
+REPORT["allOf"] = [{
+    "if": {"required": ["knowledge_gap"]},
+    "then": {"properties": {"status": {"const": "insufficient_data"}, "domain": {"const": "support"},
+                            "facts": {"maxItems": 0}, "sales": {"type": "null"}}, "required": ["domain"],
+             "not": {"anyOf": [{"required": [field]} for field in ("retrieval", "wiki_index", "wiki_policy")]}}
+}]
 EVIDENCE = obj(status=STATUS, evidence_id=EVIDENCE_ID, report=REPORT)
+KNOWLEDGE_GAP_EVIDENCE = {"allOf": [EVIDENCE, {
+    "properties": {"status": {"const": "insufficient_data"}, "report": {"required": ["knowledge_gap"]}},
+}]}
 LIMITED_EVIDENCE = {"allOf": [EVIDENCE, {"properties": {"status": {"enum": ["needs_input", "insufficient_data", "unsupported"]}}}]}
 SALES_RESULT = {"allOf": [EVIDENCE, {
     "if": {"properties": {"status": {"enum": ["complete", "partial"]}}},

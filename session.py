@@ -13,6 +13,28 @@ from langgraph.types import StateSnapshot
 from agent import Intent, Reply
 
 DEFAULT_SESSION_DB = Path(__file__).with_name(".business-state") / "sessions.sqlite3"
+
+
+def safe_tool_arguments(name: str, arguments: dict) -> dict:
+    """Log provenance for model-authored drafts, not the unreviewed claim text."""
+    references = {"finish_report": ("evidence_ids",),
+                  "verify_support_case": ("waybill_evidence", "policy_evidence_ids")}
+    if name not in references:
+        return arguments
+
+    def is_evidence_id(value) -> bool:
+        return (isinstance(value, str) and len(value) >= 2 and value[0] == "e"
+                and value[1] != "0" and value[1:].isascii() and value[1:].isdigit())
+
+    safe = {}
+    for key in references[name]:
+        value = arguments.get(key)
+        if key == "waybill_evidence":
+            if is_evidence_id(value):
+                safe[key] = value
+        elif isinstance(value, list):
+            safe[key] = [item for item in value if is_evidence_id(item)]
+    return safe
 # No pickle or unrestricted imports from a database. Only the application's checkpoint records.
 CHECKPOINT_TYPES = [
     ("react_agent", "Ledger"), ("agent_tools", "ToolState"),
@@ -53,19 +75,9 @@ class SessionStore:
     @staticmethod
     def previous(saved) -> Intent | None:
         values = saved.checkpoint["channel_values"]
-        ledger = values["ledger"].value
-        if ledger.latest in values.get("rejected_scope", ()) or ledger.latest in values.get("unconfirmed_scope", ()):
+        if "__start__" in values or values.get("reply") is None:
             return None
-        if ledger.latest:
-            report = ledger.evidence[ledger.latest]
-            if report.continuation:
-                return Intent.parse(vars(report.continuation))
-            if any(result["evidence_id"] == ledger.latest for result in ledger.monthly_cache.values()):
-                return None
-        if ledger.planned_tools or ledger.window or ledger.daily_result or ledger.fiscal_pending:
-            return None
-        payload = SessionStore.request(saved)
-        return Intent.parse(payload["previous"]) if payload.get("previous") else None
+        return values.get("published_continuation")
 
     @staticmethod
     def timestamp(payload: dict) -> date:
@@ -106,6 +118,9 @@ def render_trace(history: Iterable[StateSnapshot], question: str) -> Reply:
     def inline(value) -> str:
         return json.dumps(value, ensure_ascii=False)
 
+    latest = snapshots[0]
+    confirmed = (set(latest.values.get("verified_scope", ())) - set(latest.values.get("rejected_scope", ()))
+                 - set(latest.values.get("unconfirmed_scope", ())))
     lines = [f"[执行轨迹] {inline(question)}"]
     # The input snapshot still contains earlier conversation messages and state.
     before = snapshots[-1].values if (snapshots[-1].metadata or {}).get("source") == "input" else {}
@@ -118,7 +133,8 @@ def render_trace(history: Iterable[StateSnapshot], question: str) -> Reply:
             if message.type == "ai":
                 if message.tool_calls:
                     for call in message.tool_calls:
-                        details.append(f"请求 {call['name']} ({call['id']}) {inline(call['args'])}")
+                        arguments = safe_tool_arguments(call["name"], call["args"])
+                        details.append(f"请求 {call['name']} ({call['id']}) {inline(arguments)}")
                 else:
                     details.append("模型未请求工具。")
             elif message.type == "tool":
@@ -127,14 +143,24 @@ def render_trace(history: Iterable[StateSnapshot], question: str) -> Reply:
                 fields = ("status", "reason", "window_id", "current", "baseline", "scope_id", "skus", "evidence_id", "source",
                           "intent", "waybill_number", "rule_id", "rule_source", "rule", "policy_evidence_ids")
                 summary = {field: result[field] for field in fields if field in result}
-                summary.update({field: report[field] for field in ("facts", "notes", "source", "source_selection",
-                                "case_check", "cursor_from", "wiki_from", "wiki_index") if report.get(field)})
+                if message.name in ("finish_report", "verify_support_case"):
+                    summary.pop("reason", None)
+                summary.update({field: report[field] for field in ("source", "source_selection",
+                                "cursor_from", "wiki_from", "wiki_index", "knowledge_gap") if report.get(field)})
+                if result.get("evidence_id") in confirmed and not report.get("case_check"):
+                    summary.update({field: report[field] for field in ("facts", "notes") if report.get(field)})
+                if check := report.get("case_check"):
+                    summary["case_check"] = {key: check[key] for key in ("waybill_number", "waybill_evidence", "policy_evidence_ids")}
                 if page := report.get("wiki_policy"):
                     summary["wiki_policy"] = {key: value for key, value in page.items() if key != "text"}
                 if retrieval := report.get("retrieval"):
-                    summary["retrieval"] = {**retrieval, "matches": [
-                        {key: value for key, value in match.items() if key != "text"} for match in retrieval["matches"]
-                    ]}
+                    summary["retrieval"] = {**retrieval,
+                        "matches": [{key: value for key, value in match.items() if key != "text"}
+                                    for match in retrieval["matches"]],
+                        "section_pages": [{**page, "chunks": [
+                            {key: value for key, value in chunk.items() if key != "text"} for chunk in page["chunks"]
+                        ]} for page in retrieval["section_pages"]],
+                    }
                 details.append(f"回执 {message.name} ({message.tool_call_id}) {inline(summary)}")
         step = metadata.get("step", "?")
         following = "、".join(snapshot.next) or "结束"
@@ -151,7 +177,6 @@ def render_trace(history: Iterable[StateSnapshot], question: str) -> Reply:
         lines.extend(f"  {detail}" for detail in details)
         before = values
 
-    latest = snapshots[0]
     reply = latest.values.get("reply") if (latest.metadata or {}).get("source") != "input" else None
     status = "awaiting_approval" if latest.interrupts else reply.status if reply else "未完成"
     lines.append(f"本轮状态：[{status}]")

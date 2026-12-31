@@ -1,13 +1,7 @@
-"""Offline campaign plans and literal product references."""
+"""Offline campaign plans."""
 from dataclasses import dataclass
 
 PRODUCTS = "get_delivery_products"
-
-
-def activity_reference(value: str, question: str) -> str:
-    if not isinstance(value, str) or not value.strip() or value not in question:
-        raise ValueError("商品条件必须对应问题原话。")
-    return value.strip()
 
 
 @dataclass(frozen=True)

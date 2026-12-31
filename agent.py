@@ -4,8 +4,7 @@ from datetime import date
 from decimal import Decimal, ROUND_HALF_UP
 import os
 from pathlib import Path
-import re
-from typing import Callable, Protocol, Sequence
+from typing import Callable, Literal, Protocol, Sequence
 
 from campaign import CampaignPlan
 from data import METRIC_VERSION, SOURCE, BusinessData, Metric, Sales, SourceCapabilityError, delta
@@ -29,10 +28,6 @@ class IntentError(ModelError):
 INHERIT_FIELDS = ("product", "period", "region", "store", "comparison", "metrics")
 
 
-def mentions_store(question: str, store: str) -> bool:
-    return bool(re.search(rf"(?<![a-z0-9_-]){re.escape(store.casefold())}(?![a-z0-9_-])", question.casefold()))
-
-
 @dataclass(frozen=True)
 class Intent:
     kind: str
@@ -48,9 +43,10 @@ class Intent:
     event: str | None = None
     day: str | None = None
     event_year: str | None = None
+    analysis_breakdown: Literal["region"] | None = None
 
     @classmethod
-    def parse(cls, value: dict, question: str | None = None) -> "Intent":
+    def parse(cls, value: dict) -> "Intent":
         try:
             intent = cls(**value)
         except TypeError as exc:
@@ -74,6 +70,10 @@ class Intent:
         if ((intent.period is not None and not is_month(intent.period))
                 or (intent.comparison is not None and not is_comparison(intent.comparison))):
             raise IntentError("没能确认本期月份或比较基准，请再指定一下。")
+        if (intent.analysis_breakdown not in (None, "region")
+                or (intent.analysis_breakdown is not None and
+                    (intent.kind not in ("actuals", "why") or intent.unsupported or intent.day or intent.event))):
+            raise IntentError("只有自然月销售查询支持按地区拆解变化。")
         if sum(value is not None for value in (intent.period, intent.day, intent.event)) > 1:
             raise IntentError("自然月、具体日期和活动时段不得同时作为本期范围。")
         if intent.day is not None:
@@ -85,11 +85,6 @@ class Intent:
                 raise IntentError("具体日期应为有效的 YYYY-MM-DD。")
         if intent.event_year is not None and (intent.event is None or not is_month(f"{intent.event_year}-01")):
             raise IntentError("活动年份应为四位数字。")
-        if question is not None and any(value is not None and value not in question
-                                        for value in (intent.product, intent.term, intent.unsupported, intent.event)):
-            raise IntentError("没能从原话确认要查的对象或条件，请再具体一点。")
-        if question is not None and intent.store is not None and not mentions_store(question, intent.store):
-            raise IntentError("没能从原话确认门店编号。请指定门店，或明确沿用上次的门店。")
         return replace(intent, inherit=fields, metrics=tuple(metrics) if metrics is not None else None)
 
 
@@ -148,6 +143,8 @@ class Report:
     wiki_policy: dict | None = None
     wiki_index: dict | None = None
     wiki_from: str | None = None
+    knowledge_gap: dict | None = None
+    waybill_list_revision: str | None = None
 
     def render(self) -> str:
         return "\n".join(filter(None, (*self.facts, *self.notes, self.source)))
@@ -173,7 +170,8 @@ PlanPreview = Callable[[tuple[str, ...], bool], None]
 class Model(Protocol):
     def run(self, question: str, previous: dict | None, execute: Callable[[Intent], Report], *,
             data: BusinessData, trace_tools: ToolTrace, show_model_plan: PlanPreview,
-            aliases: dict[str, str] | None = None) -> Reply: ...
+            aliases: dict[str, str] | None = None,
+            on_continuation: Callable[[Intent | None], None] | None = None) -> Reply: ...
 
 
 SALES_MESSAGES = {"not_launched": "该查询对象尚未上市", "not_listed": "所选范围未铺货",
@@ -306,8 +304,8 @@ def daily_report(data: BusinessData, intent: Intent, aliases: dict[str, str]) ->
         region = None if intent.region in (None, "all") else intent.region
         if region is not None and region not in data.regions:
             raise CampaignIssue("needs_input", "请指定已登记的地区。")
-        if intent.comparison not in (None, "none") or intent.kind == "why":
-            raise CampaignIssue("unsupported", "这个日级查询尚不支持指定比较或原因分析，未擅自改成只查本期。")
+        if intent.comparison not in (None, "none") or intent.analysis_breakdown is not None:
+            raise CampaignIssue("unsupported", "这个日级查询尚不支持指定比较或变化拆解，未改成只查本期。")
         metrics = campaign_metrics(data, intent.metrics)
         if intent.product:
             alias = aliases.get(intent.product.casefold())
@@ -497,7 +495,8 @@ def build_report(data: BusinessData, intent: Intent, aliases: dict[str, str]) ->
     subject = f"{target}（品类）" if category else f"{data.products[target].name}（{target}）"
     scope = f"门店 {store}（{data.stores[store]}）" if store is not None else region or "全部演示区域"
     title = f"{subject}｜{scope}｜{current_period}"
-    comparison = intent.comparison or (NEEDS_BASELINE if intent.kind == "why" else "none")
+    comparison = intent.comparison or "none"
+    breakdown = intent.analysis_breakdown == "region"
     base_period = None
     if comparison not in ("none", NEEDS_BASELINE):
         if is_comparison(comparison):
@@ -516,7 +515,7 @@ def build_report(data: BusinessData, intent: Intent, aliases: dict[str, str]) ->
     filters = tuple(key for key, supplied in (("sku", target), ("region", region), ("store", store)) if supplied)
     try:
         selection = data.select_sales_source("month", metrics, filters=filters,
-                                             groups=("region",) if intent.kind == "why" and base_period else (),
+                                             groups=("region",) if breakdown and base_period is not None else (),
                                              compare=base_period is not None)
     except SourceCapabilityError as exc:
         return note(str(exc), "unsupported")
@@ -541,26 +540,26 @@ def build_report(data: BusinessData, intent: Intent, aliases: dict[str, str]) ->
                              comparison_period=base_period, store=store, region=region)
     if comparison == NEEDS_BASELINE:
         return result("needs_input", tuple(facts), ("需要和去年同期、上月，还是某个指定月份比较？不比较也可以。",), source, evidence)
-    if comparison == "none":
-        notes = ("未做比较，无法判断增减或解释变化。",) if intent.kind == "why" else ()
+    if base_period is None:
+        notes = ("缺少已核验的比较基期，无法按地区拆解变化。",) if breakdown else ()
         return result("partial" if notes else "complete", tuple(facts), notes, source, evidence)
-    assert base_period is not None  # An explicit comparison was validated before either query.
     base = sales(base_period)
     source = source_for(current_period, base_period)
     extra, problem = comparison_facts(current, base, metrics, category)
     if problem:
-        return result("partial", tuple(facts), (problem,), source, evidence)
+        notes = (problem, "缺少已核验的比较基期，无法按地区拆解变化。") if breakdown else (problem,)
+        return result("partial", tuple(facts), notes, source, evidence)
     evidence = replace(evidence, baseline=metric_values(base, metrics))
     facts.extend(extra)
     notes = ()
-    if intent.kind == "why":
+    if breakdown:
         prior = {area: {"units": units, "cents": cents} for area, units, cents in base.by_region}
         for area, units, cents in current.by_region:
             values = {"units": units, "cents": cents}
             differences = "，".join(f"{m.name}差额 {m.format(values[m.measure] - prior[area][m.measure], signed=True)} {m.unit}" for m in metrics)
             facts.append(f"{area}：{differences}。")
         notes = (data.frameworks["why"][2],)
-    return result("partial" if notes else "complete", tuple(facts), notes, source, evidence)
+    return result("complete", tuple(facts), notes, source, evidence)
 
 
 class Agent:
@@ -621,7 +620,9 @@ class Agent:
     def submit(self, intent: Intent) -> Reply:
         report, self.previous = self._query(intent, self.previous)
         self.pending = None
-        return Reply(report.status, report.render().strip())
+        # Offline `/sales … 分析=原因` only measures contributions, not causality.
+        status = "partial" if intent.kind == "why" and report.status == "complete" else report.status
+        return Reply(status, report.render().strip())
 
     def submit_campaign(self, plan: CampaignPlan) -> Reply:
         report = campaign_report(self.data, plan, self.on_plan)
@@ -640,23 +641,16 @@ class Agent:
             return Reply("needs_input", "当前没有需要重试的请求。")
         if self.model is None:
             return Reply("error", "当前未设置模型；可另用 /sales 离线查数。")
-        next_intent = old
+        next_intent = None
 
-        def execute(action: Intent) -> Report:
+        def remember(continuation: Intent | None) -> None:
             nonlocal next_intent
-            report, next_intent = self._query(action, old)
-            return replace(report, continuation=next_intent)
-
-        def trace_tools(turn: int, calls: dict[str, dict], rejected: bool) -> None:
-            nonlocal next_intent
-            if not rejected and {"resolve_sales_window", "get_delivery_products", "query_daily_sales"}.intersection(calls):
-                next_intent = None
-            self.on_tool_round(turn, calls, rejected)
+            next_intent = continuation
 
         try:
-            reply = self.model.run(question, asdict(old) if old else None, execute,
-                                   data=self.data, trace_tools=trace_tools, show_model_plan=self.on_model_plan,
-                                   aliases=self.aliases)
+            reply = self.model.run(question, asdict(old) if old else None, lambda action: self.query_for_resume(action, old),
+                                   data=self.data, trace_tools=self.on_tool_round, show_model_plan=self.on_model_plan,
+                                   aliases=self.aliases, on_continuation=remember)
         except IntentError as exc:
             return Reply("needs_input", str(exc))
         except ModelError as exc:

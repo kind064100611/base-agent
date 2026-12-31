@@ -3,12 +3,10 @@ from copy import deepcopy
 from dataclasses import InitVar, asdict, dataclass, field, replace
 from datetime import date, timedelta
 import csv
-from hashlib import sha256
 from itertools import groupby
 import json
 from pathlib import Path
 from typing import TYPE_CHECKING, Annotated, Callable, Literal
-from unicodedata import category
 from uuid import uuid4
 
 from langchain_core.tools import StructuredTool
@@ -16,16 +14,16 @@ from langsmith import tracing_context
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, model_validator
 
 from agent import (INHERIT_FIELDS, CampaignIssue, Intent, IntentError, PlanPreview, Report, Reply, campaign_event,
-                   campaign_failure, campaign_metrics, campaign_skus, campaign_window, mentions_store,
+                   campaign_failure, campaign_metrics, campaign_skus, campaign_window,
                    public_data_error, window_sales_report)
-from campaign import PRODUCTS, activity_reference
+from campaign import PRODUCTS
 from data import DEFAULT_DATA, BusinessData, SourceCapabilityError
 from query_scope import NEEDS_BASELINE
 from rag_tool.knowledge import (Collection, MAX_SEARCH_QUERIES, MAX_SEARCH_QUERY_LENGTH, MAX_SECTION_READ,
                                 SupportKnowledge)
 import tool_results as receipts
-from waybills import Waybill, read_waybills
-from wiki_tool.navigation import lookup_page, validate_directory
+from waybills import Waybill, read_waybills, waybill_list_revision, waybill_revision
+from wiki_tool.navigation import MAX_PAGES, lookup_page, validate_directory
 from wiki_tool.wire_schema import WikiIndexArgs, WikiLookupArgs
 
 if TYPE_CHECKING:
@@ -53,27 +51,14 @@ LOOKUP_RULES_PATH = DEFAULT_DATA / "business_rules.json"
 MAX_SUPPORT_SEARCHES = 2
 MAX_SECTION_READS = 2
 SUPPORT_SEARCH_LIMIT = "本轮资料检索已达上限；用有效证据收尾，缺条款就说明缺口。"
-DeliveryRef = Literal["外卖", "外送"]
 Labels = Annotated[list[str], Field(min_length=1)]
 
 
 def _explicit_references(text: str):
-    # Check literal identifiers and ISO references, not the meaning of the question.
+    # Check literal identifiers, not the meaning of the question.
     for visible, chars in groupby(text, lambda char: char.isascii() and (char.isalnum() or char in "-_")):
         if visible:
             yield "".join(chars)
-
-
-def _single_waybill_reply(text: str) -> str | None:
-    # Ignore surrounding punctuation on a reply that is still just one identifier.
-    number = text.strip().upper()
-    while number and category(number[0]).startswith("P"):
-        number = number[1:].lstrip()
-    while number and category(number[-1]).startswith("P"):
-        number = number[:-1].rstrip()
-    if number.startswith("WB-") and len(number) == 7 and number[3:].isascii() and number[3:].isdigit():
-        return number
-    return None
 
 
 def _iso_day(value: str) -> date | None:
@@ -100,7 +85,8 @@ class MonthlyArgs(Args):
         description="问整月销量用 actuals；问月度变化原因用 why。只缺比较基期时仍用 actuals 或 why。")
     product: str | None = Field(None, description="原话中的商品、品类、SKU 或别名。")
     period: str | None = Field(None, description="整月 YYYY-MM；‘这个月’用当前年月，未指定年份按今年。")
-    comparison: str | None = Field(None, description=f"同比 yoy、环比 mom、指定基期 YYYY-MM；有比较意图但基期无法确定用 {NEEDS_BASELINE}，无比较可省略。")
+    comparison: str | None = Field(None, description=f"由模型判断是否比较。同比 yoy、环比 mom、指定基期 YYYY-MM；有比较意图但基期无法确定用 {NEEDS_BASELINE}，无比较可省略。")
+    analysis_breakdown: Literal["region"] | None = Field(None, description="仅在原问需要按地区拆解两期变化时用 region；不因提问原因自动拆解。")
     region: str | None = Field(None, description="明示地区或 all；只提门店则留空。")
     store: str | None = Field(None, description="原话中的一个门店编号，包括未知编号；不可放宽为全区。")
     metrics: Labels | None = Field(None, description="明确指定的指标，保留未知指标。")
@@ -112,7 +98,7 @@ class MonthlyArgs(Args):
 class WindowArgs(Args):
     kind: Literal["campaign", "fiscal_week"] = Field(description="活动日历或财务日历。本工具只绑定时间，不传地区、商品、渠道或指标。")
     event: str | None = Field(None, description="campaign 专用：用户说的活动名，例如秋奶。")
-    year: Annotated[int, Field(ge=1, le=9999)] | None = Field(None, description="campaign 本期年份，由模型结合原问与当前日期归一化；未指定才省略。")
+    year: Annotated[int, Field(ge=1, le=9999)] | None = Field(None, description="campaign 必填：由模型结合原问与本轮日期确认的本期年份。")
     period: str | None = Field(None, description="fiscal_week：已登记周编号，或用 previous_completed 表示上一个已结束财务周；明确只补充已有查询的基期时省略。")
     comparison: Literal["previous_period", "previous_year", "explicit"] | None = Field(
         None, description="相对本期的比较关系：前一个同类周期、去年可比周期或指定基期。可由意图推断；无比较则省略。")
@@ -122,8 +108,8 @@ class WindowArgs(Args):
 
     @model_validator(mode="after")
     def time_kind(self):
-        if self.kind == "campaign" and (not self.event or self.period is not None):
-            raise ValueError("活动窗口需要 event，不能同时指定财务周。")
+        if self.kind == "campaign" and (not self.event or self.year is None or self.period is not None):
+            raise ValueError("活动窗口需要 event 和 year，不能同时指定财务周。")
         if self.kind == "fiscal_week" and (self.event is not None or self.year is not None):
             raise ValueError("财务周不能同时指定活动或活动年份。")
         if (self.comparison == "explicit") != (self.baseline is not None):
@@ -183,21 +169,42 @@ class SectionReadArgs(Args):
     end_index: int = Field(ge=0, description=f"含末尾位置；单次最多新增 {MAX_SECTION_READ} 个相邻块。")
 
 
+KnowledgeKind = Literal["help", "policy"]
+
+
+class KnowledgeTarget(Args):
+    kind: KnowledgeKind = Field(description="操作帮助用 help，政策用 policy。")
+    as_of: str = Field(description="该资料类型适用的 YYYY-MM-DD；未指定日期时填今天。")
+
+
 class RouteArgs(Args):
     intent: RuleId = Field(description="客服个案依据 support_case 目录；销售、单纯查单或资料问答用匹配的目录 ID。非业务用 general，不明确用 clarify，无法支持用 unmatched_business。")
     waybill_number: Annotated[str, Field(pattern=r"(?i)^WB-[0-9]{4}$")] | None = Field(
         None, description="仅填写用户本轮明确提供、欲查询的唯一运单号。不使用历史或工具返回的单号；缺少或不唯一时留空。")
-    policy_dates: Annotated[list[str], Field(max_length=MAX_SUPPORT_SEARCHES)] | None = Field(None,
-        description="support_info 必填。理解原问中的日期（含中文或相对日期），给出各适用日 YYYY-MM-DD；未限定日期用空数组。多于两天时请分轮查询。")
+    knowledge_targets: Annotated[list[KnowledgeTarget], Field(min_length=1, max_length=2 * MAX_SUPPORT_SEARCHES)] | None = Field(
+        None, description="support_info 声明实际要回答的资料类型与适用日，每项明确配对；不同类型不自动沿用对方日期。每种最多两天。")
+    policy_dates: Annotated[list[str], Field(max_length=MAX_SUPPORT_SEARCHES)] | None = Field(
+        None, description="旧版单一资料类型参数；与 knowledge_scope 同用，空数组表示今天。新调用使用 knowledge_targets。")
+    knowledge_scope: KnowledgeKind | None = Field(None, description="旧版单一资料类型；新调用使用 knowledge_targets。")
+    revise_knowledge: bool = Field(False, description="仅在本轮已有 support_info 声明而需纠正其资料范围时填 true，并提交完整替代范围，再更新计划。")
+    continue_case: bool = Field(False, description="仅当用户明确在补充 pending_case 的单号或选择该待核查事项时填 true。")
 
 
 class BusinessRuleArgs(Args):
     rule_id: RuleId = Field(description="本轮 route_request 回执中已匹配的规则 ID。")
 
 
+class CaseCondition(Args):
+    check: RuleId = Field(description="给这个政策条件或例外指定唯一的短 ID。")
+    policy_evidence_id: Annotated[str, StringConstraints(pattern=receipts.EVIDENCE_ID["pattern"])]
+    quote: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)] = Field(
+        description="逐字引用对应政策回执 wiki_policy.text 中支持该项的原文，不用标题或自行改写。")
+
+
 class CheckAssessment(Args):
-    check: RuleId = Field(description="为所引用政策中的该项核查条件写一个简短 ID，各项不得重复。")
-    decision: Literal["met", "missing", "blocked"] = Field(description="符合、证据不足、不符合。条件不适用时说明理由并标为 met。")
+    check: RuleId = Field(description="对应 conditions 中的同一条 check；每项恰好判断一次。")
+    decision: Literal["met", "missing", "blocked", "not_applicable"] = Field(
+        description="符合、证据不足、不符合、不适用；对不适用的分支说明理由，不能标为已满足。")
     reason: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=240)]
 
 
@@ -205,8 +212,18 @@ class CaseCheckArgs(Args):
     waybill_evidence: str = Field(description="本轮单笔运单结果的证据 ID。")
     policy_evidence_ids: Annotated[list[str], Field(min_length=1, max_length=8,
         description="引用计划所依据及本轮补查的完整政策 Wiki 词条回执。")]
+    conditions: Annotated[list[CaseCondition], Field(
+        min_length=1, description="先从政策正文独立列出影响原问的全部条件和例外，每项绑定政策原文。不能据标题推断。")]
     assessments: Annotated[list[CheckAssessment], Field(
-        min_length=1, description="从实际检索的条款中识别适用条件和例外，结合本票 case_facts 逐项判断。")]
+        min_length=1, description="结合本票 case_facts，为 conditions 逐项提交且只提交一次判断；缺证填 missing。")]
+
+    @model_validator(mode="after")
+    def match_conditions(self):
+        conditions = {condition.check for condition in self.conditions}
+        assessed = {assessment.check for assessment in self.assessments}
+        if len(conditions) != len(self.conditions) or len(assessed) != len(self.assessments) or conditions != assessed:
+            raise ValueError("核查条件和逐项判断须一一对应，不得遗漏、添加未声明项或重复。")
+        return self
 
 
 class CaseReportContent(Args):
@@ -234,6 +251,8 @@ class ReportDraft:
     evidence: dict[str, Report]
     business_rule: dict | None = None
     continued_from: str | None = None
+    previous_query: dict | None = None
+    knowledge_targets: tuple[dict[str, str], ...] = ()
 
 
 class ScopeConflict(Args):
@@ -246,6 +265,8 @@ class ReportReview(Args):
     approved: bool = Field(description="候选正文是否可以原样交付；仅正文有错误也填 false。")
     scope_matches: bool = Field(description="只判断实际取证是否符合原问。若保留证据、修改正文即可作答，则填 true。")
     scope_conflicts: list[ScopeConflict] = Field(default_factory=list, description="仅列出实际取数与原问错配的具体回执。正文夸大、单位错误或缺少说明时不要列入；不确定时留空。")
+    answer_complete: bool = Field(description="正文是否覆盖原问全部事项。若不能发布，或正文仅准确交代部分结论及缺口，填 false；有未交代的遗漏或无依据断言时不要批准。")
+    policy_coverage_complete: bool | None = Field(None, description="个案核查时独立对照完整适用政策、运单事实及原问；只有所有重要条件和例外均已识别且妥当判断才填 true，存在缺项或无法确认则填 false；其他报告省略。")
     issue: str = Field(description="不通过时指出应改正文、补充证据还是重查，以及具体原因；通过时留空。")
 
     @model_validator(mode="after")
@@ -271,7 +292,6 @@ class PlanStep(PlanAction):
 class PlanArgs(Args):
     steps: Annotated[list[PlanStep], Field(min_length=1, max_length=6,
                                           description="向用户展示的有序行动；不含未核验数字。")]
-    delivery_ref: DeliveryRef | None = Field(None, description="计划使用适售目录时，提供用户明确限定外卖渠道的原话依据。")
     policy_evidence_ids: Annotated[list[str], Field(min_length=1, max_length=8)] | None = Field(
         None, description="客服个案初次规划时省略；读完政策后若更新计划，可引用本轮的政策正文回执。")
 
@@ -296,7 +316,8 @@ RESULT_VALIDATORS = {
     ROUTE: receipts.validator(receipts.obj(status={"const": "intent_selected"},
                                            intent=RouteArgs.model_json_schema()["properties"]["intent"],
                                            waybill_number=receipts.nullable(receipts.WAYBILL_NUMBER),
-                                           policy_dates=receipts.nullable(receipts.array(receipts.DATE)),
+                                           knowledge_targets={**receipts.array(receipts.KNOWLEDGE_TARGET), "uniqueItems": True},
+                                           unavailable_evidence=receipts.array(receipts.KNOWLEDGE_GAP_EVIDENCE),
                                            continued_from=receipts.nullable(receipts.NONEMPTY),
                                            plan_capabilities=receipts.array(receipts.obj(name=receipts.RULE_ID,
                                                                                        purpose=receipts.NONEMPTY)))),
@@ -323,7 +344,7 @@ def report_payload(report: Report) -> dict:
     payload = asdict(report)
     payload.pop("continuation")
     for field in ("retrieval", "cursor_from", "domain", "waybill_number", "waybill_revision", "case_facts", "case_check",
-                  "wiki_policy", "wiki_index", "wiki_from"):
+                  "wiki_policy", "wiki_index", "wiki_from", "knowledge_gap", "waybill_list_revision"):
         if payload[field] is None:
             payload.pop(field)
     return payload
@@ -353,11 +374,13 @@ class ToolState:
     support_searches: int = 0
     section_reads: int = 0
     invalid_evidence: dict[str, str] = field(default_factory=dict)
-    policy_dates: tuple[str, ...] | None = None
+    knowledge_targets: tuple[tuple[KnowledgeKind, str], ...] = ()
     pending_case: dict[str, str] | None = None
     case_policy_ids: tuple[str, ...] = ()
     continued_from: str | None = None
-    # Decode completed histories from before the tool cutover without restoring old receipts.
+    # Decode older histories without restoring legacy scope or obsolete receipts.
+    policy_dates: InitVar[tuple[str, ...] | None] = None
+    knowledge_scope: InitVar[str | None] = None
     loaded_support_rule: InitVar[dict | None] = None
     support_workflow: InitVar[str | None] = None
     campaign_evidence: InitVar[object | None] = None
@@ -434,39 +457,32 @@ class RequestTools:
             if self.is_case_request(ledger):
                 allowed = {PLAN}
                 if self.has_current_case_plan(ledger):
-                    if ledger.requested_waybill is None:
-                        allowed.update(ledger.planned_tools & {MY_WAYBILLS})
-                    else:
-                        allowed.update(ledger.planned_tools & {WAYBILL})
-                        if self._case_fact_observed(ledger) and self.policy_available:
-                            allowed.update(ledger.planned_tools & {WIKI_INDEX, WIKI_LOOKUP})
-                            if any(self._is_current_policy(report) and key not in ledger.invalid_evidence
-                                   for key, report in ledger.evidence.items()):
-                                allowed.update(ledger.planned_tools & {CASE_CHECK})
+                    allowed.update(ledger.planned_tools & self.case_plan_tools(ledger))
+                    if not self._case_fact_observed(ledger) or not any(
+                        self._is_current_policy(report) and key not in ledger.invalid_evidence
+                        for key, report in ledger.evidence.items()
+                    ):
+                        allowed.discard(CASE_CHECK)
             elif intent not in self.rule_scopes:
                 return set()
             elif ledger.loaded_business_rule is None:
-                return {BUSINESS_RULE}
+                return {BUSINESS_RULE, ROUTE} if intent == "support_info" else {BUSINESS_RULE}
             elif not ledger.planned_tools:
-                return {PLAN}
+                return {PLAN, ROUTE} if intent == "support_info" else {PLAN}
             elif intent == "sales":
                 allowed = (ledger.planned_tools & SALES_PLAN_TOOLS) | {PLAN}
             elif intent == "support_info":
-                allowed = {PLAN}
-                if self.help_available:
-                    allowed.add(SUPPORT_SEARCH)
-                if self.policy_available:
-                    allowed.update({WIKI_INDEX, WIKI_LOOKUP})
+                allowed = {PLAN, ROUTE} | (self._support_plan_tools(ledger) - {SECTION_READ})
             elif intent == "waybill":
                 allowed = {PLAN, WAYBILL} if ledger.requested_waybill else {PLAN, MY_WAYBILLS}
             else:
                 return set()
-        if not any(report.wiki_index is not None and (not self.is_case_request(ledger)
-                   or report.wiki_index["as_of"] == str(self.case_policy_day)) for report in ledger.evidence.values()):
+        if not any(key not in ledger.invalid_evidence and report.wiki_index is not None and (not self.is_case_request(ledger)
+                   or report.wiki_index["as_of"] == str(self.case_policy_day)) for key, report in ledger.evidence.items()):
             allowed.discard(WIKI_LOOKUP)
         if ledger.support_searches >= MAX_SUPPORT_SEARCHES:
             allowed.discard(SUPPORT_SEARCH)
-        if ledger.request_intent == "support_info" and self.help_available:
+        if ledger.request_intent == "support_info" and SECTION_READ in self._support_plan_tools(ledger):
             if ledger.section_reads < MAX_SECTION_READS and any(
                 key not in ledger.invalid_evidence and report.retrieval is not None
                 and any(page["end_index"] - page["start_index"] + 1 < page["total_chunks"]
@@ -521,12 +537,41 @@ class RequestTools:
 
     @property
     def policy_available(self) -> bool:
-        return self.policy_wiki is not None and self.policy_wiki.ready
+        return self.support is not None and self.policy_wiki is not None and self.policy_wiki.ready
+
+    def _knowledge_available(self, kind: KnowledgeKind) -> bool:
+        return self.help_available if kind == "help" else self.policy_available
+
+    @staticmethod
+    def _knowledge_pair(report: Report) -> tuple[KnowledgeKind, str] | None:
+        if report.knowledge_gap is not None:
+            return report.knowledge_gap["kind"], report.knowledge_gap["as_of"]
+        if report.retrieval is not None:
+            return "help", report.retrieval["as_of"]
+        if policy := report.wiki_policy or report.wiki_index:
+            return "policy", policy["as_of"]
+        return None
+
+    @staticmethod
+    def _knowledge_targets_wire(ledger: ToolState) -> tuple[dict[str, str], ...]:
+        return tuple({"kind": kind, "as_of": day} for kind, day in ledger.knowledge_targets)
 
     def case_plan_tools(self, ledger: ToolState) -> set[str]:
-        if ledger.requested_waybill is None:
-            return {MY_WAYBILLS, FINISH}
-        return {WAYBILL, FINISH} | ({WIKI_INDEX, WIKI_LOOKUP, CASE_CHECK} if self.policy_available else set())
+        tools = {FINISH, WAYBILL if ledger.requested_waybill else MY_WAYBILLS}
+        if self.policy_available:
+            tools.update({WIKI_INDEX, WIKI_LOOKUP})
+            if ledger.requested_waybill:
+                tools.add(CASE_CHECK)
+        return tools
+
+    def _support_plan_tools(self, ledger: ToolState) -> set[str]:
+        names = {FINISH}
+        kinds = {kind for kind, _ in ledger.knowledge_targets}
+        if self.help_available and "help" in kinds:
+            names.update({SUPPORT_SEARCH, SECTION_READ})
+        if self.policy_available and "policy" in kinds:
+            names.update({WIKI_INDEX, WIKI_LOOKUP})
+        return names
 
     def _plan_capabilities(self) -> set[str]:
         ledger = self.state
@@ -537,12 +582,7 @@ class RequestTools:
         if ledger.request_intent == "waybill":
             return {FINISH, WAYBILL if ledger.requested_waybill else MY_WAYBILLS}
         if ledger.request_intent == "support_info":
-            names = {FINISH}
-            if self.help_available:
-                names.update({SUPPORT_SEARCH, SECTION_READ})
-            if self.policy_available:
-                names.update({WIKI_INDEX, WIKI_LOOKUP})
-            return names
+            return self._support_plan_tools(ledger)
         return set()
 
     def _can_list_waybills(self) -> bool:
@@ -566,9 +606,9 @@ class RequestTools:
         if self.support is not None:
             if actions - self.available(self.state):
                 if self.is_case_request(self.state):
-                    raise ValueError("工具不适用于当前个案阶段。先提交计划，再查运单事实；核实本票后才可按计划查政策并核查。")
+                    raise ValueError("工具不适用于当前个案阶段。请核对已提交的计划和工具所需的前置证据。")
                 raise ValueError("工具不适用于当前意图或阶段：先匹配规则，再加载规则和提交计划。")
-            if self.state.request_intent in self.rule_scopes and BUSINESS_RULE not in actions:
+            if self.state.request_intent in self.rule_scopes and not actions & {BUSINESS_RULE, ROUTE}:
                 self._loaded_rule()
         if MY_WAYBILLS in actions and not self._can_list_waybills():
             raise ValueError("查询名下运单前，先单独展示包含列单的执行计划。")
@@ -583,8 +623,7 @@ class RequestTools:
         if PRODUCTS in actions:
             if not actions <= self.state.planned_tools:
                 raise ValueError("请先单独提交并展示覆盖适售目录的计划。")
-            products = ProductsArgs.model_validate(calls[PRODUCTS])
-            self._product_labels(products.products)
+            ProductsArgs.model_validate(calls[PRODUCTS])
             if window is not None:
                 if window.kind != "campaign":
                     raise ValueError("只有活动窗口可以和外卖适售目录同批。")
@@ -598,8 +637,7 @@ class RequestTools:
             if args.scope_id is not None and args.scope_id != self.state.scope_id:
                 raise ValueError("不接受已失效或不属于本次请求的商品范围句柄。")
 
-    def submit_plan(self, steps: list[PlanStep], delivery_ref: DeliveryRef | None = None,
-                    policy_evidence_ids: list[str] | None = None) -> dict:
+    def submit_plan(self, steps: list[PlanStep], policy_evidence_ids: list[str] | None = None) -> dict:
         planned = {name for step in steps for name in step.tools}
         if self.state.request_intent in (None, "sales") and planned - SALES_PLAN_TOOLS:
             raise ValueError("销售计划不能加入客服工具。")
@@ -608,11 +646,6 @@ class RequestTools:
         if self.state.request_intent in ("waybill", "support_info"):
             if blocked := planned - self._plan_capabilities():
                 raise ValueError(f"以下工具不适用于本轮计划或其资料不可用：{'、'.join(sorted(blocked))}。")
-        if PRODUCTS in planned:
-            if delivery_ref is None or delivery_ref not in self.question:
-                raise ValueError("外卖适售计划需要本轮明确的渠道依据；活动名不能代替渠道。")
-            if not {WINDOW, SALES, FINISH} <= planned:
-                raise ValueError("使用适售目录筛选的活动计划须覆盖活动窗口、目录、销量和报告。")
         loaded = self._loaded_rule() if self.state.request_intent in self.rule_scopes else None
         if self.is_case_request(self.state):
             state = self.state
@@ -620,12 +653,7 @@ class RequestTools:
             if blocked := planned - allowed:
                 raise ValueError(f"计划包含当前客服请求不能使用的工具：{'、'.join(sorted(blocked))}。"
                                  f"本轮可规划：{'、'.join(sorted(allowed))}。请重新提交只在本轮执行的计划。")
-            if state.requested_waybill is None and steps[0].tools != [MY_WAYBILLS]:
-                raise ValueError("还没有唯一单号：计划的第一步须单独列出本人名下的运单。")
-            if state.requested_waybill is not None and not self._case_fact_observed(state) and steps[0].tools != [WAYBILL]:
-                raise ValueError("本票事实尚未核实：计划的第一步须单独查询该运单。")
             if policy_evidence_ids is not None:
-                self._case_subject(state.case_waybill_evidence)
                 self._case_policy_evidence(policy_evidence_ids)
         elif policy_evidence_ids is not None:
             raise ValueError("只有客服个案计划需要声明政策依据 ID。")
@@ -682,7 +710,8 @@ class RequestTools:
     def _forget(self, key: str) -> None:
         self.state.evidence.pop(key, None)
         if self.state.latest == key:
-            self.state.latest = next(reversed(self.state.evidence), None)
+            self.state.latest = next((other for other in reversed(self.state.evidence)
+                                      if other not in self.state.invalid_evidence), None)
 
     def _discard_case_checks(self) -> None:
         for key, report in tuple(self.state.evidence.items()):
@@ -705,61 +734,123 @@ class RequestTools:
         self.state.daily_key = self.state.daily_result = None
 
     def resume_case_selection(self, previous: ToolState) -> dict[str, str] | None:
-        # Only a reply containing the requested identifier alone can continue without reinterpreting a new task.
-        number = _single_waybill_reply(self.question)
-        pending = previous.pending_case
-        if pending and number is not None:
-            return {**pending, "waybill_number": number}
-        return None
+        return previous.pending_case.copy() if previous.pending_case else None
 
-    def remember_case_selection(self, reply: Reply) -> None:
+    def remember_case_selection(self, reply: Reply, *, draft: ReportDraft) -> None:
         state = self.state
-        listed = state.evidence.get(state.support_list_evidence)
-        if (reply.status == "needs_input" and self.is_case_request(state) and state.requested_waybill is None
-                and state.latest == state.support_list_evidence and listed is not None and listed.status == "complete"):
+        key = state.support_list_evidence
+        listed = draft.evidence.get(key)
+        if (reply.status == "needs_input" and self.awaiting_case_selection(state) and listed is not None
+                and listed.status == "complete" and listed.waybill_list_revision is not None):
             state.pending_case = {"question": state.continued_from or self.question}
 
-    def route_request(self, intent: str, waybill_number: str | None = None, policy_dates: list[str] | None = None) -> dict:
-        if self.state.request_intent is not None:
-            raise ValueError("本轮意图已经确认。")
-        pending = self.state.pending_case
-        if pending:
-            intent, waybill_number, policy_dates = SUPPORT_CASE, pending["waybill_number"], None
+    def _resolve_knowledge_targets(self, targets: list[KnowledgeTarget] | None,
+                                   legacy_kind: KnowledgeKind | None, legacy_dates: list[str] | None
+                                   ) -> tuple[tuple[KnowledgeKind, str], ...]:
+        if targets is None:
+            if legacy_kind not in ("help", "policy") or legacy_dates is None:
+                raise ValueError("请用 knowledge_targets 声明每项资料类型和适用日期。")
+            pairs = tuple((legacy_kind, day) for day in dict.fromkeys(legacy_dates or [str(self.today)]))
+        else:
+            if legacy_kind is not None or legacy_dates is not None:
+                raise ValueError("请仅使用 knowledge_targets，不要同时填写旧版参数。")
+            pairs = tuple((target.kind, target.as_of) for target in targets)
+        if not pairs or any(_iso_day(day) is None for _, day in pairs):
+            raise ValueError("资料适用日期须为有效的 YYYY-MM-DD。")
+        if len(pairs) != len(set(pairs)) or any(sum(pair[0] == kind for pair in pairs) > MAX_SUPPORT_SEARCHES
+                                               for kind in ("help", "policy")):
+            raise ValueError("资料类型与适用日期不得重复，每种最多声明两个日期。")
+        return pairs
+
+    def _revise_knowledge(self, targets: tuple[tuple[KnowledgeKind, str], ...]) -> None:
+        state = self.state
+        previous = set(state.knowledge_targets)
+        if set(targets) == previous:
+            raise ValueError("资料范围未变；只需调整执行步骤时，请用 submit_plan。")
+        removed = previous - set(targets)
+        for key, report in state.evidence.items():
+            if self._knowledge_pair(report) in removed:
+                state.invalid_evidence[key] = f"证据 {key} 不在本轮已纠正的资料范围内。"
+        if state.latest in state.invalid_evidence:
+            state.latest = next((key for key in reversed(state.evidence) if key not in state.invalid_evidence), None)
+        state.planned_tools.clear()
+
+    def _unread_help_days(self) -> set[str]:
+        state = self.state
+        read_days = {report.retrieval["as_of"] for key, report in state.evidence.items()
+                     if key not in state.invalid_evidence and report.retrieval is not None}
+        return {day for kind, day in state.knowledge_targets if kind == "help"} - read_days
+
+    def _knowledge_limitations(self, targets: tuple[tuple[KnowledgeKind, str], ...]) -> list[dict]:
+        state = self.state
+        unread = self._unread_help_days()
+        limited = unread if len(unread) > MAX_SUPPORT_SEARCHES - state.support_searches else set()
+        limitations = []
+        for kind, day in targets:
+            if not self._knowledge_available(kind):
+                label = "帮助资料" if kind == "help" else "政策 Wiki"
+                reason = "backend_unavailable"
+                note = f"本轮检查时{label}后端不可用，未查到 {day} 的正文；不表示没有适用资料。"
+            elif kind == "help" and day in limited:
+                reason = "search_limit"
+                note = f"本轮剩余检索次数不足以覆盖所有待查日期。若用完次数仍未查询 {day} 的帮助，须说明缺口。"
+            else:
+                continue
+            gap = {"kind": kind, "as_of": day, "reason": reason}
+            existing = next(((key, report) for key, report in state.evidence.items()
+                             if key not in state.invalid_evidence and report.knowledge_gap == gap), None)
+            if existing is not None:
+                key, report = existing
+                limitations.append({"status": report.status, "evidence_id": key, "report": report_payload(report)})
+            else:
+                limitations.append(self._support_report(Report("insufficient_data", (), (note,), "", knowledge_gap=gap)))
+        return limitations
+
+    def route_request(self, intent: str, waybill_number: str | None = None,
+                      knowledge_targets: list[KnowledgeTarget] | None = None, policy_dates: list[str] | None = None,
+                      knowledge_scope: KnowledgeKind | None = None, revise_knowledge: bool = False,
+                      continue_case: bool = False) -> dict:
+        state = self.state
+        if state.request_intent is None and revise_knowledge:
+            raise ValueError("请先声明本轮意图，再纠正已声明的资料范围。")
+        if state.request_intent is not None and not (state.request_intent == intent == "support_info" and revise_knowledge):
+            raise ValueError("本轮意图已经确认；只允许显式纠正同一资料查询的范围。")
+        pending = state.pending_case
+        if continue_case and (not pending or intent != SUPPORT_CASE or waybill_number is None):
+            raise ValueError("承接待核查事项须选择 support_case，并提供本轮明确给出的唯一运单号。")
         if intent not in self.rule_scopes and intent not in UNMATCHED_INTENTS and not (intent == SUPPORT_CASE and self.support):
             raise ValueError("请从本轮规则目录选择规则 ID，或声明未匹配。")
+        targets = ()
         if intent == "support_info":
-            if policy_dates is None or any(_iso_day(day) is None for day in policy_dates):
-                raise ValueError("请先声明本轮所有资料适用日期；没有指定日期时请传空数组。")
-            explicit_dates = {token for token in _explicit_references(self.question) if _iso_day(token) is not None}
-            if explicit_dates - set(policy_dates):
-                raise ValueError("不能忽略原问明确提供的适用日期。")
-        elif policy_dates is not None:
-            raise ValueError("仅公共资料查询需要声明适用日期。")
+            targets = self._resolve_knowledge_targets(knowledge_targets, knowledge_scope, policy_dates)
+        elif any(value is not None for value in (knowledge_targets, knowledge_scope, policy_dates)):
+            raise ValueError("仅公共资料查询需要声明适用日期和资料类型。")
         if waybill_number is not None:
             if intent not in ("waybill", SUPPORT_CASE):
                 raise ValueError("只有单票查询和业务核查可绑定运单号。")
             number = waybill_number.upper()
-            reference = _single_waybill_reply(self.question) if pending else None
-            references = {reference} if reference else {
-                token.upper() for token in _explicit_references(self.question)
-                if token.upper().startswith("WB-") and len(token) == 7 and token[3:].isdigit()
-            }
+            references = {token.upper() for token in _explicit_references(self.question)
+                          if token.upper().startswith("WB-") and len(token) == 7 and token[3:].isdigit()}
             if number not in references:
                 raise ValueError("该单号并非本轮用户明确提供的完整运单号。")
+            if continue_case and len(references) != 1:
+                raise ValueError("承接待核查事项须提供唯一运单号。")
             if len(references) == 1:
-                self.state.requested_waybill = number
-        self.state.request_intent = intent
-        if policy_dates is not None:
-            self.state.policy_dates = tuple(dict.fromkeys(policy_dates)) or (str(self.today),)
-        if pending:
-            self.state.continued_from = pending["question"]
-            self.state.pending_case = None
+                state.requested_waybill = number
+        if revise_knowledge:
+            self._revise_knowledge(targets)
+        state.request_intent = intent
+        state.knowledge_targets = targets
+        if continue_case:
+            state.continued_from = pending["question"]
+        state.pending_case = None
+        gaps = self._knowledge_limitations((("policy", str(self.case_policy_day)),) if intent == SUPPORT_CASE else targets)
         # Capability descriptions are options, not a prescribed sequence or a generated plan.
         capabilities = [{"name": name, "purpose": self.tools[name].description}
                         for name in sorted(self._plan_capabilities())]
-        return {"status": "intent_selected", "intent": intent, "waybill_number": self.state.requested_waybill,
-                "policy_dates": self.state.policy_dates, "continued_from": self.state.continued_from,
-                "plan_capabilities": capabilities}
+        return {"status": "intent_selected", "intent": intent, "waybill_number": state.requested_waybill,
+                "knowledge_targets": list(self._knowledge_targets_wire(state)), "unavailable_evidence": gaps,
+                "continued_from": state.continued_from, "plan_capabilities": capabilities}
 
     def rule_catalog(self) -> list[dict]:
         catalog = [{"id": key, "scope": scope} for key, scope in self.rule_scopes.items()]
@@ -796,17 +887,27 @@ class RequestTools:
     def _support_report(self, report: Report) -> dict:
         return self._record(replace(report, domain="support"))
 
-    @staticmethod
-    def _waybill_revision(item: Waybill) -> str:
-        return sha256(item.model_dump_json().encode()).hexdigest()
-
-    def _current_waybill_for(self, report: Report) -> Waybill:
-        item = read_waybills(self.support.root).get(report.waybill_number)
-        if item is None or item.owner != self.customer:
-            raise ValueError("当前客户无权读取该票运单。")
-        if report.waybill_revision != self._waybill_revision(item):
-            raise ValueError("运单或货值记录已更新，请重新查单并使用新证据核查。")
-        return item
+    def _validate_waybill(self, report: Report) -> None:
+        if report.waybill_number is None and report.waybill_list_revision is None:
+            return
+        if self.support is None:
+            raise ValueError("当前无法重新核验运单资料。")
+        if report.waybill_number is not None and report.status == "needs_input" and self.customer is None:
+            return
+        records = read_waybills(self.support.root)
+        if report.waybill_list_revision is not None:
+            if self.customer is None or report.waybill_list_revision != waybill_list_revision(records.values(), self.customer):
+                raise ValueError("本人名下运单列表已更新，请重新列单。")
+        if report.waybill_number is not None:
+            item = records.get(report.waybill_number)
+            owned = item is not None and item.owner == self.customer
+            if report.waybill_revision is not None:
+                if not owned:
+                    raise ValueError("当前客户无权读取该票运单。")
+                if report.waybill_revision != waybill_revision(item):
+                    raise ValueError("运单或货值记录已更新，请重新查单并使用新证据核查。")
+            elif report.status != "insufficient_data" or owned:
+                raise ValueError("该票运单查询结果已变更，请重新查单。")
 
     def validate_evidence(self, reports: dict[str, Report], *, ledger: ToolState | None = None) -> None:
         """Revalidate receipt provenance and dependencies without reading model messages."""
@@ -816,13 +917,18 @@ class RequestTools:
         def check(key: str, report: Report) -> None:
             if key in state.invalid_evidence:
                 raise ValueError(state.invalid_evidence[key])
+            if state.evidence.get(key) != report:
+                raise ValueError(f"证据 {key} 不属于本轮有效回执。")
             if key in checked:
                 return
             checked.add(key)
             try:
-                if (report.retrieval is not None or report.waybill_revision is not None) and self.support is None:
-                    raise ValueError("当前无法重新核验客服资料。")
+                if ((pair := self._knowledge_pair(report)) and state.request_intent == "support_info"
+                        and pair not in state.knowledge_targets):
+                    raise ValueError("资料类型或适用日期不在当前范围内。")
                 if report.retrieval is not None:
+                    if self.support is None:
+                        raise ValueError("当前无法重新核验帮助资料。")
                     self.support.validate_retrieval(report.retrieval, self.customer)
                 if report.wiki_policy is not None or report.wiki_index is not None:
                     wiki, tenant = self._wiki_access()
@@ -830,11 +936,17 @@ class RequestTools:
                         wiki.validate_receipt(report.wiki_policy, customer=self.customer, tenant_id=tenant)
                     if report.wiki_index is not None:
                         validate_directory(wiki, report.wiki_index, customer=self.customer, tenant_id=tenant)
-                if report.waybill_revision is not None:
-                    self._current_waybill_for(report)
+                self._validate_waybill(report)
                 dependencies = [parent for parent in (report.cursor_from, report.wiki_from) if parent is not None]
                 if check_result := report.case_check:
-                    dependencies.extend((check_result["waybill_evidence"], *check_result["policy_evidence_ids"]))
+                    if (check_result["waybill_evidence"] != state.case_waybill_evidence
+                            or check_result["waybill_number"] != state.requested_waybill):
+                        raise ValueError("核查不是基于本轮最近一次单票回执。")
+                    policy_ids = check_result["policy_evidence_ids"]
+                    if any((policy := state.evidence.get(basis)) is None or not self._is_current_policy(policy)
+                           for basis in policy_ids):
+                        raise ValueError("个案核查引用了非当前核查日的政策依据。")
+                    dependencies.extend((check_result["waybill_evidence"], *policy_ids))
                 for dependent in dependencies:
                     original = state.evidence.get(dependent)
                     if original is None:
@@ -852,6 +964,12 @@ class RequestTools:
 
     def validate_draft(self, draft: ReportDraft) -> None:
         self.validate_evidence(draft.evidence)
+        if draft.knowledge_targets != self._knowledge_targets_wire(self.state):
+            raise ValueError("草稿中的资料范围与当前声明不一致，请按新范围重新提交。")
+        if self.is_case_request(self.state):
+            subject = self.state.case_waybill_evidence if self.state.requested_waybill else self.state.support_list_evidence
+            if subject not in draft.evidence:
+                raise ValueError("草稿未引用本轮最新版的运单回执。")
         if self.state.loaded_business_rule is not None:
             self._loaded_rule()
 
@@ -880,24 +998,28 @@ class RequestTools:
                       else "本票记录缺少投递凭证。",)
         return self._support_report(Report("complete", facts, notes, f"来源：{sources}。",
             waybill_number=items[0].id if single else None,
-            waybill_revision=self._waybill_revision(items[0]) if single else None, case_facts=case_facts))
+            waybill_revision=waybill_revision(items[0]) if single else None, case_facts=case_facts,
+            waybill_list_revision=None if single else waybill_list_revision(items, self.customer)))
 
     def list_my_waybills(self) -> dict:
         if not self._can_list_waybills():
             raise ValueError("请先展示查询名下运单的计划。")
-        items = [item for item in read_waybills(self.support.root).values() if item.owner == self.customer]
         if self.customer is None:
             result = self._support_report(Report("needs_input", (), ("未绑定客户，请先从宿主配置客户身份。",), ""))
-        elif not items:
-            result = self._support_report(Report("insufficient_data", (), ("当前客户名下没有运单。",),
-                                                 "来源：data/support/waybills.json。"))
         else:
-            result = self._waybill_facts(sorted(items, key=lambda item: item.scanned_at, reverse=True))
+            items = [item for item in read_waybills(self.support.root).values() if item.owner == self.customer]
+            if items:
+                result = self._waybill_facts(sorted(items, key=lambda item: item.scanned_at, reverse=True))
+            else:
+                result = self._support_report(Report("insufficient_data", (), ("当前客户名下没有运单。",),
+                    "来源：data/support/waybills.json。", waybill_list_revision=waybill_list_revision(items, self.customer)))
         self.state.support_list_evidence = result["evidence_id"]
         return result
 
     def _require_case_action(self, tool: str) -> None:
-        if not self.has_current_case_plan(self.state) or tool not in self.state.planned_tools:
+        if self.is_case_request(self.state) and (
+            not self.has_current_case_plan(self.state) or tool not in self.state.planned_tools
+        ):
             raise ValueError(f"请先展示包含 {tool} 的本轮核查计划。")
 
     def lookup_waybill(self, number: str) -> dict:
@@ -921,29 +1043,24 @@ class RequestTools:
             self.state.case_waybill_evidence = result["evidence_id"]
         return result
 
-    def _case_subject(self, evidence_id: str | None) -> Waybill:
+    def _case_subject(self, evidence_id: str) -> str:
         report = self.state.evidence.get(evidence_id)
         if (not self.is_case_request(self.state) or evidence_id != self.state.case_waybill_evidence
                 or report is None or report.waybill_number != self.state.requested_waybill or report.case_facts is None):
             raise ValueError("须使用本轮同一票最近一次成功查询的单笔运单证据，列表、失败查询或其他票不可替代。")
         self.validate_evidence({evidence_id: report})
-        return self._current_waybill_for(report)
+        return report.waybill_number
 
-    def _support_day(self, as_of: str | None) -> date:
+    def _support_day(self, kind: KnowledgeKind, as_of: str | None) -> date:
         if self.is_case_request(self.state):
             if as_of is not None and as_of != str(self.case_policy_day):
                 raise ValueError("当前核查须使用当天有效的政策；不能指定历史日期。")
             return self.case_policy_day
-        dates = self.state.policy_dates or ()
+        dates = [day for target_kind, day in self.state.knowledge_targets if target_kind == kind]
         selected = dates[0] if len(dates) == 1 and as_of is None else as_of
         if selected not in dates:
-            raise ValueError("请选择本轮已确认的一个适用日期；有多个日期请逐一查询。")
+            raise ValueError("请选择本轮为该资料类型确认的一个适用日期；有多个日期请逐一查询。")
         return date.fromisoformat(selected)
-
-    def _require_case_facts_for(self, tool: str) -> None:
-        if self.is_case_request(self.state):
-            self._require_case_action(tool)
-            self._case_subject(self.state.case_waybill_evidence)
 
     def _wiki_access(self) -> tuple["PolicyWiki", str]:
         if self.policy_wiki is None or self.support is None:
@@ -951,11 +1068,12 @@ class RequestTools:
         return self.policy_wiki, self.support.tenant_id
 
     def list_wiki_index(self, target_date: str | None = None) -> dict:
-        self._require_case_facts_for(WIKI_INDEX)
+        self._require_case_action(WIKI_INDEX)
         wiki, tenant = self._wiki_access()
-        day = self._support_day(target_date)
+        day = self._support_day("policy", target_date)
         for key, report in self.state.evidence.items():
-            if report.wiki_index is not None and report.wiki_index["as_of"] == day.isoformat():
+            if (key not in self.state.invalid_evidence and report.wiki_index is not None
+                    and report.wiki_index["as_of"] == day.isoformat()):
                 self.validate_evidence({key: report})
                 return {"status": report.status, "evidence_id": key, "report": report_payload(report)}
         entries = wiki.list_index(day, customer=self.customer, tenant_id=tenant)
@@ -964,21 +1082,27 @@ class RequestTools:
             f"政策 Wiki 目录；适用日期：{day}。", wiki_index={"as_of": day.isoformat(), "entries": entries}))
 
     def lookup_wiki(self, wiki_id: str, target_date: str | None = None, from_evidence: str | None = None) -> dict:
-        self._require_case_facts_for(WIKI_LOOKUP)
+        self._require_case_action(WIKI_LOOKUP)
         wiki, tenant = self._wiki_access()
-        day = self._support_day(target_date)
+        day = self._support_day("policy", target_date)
         index = None
         for key, report in self.state.evidence.items():
-            if report.wiki_index is not None and report.wiki_index["as_of"] == day.isoformat():
+            if (key not in self.state.invalid_evidence and report.wiki_index is not None
+                    and report.wiki_index["as_of"] == day.isoformat()):
                 self.validate_evidence({key: report})
                 index = report.wiki_index
                 break
         if from_evidence is not None and from_evidence in self.state.evidence:
             self.validate_evidence({from_evidence: self.state.evidence[from_evidence]})
-        pages = {key: report.wiki_policy for key, report in self.state.evidence.items() if report.wiki_policy is not None
-                 and (not self.is_case_request(self.state) or self._is_current_policy(report))}
+        pages = {key: report.wiki_policy for key, report in self.state.evidence.items() if report.wiki_policy is not None}
+        case = self.is_case_request(self.state)
+        active = {key: page for key, page in pages.items() if key not in self.state.invalid_evidence
+                  and (not case or page["as_of"] == str(self.case_policy_day))}
+        if (not case and len(pages) >= MAX_PAGES
+                and not any((page["wiki_id"], page["as_of"]) == (wiki_id, day.isoformat()) for page in active.values())):
+            raise ValueError(f"本轮最多读取 {MAX_PAGES} 个 Wiki 词条页；仍缺条款时请说明缺口。")
         page, existing = lookup_page(wiki, wiki_id, day, customer=self.customer, tenant_id=tenant,
-                                     pages=pages, index=index, from_evidence=from_evidence)
+                                     pages=active, index=index, from_evidence=from_evidence)
         if existing is not None:
             report = self.state.evidence[existing]
             self.validate_evidence({existing: report})
@@ -991,11 +1115,14 @@ class RequestTools:
     def search_support_docs(self, collection: Collection, queries: list[str], as_of: str | None = None) -> dict:
         if self.state.support_searches >= MAX_SUPPORT_SEARCHES:
             raise ValueError(SUPPORT_SEARCH_LIMIT)
-        if self.state.request_intent != "support_info":
-            raise ValueError("帮助检索只用于资料问答；个案须依据政策 Wiki。")
-        day = self._support_day(as_of)
-        self.state.support_searches += 1
+        if self.state.request_intent != "support_info" or not self.help_available:
+            raise ValueError("仅在帮助后端可用且本轮声明了对应资料范围时才能检索。")
+        day = self._support_day("help", as_of)
+        unread = self._unread_help_days()
+        if str(day) not in unread and len(unread) >= MAX_SUPPORT_SEARCHES - self.state.support_searches:
+            raise ValueError("请用剩余检索次数查询尚未检索的已确认日期。")
         retrieval = self.support.search_many(collection, queries, day, customer=self.customer)
+        self.state.support_searches += 1
         if not retrieval["section_pages"]:
             return self._support_report(Report("insufficient_data", (), ("没有找到达到阈值且日期有效的知识资料。",),
                                                f"适用日期：{day}；来源：data/support/{collection}.md。", retrieval=retrieval))
@@ -1059,60 +1186,62 @@ class RequestTools:
         return self._section_report(result, cursor_from=evidence_id)
 
     def verify_support_case(self, waybill_evidence: str, policy_evidence_ids: list[str],
-                            assessments: list[CheckAssessment]) -> dict:
+                            conditions: list[CaseCondition], assessments: list[CheckAssessment]) -> dict:
         self._require_case_action(CASE_CHECK)
-        item = self._case_subject(waybill_evidence)
+        number = self._case_subject(waybill_evidence)
         if not set(self.state.case_policy_ids) <= set(policy_evidence_ids):
             raise ValueError("必须保留计划依据的政策回执；若依据变更，请引用新证据重新提交计划。")
         policies = self._case_policy_evidence(policy_evidence_ids)
-        if not assessments or len(assessments) != len({entry.check for entry in assessments}):
-            raise ValueError("政策条件的判断不能为空或重复。")
+        for condition in conditions:
+            policy = policies.get(condition.policy_evidence_id)
+            if policy is None or condition.quote not in policy.wiki_policy["text"]:
+                raise ValueError(f"核查条件 {condition.check} 缺少对应已引用政策正文的逐字原文。")
         decisions = {entry.decision for entry in assessments}
-        outcome = "blocked" if "blocked" in decisions else "missing" if "missing" in decisions else "ready"
+        outcome = next((decision for decision in ("blocked", "missing") if decision in decisions),
+                       "ready" if "met" in decisions else "not_applicable")
         sources = "；".join(dict.fromkeys(report.source for report in policies.values()))
-        notes = ("此回执记录模型提交的核查判断，没有提交工单、赔付或执行变更。",)
+        notes = ("此回执记录模型提交的核查判断，须经独立复核；没有提交工单、赔付或执行变更。",)
         self._discard_case_checks()
         return self._support_report(Report("complete" if outcome == "ready" else "partial", (), notes,
                                            f"来源：{sources}", case_check={
-                                               "waybill_number": item.id, "waybill_evidence": waybill_evidence,
+                                               "waybill_number": number, "waybill_evidence": waybill_evidence,
                                                "policy_evidence_ids": policy_evidence_ids, "outcome": outcome,
+                                               "conditions": [entry.model_dump() for entry in conditions],
                                                "assessments": [entry.model_dump() for entry in assessments],
                                            }))
 
     def query_sales_data(self, **params) -> dict:
-        intent = Intent.parse(params, self.question)
-        if intent.kind in ("actuals", "why") and not intent.unsupported:
-            if intent.product and intent.product.casefold() in self.data.event_names and not intent.period:
-                raise ValueError("活动不是月报对象，请先解析活动窗口再查日销售。")
-            stores = {store.casefold() for store in self.data.stores if mentions_store(self.question, store)}
-            if stores and stores != {(intent.store or "").casefold()}:
-                raise ValueError("查询没有保留原话的单店范围，请在 store 中明确指定门店，不能放宽范围。")
+        intent = Intent.parse(params)
         cache = self.state.monthly_cache
         key = json.dumps(asdict(intent), ensure_ascii=False, sort_keys=True)
         if key not in cache:
             cache[key] = self._record(self.monthly(intent))
+        else:
+            evidence_id = cache[key]["evidence_id"]
+            report = self.state.evidence.get(evidence_id)
+            if report is None:
+                raise ValueError("该月度缓存已失效，不能再次选择。")
+            self.validate_evidence({evidence_id: report})
+            self.state.latest = evidence_id
         return cache[key]
 
     def _campaign_reference(self, args: WindowArgs) -> tuple[str, int, int | None]:
         event = campaign_event(self.data, args.event)
-        year = args.year or self.year
+        year = args.year
         base = None
         if args.comparison == "explicit":
             if len(args.baseline) != 4 or not args.baseline.isascii() or not args.baseline.isdecimal():
                 raise ValueError("指定活动基期时请提供四位年份。")
             base = int(args.baseline)
-        elif args.comparison is not None:
+        elif args.comparison == "previous_year":
             base = year - 1
         if base is not None and not 1 <= base < year:
             raise ValueError("活动比较年份必须早于本期。")
         return event, year, base
 
-    def _product_labels(self, products: list[str] | None) -> tuple[str, ...] | None:
-        return tuple(activity_reference(product, self.question) for product in products) if products else None
-
     def get_delivery_products(self, products: list[str] | None = None) -> dict:
         state = self.state
-        labels = self._product_labels(products)
+        labels = tuple(products) if products is not None else None
         try:
             if state.catalogue is None:
                 state.catalogue = self.data.delivery_products()
@@ -1134,7 +1263,7 @@ class RequestTools:
             self._discard_daily()
             state.window = {"window_id": f"window_{uuid4().hex}", **contract}
         state.fiscal_pending = None
-        return {key: value for key, value in state.window.items() if key != "inherited_question"} | {"status": "ok"}
+        return {**state.window, "status": "ok"}
 
     def resolve_sales_window(self, **params) -> dict:
         args = WindowArgs.model_validate(params)
@@ -1142,7 +1271,8 @@ class RequestTools:
             return self._fiscal_time(args)
         event, year, base_year = self._campaign_reference(args)
         self.state.fiscal_pending = None
-        if args.require_comparison and base_year is None:
+        self.state.continued_from = None
+        if args.require_comparison and args.comparison is None:
             self._discard_daily()
             self.state.window = None
             issue = self._record(Report("needs_input", (), ("请确认活动比较基期，例如去年同期。未读取销售实绩。",),
@@ -1155,15 +1285,20 @@ class RequestTools:
             self.state.window = None
             raise
         base, note = None, None
-        if base_year is not None:
-            try:
+        try:
+            if args.comparison == "previous_period":
+                base_year = self.data.previous_campaign_year(event, year)
+                if base_year is None:
+                    note = "无法完成所请求的对比：日历没有登记上一次同名活动。"
+            if base_year is not None:
                 start, end = campaign_window(self.data, event, base_year)
+                if end >= first:
+                    raise ValueError("比较场次必须早于本期。")
                 base = [event, str(start), str(end)]
-            except ValueError as exc:
-                note = f"无法完成所请求的对比：{campaign_failure(self.data, exc).notes[0]}"
+        except ValueError as exc:
+            note = f"无法完成所请求的对比：{campaign_failure(self.data, exc).notes[0]}"
         return self._save_window({"kind": args.kind, "current": [event, str(first), str(last)], "baseline": base,
-                                  "baseline_note": note, "sources": ["data/business_terms.csv", "data/campaign_windows.csv"],
-                                  "inherited_question": None}, args)
+                                  "baseline_note": note, "sources": ["data/business_terms.csv", "data/campaign_windows.csv"]}, args)
 
     def _fiscal_time(self, args: WindowArgs) -> dict:
         state = self.state
@@ -1172,6 +1307,7 @@ class RequestTools:
         inherit = period is None and comparison is not None and bool(pending.get("week"))
         request_question = pending["question"] if inherit else self.question
         period = pending["week"] if inherit else period
+        state.continued_from = request_question if inherit else None
         state.fiscal_pending = None
         source = "财务日历：data/fiscal_weeks.csv。"
 
@@ -1219,8 +1355,7 @@ class RequestTools:
             base_start, base_end = weeks[base]
             baseline = [base, str(base_start), str(base_end)]
         return self._save_window({"kind": args.kind, "current": [current, str(start), str(end)], "baseline": baseline,
-                                  "baseline_note": None, "sources": ["data/fiscal_weeks.csv"],
-                                  "inherited_question": request_question if inherit else None}, args)
+                                  "baseline_note": None, "sources": ["data/fiscal_weeks.csv"]}, args)
 
     def _get_window(self, window_id: str) -> dict:
         window = self.state.window
@@ -1228,29 +1363,16 @@ class RequestTools:
             raise ValueError("日销售需要本次已回传且仍有效的时间句柄。")
         return window
 
-    def _confirmed_day(self, selected: str) -> str:
-        if _iso_day(selected) is None:
-            raise ValueError("单日查询需要有效的 YYYY-MM-DD 日期。")
-        literal_days = {value for value in _explicit_references(self.question) if _iso_day(value) is not None}
-        if literal_days and literal_days != {selected}:
-            raise CampaignIssue("needs_input", "单日查询与原问的明确 ISO 日期矛盾；请保留日期范围或澄清。")
-        return selected
-
     def daily_contract(self, args: DailyArgs) -> dict:
         if args.unsupported:
             raise CampaignIssue("unsupported", "不支持所指定的限制，不扩大查询。")
         if args.window_id is not None:
             window = self._get_window(args.window_id)
         else:
-            day = self._confirmed_day(args.day)
-            window = {"kind": "day", "current": ["", day, day], "baseline": None}
-        inherited = window.get("inherited_question") or ""
-        scope_text = f"{self.question}\n{inherited}"
-        stated_regions = ({area for area in self.data.regions if area in self.question}
-                          or {area for area in self.data.regions if area in inherited})
-        if (args.region is not None and args.region not in self.data.regions) or (stated_regions and stated_regions != {args.region}):
-            raise CampaignIssue("needs_input", "请保留原问指定的唯一地区，不能扩大为全区。")
-        store_requested = args.store is not None or any(mentions_store(scope_text, store) for store in self.data.stores)
+            window = {"kind": "day", "current": ["", args.day, args.day], "baseline": None}
+        if args.region is not None and args.region not in self.data.regions:
+            raise CampaignIssue("needs_input", "所选地区未登记。")
+        store_requested = args.store is not None
         campaign_delivery = window["kind"] == "campaign" and args.channel == "delivery"
         eligible_only = args.scope_id is not None
         if eligible_only:
@@ -1265,8 +1387,6 @@ class RequestTools:
         if eligible_only:
             skus, subject = tuple(self.state.skus), "适售商品"
         if args.product is not None:
-            if args.product not in scope_text:
-                raise ValueError("所查商品必须对应用户原话。")
             alias = self.aliases.get(args.product.casefold())
             matches = {alias} if alias else self.data.subject_matches(args.product)
             if len(matches) != 1:
@@ -1277,8 +1397,6 @@ class RequestTools:
                 raise ValueError("指定商品与已核验的适售范围不一致。")
             skus = selected
             subject = target if target in self.data.categories else f"{self.data.products[target].name}（{target}）"
-        elif not eligible_only and any(name in scope_text.casefold() for name in self.data.subjects):
-            raise CampaignIssue("needs_input", "请保留原问指定的商品或品类，不能扩大为全部商品。")
         metrics = campaign_metrics(self.data, tuple(args.metrics) if args.metrics else None)
         filters = tuple(name for name, enabled in (("sku", args.product is not None or eligible_only),
                                                    ("region", args.region is not None), ("store", store_requested),
@@ -1338,6 +1456,9 @@ class RequestTools:
                 raise ValueError("取证更新后，请基于新的依据重新核查，不引用之前的核查结论。")
             if subject.status != "complete":
                 return subject.status
+            if state.requested_waybill and any(report.knowledge_gap is not None and key not in state.invalid_evidence
+                                               and key not in reports for key, report in state.evidence.items()):
+                raise ValueError("政策后端不可用时，请引用本轮限制回执并说明核查缺口。")
             return "partial" if state.requested_waybill else "needs_input"
         policy_ids = set(checked["policy_evidence_ids"])
         if not self.has_current_case_plan(state) or not set(state.case_policy_ids) <= policy_ids:
@@ -1359,14 +1480,20 @@ class RequestTools:
         if not isinstance(narrative, str):
             raise ValueError("非个案报告的 narrative 须是文本。")
         if state.request_intent == "support_info":
-            dates = set(state.policy_dates or ())
-            consulted = {receipt["as_of"] for report in reports.values()
-                         if (receipt := report.wiki_policy or report.wiki_index or report.retrieval) is not None}
-            if dates - consulted:
-                raise ValueError("还未查完本轮确认的所有适用日期，请补查后再报告。")
-            covered = {receipt["as_of"] for report in reports.values() if report.status == "complete"
-                       and (receipt := report.wiki_policy or report.retrieval) is not None}
-            return "complete" if dates <= covered else "partial" if covered else "insufficient_data"
+            required = set(state.knowledge_targets)
+            consulted, covered = set(), set()
+            for report in reports.values():
+                if (key := self._knowledge_pair(report)) is None:
+                    continue
+                if (report.knowledge_gap and report.knowledge_gap["reason"] == "search_limit"
+                        and state.support_searches < MAX_SUPPORT_SEARCHES):
+                    raise ValueError("本轮仍有检索次数，不能用次数限制回执替代查证。")
+                consulted.add(key)
+                if report.status == "complete" and (report.wiki_policy is not None or report.retrieval is not None):
+                    covered.add(key)
+            if not required or required - consulted:
+                raise ValueError("还未引用本轮确认的所有资料类型与日期的取证或限制回执。")
+            return "complete" if required <= covered else "partial" if required & covered else "insufficient_data"
         status = reports[state.latest].status
         return "partial" if status == "complete" and any(r.status != "complete" for r in reports.values()) else status
 
@@ -1382,4 +1509,5 @@ class RequestTools:
         else:
             body += "\n\n核验数据与来源：\n" + "\n\n".join(report.render() for report in reports.values())
         rule = None if case else self._loaded_rule() if self.support is not None else self.read_rule_receipt("sales")
-        return ReportDraft(Reply(status, body), reports, rule, self.state.continued_from)
+        return ReportDraft(Reply(status, body), reports, rule, self.state.continued_from,
+                           knowledge_targets=self._knowledge_targets_wire(self.state))

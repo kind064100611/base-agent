@@ -19,7 +19,8 @@ from tests.test_agent import finish, tool_message
 
 READ = "read_section_chunks"
 TODAY = date(2026, 12, 29)
-ROUTE_ARGS = {"intent": "support_info", "policy_dates": []}
+TARGETS = [{"kind": "help", "as_of": str(TODAY)}]
+ROUTE_ARGS = {"intent": "support_info", "knowledge_targets": TARGETS}
 RULE_ARGS = {"rule_id": "support_info"}
 PLAN_ARGS = {"steps": [{"tools": [SUPPORT_SEARCH], "action": "查找帮助；如证据尚不足，按来源顺序续读。"},
                        {"tools": [FINISH], "action": "汇总已核验的资料。"}]}
@@ -116,9 +117,10 @@ class SupportCursorTests(unittest.TestCase):
             if turn == 7:
                 self.assertEqual(offered, {"review_report"})
                 audit = json.loads(request["messages"][0]["content"])
+                self.assertEqual(audit["knowledge_targets"], TARGETS)
                 self.assertEqual(set(audit["evidence"]), set(evidence_ids))
                 self.assertNotIn(HELP_TAIL, json.dumps(audit, ensure_ascii=False))
-                return tool_message(("review_report", {"approved": True, "scope_matches": True, "issue": ""}))
+                return tool_message(("review_report", {"approved": True, "scope_matches": True, "answer_complete": True, "issue": ""}))
 
             feedback = request["messages"][-1]["content"][0]
             self.assertFalse(feedback.get("is_error", False), feedback["content"])

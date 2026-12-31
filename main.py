@@ -17,7 +17,7 @@ from gateway import MAX_MODEL_TOKENS, Gateway
 from knowledge_runtime import KnowledgeRefresh
 from query_scope import is_month
 from rag_tool.knowledge import SupportKnowledge
-from session import DEFAULT_SESSION_DB, SessionStore
+from session import DEFAULT_SESSION_DB, SessionStore, safe_tool_arguments
 from waybills import read_waybills
 from wiki_tool import PolicyWiki
 
@@ -60,7 +60,8 @@ def parse_sales(text: str) -> Intent:
     metric = fields.get("metric")
     return Intent("why" if kind == "原因" else "actuals", product=subject, period=period,
                   region="all" if region == "全部" else region, comparison=comparison,
-                  metrics=(metric,) if metric else None, store=fields.get("store"))
+                  metrics=(metric,) if metric else None, store=fields.get("store"),
+                  analysis_breakdown="region" if kind == "原因" else None)
 
 
 def catalog(data: BusinessData) -> str:
@@ -237,7 +238,8 @@ def main() -> None:
             tool_rounds.append(len(calls))
             suffix = "（本批未执行）" if rejected else ""
             lines = [f"[模型第 {turn} 轮] {len(calls)} 个工具请求{suffix}"]
-            lines.extend(f"  {name} {json.dumps(params, ensure_ascii=False)}" for name, params in calls.items())
+            lines.extend(f"  {name} {json.dumps(safe_tool_arguments(name, params), ensure_ascii=False)}"
+                         for name, params in calls.items())
             print("\n".join(lines), flush=True)
 
         agent.on_model_plan = show_model_plan

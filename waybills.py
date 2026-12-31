@@ -1,5 +1,7 @@
 """Host-side waybill records; not part of the document index."""
+from collections.abc import Iterable
 from datetime import date
+from hashlib import sha256
 import json
 from pathlib import Path
 from typing import Annotated, Literal
@@ -29,6 +31,15 @@ class Waybill(BaseModel):
     delivery_proof: ProofRef | None = None
     loss_proof: ProofRef | None = None
     sender_approval: ProofRef | None = None
+
+
+def waybill_revision(item: Waybill) -> str:
+    return sha256(item.model_dump_json().encode()).hexdigest()
+
+
+def waybill_list_revision(records: Iterable[Waybill], customer: str) -> str:
+    entries = sorted((item.id, waybill_revision(item)) for item in records if item.owner == customer)
+    return sha256(json.dumps(entries, separators=(",", ":")).encode()).hexdigest()
 
 
 def read_waybills(root: Path) -> dict[str, Waybill]:

@@ -277,6 +277,21 @@ class BusinessData:
             raise ValueError(f"{where}: 活动窗口应为两个有序的 YYYY-MM-DD 日期")
         return first, last
 
+    def previous_campaign_year(self, event: str, year: int) -> int | None:
+        """Return the last registered occurrence before the selected campaign year."""
+        previous = None
+        for where, (name, season, _, _) in csv_rows(
+            self.root / "campaign_windows.csv", ["event", "year", "start_date", "end_date"]
+        ):
+            if name != event:
+                continue
+            if not is_month(f"{season}-01"):
+                raise ValueError(f"{where}: 活动年份无效。")
+            candidate = int(season)
+            if candidate < year and (previous is None or candidate > previous):
+                previous = candidate
+        return previous
+
     def fiscal_weeks(self) -> dict[str, tuple[date, date]]:
         path = self.root / "fiscal_weeks.csv"
         weeks = {}
