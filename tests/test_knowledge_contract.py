@@ -28,7 +28,7 @@ class KnowledgeContractTests(unittest.TestCase):
 
     @staticmethod
     def run_tool(tools, name, **args):
-        tools.prepare_batch({name: args})
+        tools.prepare_batch([(name, args)])
         return tools.invoke(name, args)
 
     def plan(self, tools, *names):

@@ -65,12 +65,12 @@ class SupportCursorTests(unittest.TestCase):
         tools = RequestTools("请查自提包裹帮助。", TODAY.year, self.data, Mock(),
                              today=TODAY, support=self.kb, customer="customer-alice")
         for name, args in ((ROUTE, ROUTE_ARGS), (BUSINESS_RULE, RULE_ARGS), (PLAN, PLAN_ARGS)):
-            tools.prepare_batch({name: args})
+            tools.prepare_batch([(name, args)])
             tools.invoke(name, args)
         return tools
 
     def invoke(self, tools, name, args):
-        tools.prepare_batch({name: args})
+        tools.prepare_batch([(name, args)])
         return tools.invoke(name, args)
 
     @staticmethod

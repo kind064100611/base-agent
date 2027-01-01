@@ -143,6 +143,8 @@ def render_trace(history: Iterable[StateSnapshot], question: str) -> Reply:
                 fields = ("status", "reason", "window_id", "current", "baseline", "scope_id", "skus", "evidence_id", "source",
                           "intent", "waybill_number", "rule_id", "rule_source", "rule", "policy_evidence_ids")
                 summary = {field: result[field] for field in fields if field in result}
+                if asset := result.get("asset"):
+                    summary["asset"] = {key: asset[key] for key in ("asset_id", "revision", "source")}
                 if message.name in ("finish_report", "verify_support_case"):
                     summary.pop("reason", None)
                 summary.update({field: report[field] for field in ("source", "source_selection",

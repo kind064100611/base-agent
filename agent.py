@@ -7,7 +7,8 @@ from pathlib import Path
 from typing import Callable, Literal, Protocol, Sequence
 
 from campaign import CampaignPlan
-from data_tool.sales import METRIC_VERSION, SOURCE, BusinessData, Metric, Sales, SourceCapabilityError, delta
+from data_tool.assets import asset_citation, metadata_citation
+from data_tool.sales import BusinessData, Metric, Sales, SourceCapabilityError, delta
 from data_tool.query_scope import NEEDS_BASELINE, baseline, is_comparison, is_month
 
 
@@ -147,7 +148,8 @@ class Report:
     waybill_list_revision: str | None = None
 
     def render(self) -> str:
-        return "\n".join(filter(None, (*self.facts, *self.notes, self.source)))
+        refs = self.source_selection.get("assets", ()) if self.sales and self.source_selection else ()
+        return "\n".join(filter(None, (*self.facts, *self.notes, self.source, metadata_citation(refs))))
 
 
 @dataclass(frozen=True)
@@ -276,8 +278,7 @@ class CampaignSales:
                 facts.append(f"两期活动窗口比较：{change}。")
         return Report("partial" if notes else "complete", tuple(facts), notes,
                       f"来源：data/business_terms.csv、data/campaign_windows.csv、"
-                      f"data/products.csv、data/delivery_products.csv、{'、'.join(files)}；"
-                      f"指标口径：{METRIC_VERSION}（data/metrics.csv）。",
+                      f"data/products.csv、data/delivery_products.csv、{'、'.join(files)}。",
                       SalesEvidence("day", self.sales.period, self.skus, "delivery", metric_values(self.sales, self.metrics),
                                     base.period if base else None, metric_values(base, self.metrics) if base else ()),
                       source_selection=selection)
@@ -299,7 +300,7 @@ def campaign_report(data: BusinessData, plan: CampaignPlan, show_plan: Callable[
 
 
 def daily_report(data: BusinessData, intent: Intent, aliases: dict[str, str]) -> Report:
-    selection = None
+    selection = alias = None
     try:
         region = None if intent.region in (None, "all") else intent.region
         if region is not None and region not in data.regions:
@@ -308,8 +309,7 @@ def daily_report(data: BusinessData, intent: Intent, aliases: dict[str, str]) ->
             raise CampaignIssue("unsupported", "这个日级查询尚不支持指定比较或变化拆解，未改成只查本期。")
         metrics = campaign_metrics(data, intent.metrics)
         if intent.product:
-            alias = aliases.get(intent.product.casefold())
-            matches = {alias} if alias else data.subject_matches(intent.product)
+            matches, alias = data.resolve_subject(intent.product, aliases)
             if len(matches) != 1:
                 raise CampaignIssue("needs_input", f"无法确认商品「{intent.product}」；请指定唯一商品名或 SKU。")
             target = next(iter(matches))
@@ -326,14 +326,14 @@ def daily_report(data: BusinessData, intent: Intent, aliases: dict[str, str]) ->
             raise CampaignIssue("insufficient_data", "所查商品在该时段尚未上市。")
         filters = tuple(key for key, supplied in (("sku", intent.product), ("region", region), ("store", intent.store))
                         if supplied)
-        selection = data.select_sales_source("campaign" if event else "day", metrics, filters=filters)
+        selection = data.select_sales_source("campaign" if event else "day", metrics, filters=filters, subject_alias=alias)
         reader = data.sales_reader(selection, "daily")
         sales, files = reader(first, last, skus, **({"region": region} if region else {}))
     except (FileNotFoundError, ValueError) as exc:
         return replace(campaign_failure(data, exc), source_selection=selection)
     period = str(first) if first == last else sales.period
     context = "".join(f"{value}｜" for value in (region, event) if value)
-    source = f"来源：日销售（{'、'.join(files)}）；指标口径：{METRIC_VERSION}（data/metrics.csv）。"
+    source = f"来源：日销售（{'、'.join(files)}）。"
     return Report("complete", (f"{subject}｜{context}{period}｜全渠道", fmt_sales(sales, metrics) + "。"), (), source,
                   SalesEvidence("day", period, skus, "all", metric_values(sales, metrics), region=region),
                   source_selection=selection)
@@ -441,7 +441,7 @@ def window_sales_report(data: BusinessData, window: dict, skus: Sequence[str], m
                 facts.extend(rows)
                 notes.extend(("各渠道贡献百分点＝该渠道差额 ÷ 全渠道基期总量 × 100；这是对变化的拆解，不是渠道自身增幅或下滑原因。",
                               "仅有销售实绩，缺少促销、客流等证据，无法确认经营原因。"))
-    source = f"来源：日销售（{'、'.join(dict.fromkeys(sources))}）；指标口径：{METRIC_VERSION}（data/metrics.csv）。"
+    source = f"来源：日销售（{'、'.join(dict.fromkeys(sources))}）。"
     evidence = SalesEvidence(kind if kind != "campaign" else "day", period, current_skus, channel,
                              metric_values(actuals, metrics), base_period, metric_values(base, metrics) if base else (),
                              region=region, by_channel=contributions, comparison=comparison)
@@ -464,8 +464,9 @@ def build_report(data: BusinessData, intent: Intent, aliases: dict[str, str]) ->
         if term not in data.definitions:
             return note("在当前知识库里没找到这个定义，无法确认。", "insufficient_data")
         definition, path = data.definitions[term]
-        version = "业务术语库" if path == "data/business_terms.csv" else METRIC_VERSION
-        return Report("complete", (f"{term}：{definition}",), (), f"来源：{path}（{version}）。")
+        if metric := data.metric_names.get(term):
+            path = asset_citation(data.get_asset(f"metric:{metric.id}"))
+        return Report("complete", (f"{term}：{definition}",), (), f"来源：{path}。")
     if intent.day or intent.event:
         return daily_report(data, intent, aliases)
     if intent.metrics is not None and any(label not in data.metric_names for label in intent.metrics):
@@ -474,8 +475,7 @@ def build_report(data: BusinessData, intent: Intent, aliases: dict[str, str]) ->
                if intent.metrics is not None else tuple(data.metrics.values()))
     if not intent.product:
         return note("要查哪款商品或品类？请提供商品名称或 SKU，也可提供品类名。")
-    alias = aliases.get(intent.product.casefold())
-    candidates = {alias} if alias else data.subject_matches(intent.product)
+    candidates, alias = data.resolve_subject(intent.product, aliases)
     if len(candidates) != 1:
         return note("找到多个同名商品或品类，请选择：" + "、".join(sorted(candidates)) + "。" if candidates else
                     "没找到这款商品或品类，请核对名称或提供 SKU。")
@@ -509,14 +509,13 @@ def build_report(data: BusinessData, intent: Intent, aliases: dict[str, str]) ->
     def source_for(*periods: str) -> str:
         files = "、".join(f"data/sales/{period}.csv" for period in dict.fromkeys(periods) if period in data.periods)
         store_source = "；门店目录：data/stores.csv" if store is not None else ""
-        return (f"来源：{SOURCE}（{files or '未找到对应月份文件'}）；"
-                f"指标口径：{METRIC_VERSION}（data/metrics.csv）{store_source}。")
+        return f"来源：月销售（{files or '未找到对应月份文件'}）{store_source}。"
 
     filters = tuple(key for key, supplied in (("sku", target), ("region", region), ("store", store)) if supplied)
     try:
         selection = data.select_sales_source("month", metrics, filters=filters,
                                              groups=("region",) if breakdown and base_period is not None else (),
-                                             compare=base_period is not None)
+                                             compare=base_period is not None, subject_alias=alias)
     except SourceCapabilityError as exc:
         return note(str(exc), "unsupported")
     reader = data.sales_reader(selection, "category" if category else "monthly")
@@ -607,9 +606,9 @@ class Agent:
             intent = replace(intent, inherit=(), **{field: getattr(old, field) for field in intent.inherit})
         report = build_report(self.data, intent, self.aliases)
         # A personal alias is resolved once for the task; changing it later must not reinterpret history.
-        canonical = self.aliases.get(intent.product.casefold()) if intent.product else None
-        if canonical:
-            intent = replace(intent, product=canonical)
+        alias = self.data.personal_alias(intent.product, self.aliases) if intent.product else None
+        if alias:
+            intent = replace(intent, product=alias["details"]["target"])
         usable = report.status in ("complete", "partial") or (report.status == "needs_input" and bool(report.facts))
         return report, intent if usable else None
 

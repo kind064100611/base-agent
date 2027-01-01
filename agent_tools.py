@@ -17,6 +17,7 @@ from agent import (INHERIT_FIELDS, CampaignIssue, Intent, IntentError, PlanPrevi
                    campaign_failure, campaign_metrics, campaign_skus, campaign_window,
                    window_sales_report)
 from campaign import PRODUCTS
+from data_tool.assets import metadata_citation
 from data_tool.query_scope import NEEDS_BASELINE
 from data_tool.sales import BusinessData, SourceCapabilityError
 from data_tool.waybills import WAYBILL_SOURCE, Waybill, read_waybills, waybill_list_revision, waybill_revision
@@ -42,11 +43,13 @@ WIKI_INDEX = "list_wiki_index"
 WIKI_LOOKUP = "lookup_wiki"
 CASE_CHECK = "verify_support_case"
 BUSINESS_RULE = "get_business_rule"
+GET_ASSET = "get_asset"
 ROUTE = "route_request"
 SUPPORT_CASE = "support_case"
-SALES_PLAN_TOOLS = {MONTHLY, WINDOW, PRODUCTS, SALES, FINISH}
+SALES_PLAN_TOOLS = {GET_ASSET, MONTHLY, WINDOW, PRODUCTS, SALES, FINISH}
 UNMATCHED_INTENTS = {"general", "unmatched_business", "clarify"}
 RuleId = Annotated[str, StringConstraints(pattern=receipts.RULE_ID["pattern"])]
+MAX_ASSET_LOOKUPS_PER_BATCH = 4
 MAX_SUPPORT_SEARCHES = 2
 MAX_SECTION_READS = 2
 SUPPORT_SEARCH_LIMIT = "本轮资料检索已达上限；用有效证据收尾，缺条款就说明缺口。"
@@ -214,6 +217,11 @@ class BusinessRuleArgs(Args):
     rule_id: RuleId = Field(description="本轮 route_request 回执中已匹配的规则 ID。")
 
 
+class AssetArgs(Args):
+    asset_id: Annotated[str, Field(min_length=1)] = Field(
+        description="共享资产用 catalog.asset_catalog 的完整 ID，例如 metric:net_units；个人词典用 alias:<用户说的别名> 精确查询。")
+
+
 class CaseCondition(Args):
     check: RuleId = Field(description="给这个政策条件或例外指定唯一的短 ID。")
     policy_evidence_id: Annotated[str, StringConstraints(pattern=receipts.EVIDENCE_ID["pattern"])]
@@ -305,7 +313,7 @@ class PlanAction(Args):
 
 
 class PlanStep(PlanAction):
-    tools: Annotated[list[Literal[MONTHLY, WINDOW, PRODUCTS, SALES, FINISH, MY_WAYBILLS, WAYBILL, SUPPORT_SEARCH,
+    tools: Annotated[list[Literal[GET_ASSET, MONTHLY, WINDOW, PRODUCTS, SALES, FINISH, MY_WAYBILLS, WAYBILL, SUPPORT_SEARCH,
                                   SECTION_READ, WIKI_INDEX, WIKI_LOOKUP, CASE_CHECK]],
                      Field(min_length=1, max_length=2)]
 
@@ -345,6 +353,7 @@ RESULT_VALIDATORS = {
                                            plan_capabilities=receipts.array(receipts.obj(name=receipts.RULE_ID,
                                                                                        purpose=receipts.NONEMPTY)))),
     BUSINESS_RULE: receipts.validator(receipts.BUSINESS_RULE),
+    GET_ASSET: receipts.validator(receipts.ASSET_RESULT),
     SALES: receipts.validator(receipts.SALES_RESULT),
     WINDOW: receipts.validator({"anyOf": [receipts.WINDOW, receipts.LIMITED_EVIDENCE]}),
     PRODUCTS: receipts.validator({"anyOf": [receipts.PRODUCTS, receipts.LIMITED_EVIDENCE]}),
@@ -443,6 +452,9 @@ class RequestTools:
         self.tools = {tool.name: tool for tool in (
             StructuredTool.from_function(self.submit_plan, args_schema=PlanArgs,
                                          description="展示并记录模型拟定的工作计划，不执行工具、不等待用户确认。若回执显示缺少计划，可用已列出的可规划工具拟定计划；若拟做的动作改变，可更新计划。"),
+            StructuredTool.from_function(self.get_asset, args_schema=AssetArgs,
+                                         description="精确读取共享销售元数据或当前个人词典中的一个别名资产，不读实绩、不替代 get_business_rule。"
+                                                     f"每批最多查 {MAX_ASSET_LOOKUPS_PER_BATCH} 项，可与独立的窗口或适售目录查询同批。"),
             StructuredTool.from_function(self.query_sales_data, args_schema=MonthlyArgs,
                                          description="返回自然月销售汇总或已登记术语的定义。"),
             StructuredTool.from_function(self.resolve_sales_window, args_schema=WindowArgs,
@@ -474,7 +486,7 @@ class RequestTools:
         )}
 
     def available(self, ledger: ToolState) -> set[str]:
-        allowed = {PLAN, MONTHLY, WINDOW, SALES} | ledger.planned_tools.intersection(SALES_PLAN_TOOLS)
+        allowed = {PLAN, GET_ASSET, MONTHLY, WINDOW, SALES} | ledger.planned_tools.intersection(SALES_PLAN_TOOLS)
         if self.support is not None:
             intent = ledger.request_intent
             if intent is None:
@@ -493,9 +505,11 @@ class RequestTools:
             elif ledger.loaded_business_rule is None:
                 return {BUSINESS_RULE, ROUTE} if intent == "support_info" else {BUSINESS_RULE}
             elif not ledger.planned_tools:
+                if intent == "sales":
+                    return {PLAN, GET_ASSET}
                 return {PLAN, ROUTE} if intent == "support_info" else {PLAN}
             elif intent == "sales":
-                allowed = (ledger.planned_tools & SALES_PLAN_TOOLS) | {PLAN}
+                allowed = (ledger.planned_tools & SALES_PLAN_TOOLS) | {PLAN, GET_ASSET}
             elif intent == "support_info":
                 allowed = {PLAN, ROUTE} | (self._support_plan_tools(ledger) - {SECTION_READ})
             elif intent == "waybill":
@@ -632,14 +646,20 @@ class RequestTools:
         return [{"name": tool.name, "description": tool.description,
                  "input_schema": tool.get_input_schema().model_json_schema()} for tool in self.tools.values()]
 
-    def prepare_batch(self, calls: dict[str, dict]) -> None:
-        actions = calls.keys()
+    def prepare_batch(self, batch: list[tuple[str, dict]]) -> None:
+        calls = {name: args for name, args in batch if name != GET_ASSET}
+        assets = [args for name, args in batch if name == GET_ASSET]
+        actions = set(calls) | ({GET_ASSET} if assets else set())
+        if len(batch) != len(calls) + len(assets):
+            raise ValueError("本批未执行：除 get_asset 外，同一个工具每批只能调用一次。")
         if SUPPORT_SEARCH in actions and self.state.support_searches >= MAX_SUPPORT_SEARCHES:
             raise ValueError(SUPPORT_SEARCH_LIMIT)
-        if PLAN in actions and len(actions) != 1:
+        if PLAN in actions and len(batch) != 1:
             raise ValueError("计划必须单独一轮提交；本批未读取业务数据。")
-        if len(actions) > 1 and actions != {WINDOW, PRODUCTS}:
-            raise ValueError("本批未执行：只有活动窗口和外卖商品可以同批；有依赖的工具须等待前置结果。")
+        if len(assets) > MAX_ASSET_LOOKUPS_PER_BATCH:
+            raise ValueError(f"本批未执行：每批最多读取 {MAX_ASSET_LOOKUPS_PER_BATCH} 项元数据。")
+        if len(batch) > 1 and actions - {GET_ASSET, WINDOW, PRODUCTS}:
+            raise ValueError("本批未执行：只有独立的元数据、时间窗口与适售目录查询可以同批；有依赖的工具须等待前置结果。")
         if self.support is not None:
             if actions - self.available(self.state):
                 if prerequisite := self.pending_prerequisite(self.state):
@@ -649,6 +669,8 @@ class RequestTools:
                 raise ValueError("工具不适用于当前意图或阶段：先匹配规则，再加载规则和提交计划。")
             if self.state.request_intent in self.rule_scopes and not actions & {BUSINESS_RULE, ROUTE}:
                 self._loaded_rule()
+        for args in assets:
+            AssetArgs.model_validate(args)
         if MY_WAYBILLS in actions and not self._can_list_waybills():
             raise ValueError("查询名下运单前，先单独展示包含列单的执行计划。")
         if WAYBILL in actions:
@@ -660,7 +682,7 @@ class RequestTools:
                 and WINDOW not in self.state.planned_tools):
             raise ValueError("财务周期对比须先单独提交并展示计划；基期未确认也先展示计划，再核验时间条件。")
         if PRODUCTS in actions:
-            if not actions <= self.state.planned_tools:
+            if not calls.keys() <= self.state.planned_tools:
                 raise ValueError("请先单独提交并展示覆盖适售目录的计划。")
             ProductsArgs.model_validate(calls[PRODUCTS])
             if window is not None:
@@ -928,6 +950,11 @@ class RequestTools:
         self.state.loaded_business_rule = receipt
         return receipt
 
+    def get_asset(self, asset_id: str) -> dict:
+        if GET_ASSET not in self.available(self.state):
+            raise ValueError("本轮未开放销售元数据；请先匹配并读取销售规则。")
+        return {"status": "asset_loaded", "asset": self.data.get_asset(asset_id, aliases=self.aliases)}
+
     def _support_report(self, report: Report) -> dict:
         return self._record(replace(report, domain="support"))
 
@@ -981,6 +1008,8 @@ class RequestTools:
                     if report.wiki_index is not None:
                         validate_directory(wiki, report.wiki_index, customer=self.customer, tenant_id=tenant)
                 self._validate_waybill(report)
+                if report.source_selection:
+                    self.data.validate_asset_refs(report.source_selection["assets"], aliases=self.aliases)
                 dependencies = [parent for parent in (report.cursor_from, report.wiki_from) if parent is not None]
                 if check_result := report.case_check:
                     if (check_result["waybill_evidence"] != state.case_waybill_evidence
@@ -1406,9 +1435,9 @@ class RequestTools:
         skus, subject = tuple(self.data.products), "全部商品"
         if eligible_only:
             skus, subject = tuple(self.state.skus), "适售商品"
+        alias = None
         if args.product is not None:
-            alias = self.aliases.get(args.product.casefold())
-            matches = {alias} if alias else self.data.subject_matches(args.product)
+            matches, alias = self.data.resolve_subject(args.product, self.aliases)
             if len(matches) != 1:
                 raise CampaignIssue("needs_input", "无法确认商品；请指定唯一的商品、SKU 或品类。")
             target = next(iter(matches))
@@ -1423,7 +1452,8 @@ class RequestTools:
                                                    ("channel", args.channel != "all")) if enabled)
         selection = self.data.select_sales_source(window["kind"], metrics, filters=filters,
                                                   groups=("channel",) if args.breakdown else (),
-                                                  compare=bool(window.get("baseline") or window.get("baseline_note")))
+                                                  compare=bool(window.get("baseline") or window.get("baseline_note")),
+                                                  subject_alias=alias)
         return {"window": window, "skus": skus, "subject": subject, "region": args.region, "channel": args.channel,
                 "metrics": [metric.name for metric in metrics], "breakdown": args.breakdown, "eligible_only": eligible_only,
                 "source_selection": selection}
@@ -1523,9 +1553,13 @@ class RequestTools:
         body = narrative if isinstance(narrative, str) else narrative.render()
         case = self.is_case_request(self.state)
         if case or self.state.request_intent in (None, "sales", "support_info"):
-            lines = [r.source for r in reports.values() if r.case_check is None and r.source]
+            lines = list(dict.fromkeys(r.source for r in reports.values() if r.case_check is None and r.source))
+            metadata = metadata_citation(ref for r in reports.values() if r.sales and r.source_selection
+                                         for ref in r.source_selection["assets"])
+            if metadata:
+                lines.append(metadata)
             if lines:
-                body += "\n\n核验来源：\n" + "\n".join(dict.fromkeys(lines))
+                body += "\n\n核验来源：\n" + "\n".join(lines)
         else:
             body += "\n\n核验数据与来源：\n" + "\n\n".join(report.render() for report in reports.values())
         rule = None if case else self._loaded_rule() if self.support is not None else self.read_rule_receipt("sales")

@@ -19,7 +19,7 @@ from unittest.mock import Mock, patch
 import anthropic
 
 from agent import Agent, Intent, ModelBudgetExceeded, ModelError, Reply, build_report
-from agent_tools import (CASE_CHECK, FINISH, MONTHLY, MY_WAYBILLS, PLAN, PRODUCTS, ROUTE, SALES, SUPPORT_SEARCH,
+from agent_tools import (CASE_CHECK, FINISH, GET_ASSET, MONTHLY, MY_WAYBILLS, PLAN, PRODUCTS, ROUTE, SALES, SUPPORT_SEARCH,
                          WAYBILL, WINDOW, WIKI_INDEX, WIKI_LOOKUP, BUSINESS_RULE, ReportReview, RequestTools, ToolState)
 from campaign import CampaignPlan
 from data_tool.sales import DAILY_COLUMNS, DEFAULT_DATA, BusinessData, SourceCapabilityError
@@ -287,7 +287,7 @@ class CampaignDeliveryTests(unittest.TestCase):
             offered = {tool["name"] for tool in request["tools"]}
             if send.call_count == 1:
                 self.assertEqual(json.loads(messages[0]["content"])["question"], question)
-                self.assertEqual(offered, {PLAN, MONTHLY, WINDOW, SALES})
+                self.assertEqual(offered, {PLAN, GET_ASSET, MONTHLY, WINDOW, SALES})
                 return tool_message(plan_call())
             calls, feedback = messages[-2]["content"], messages[-1]["content"]
             self.assertEqual({item["tool_use_id"] for item in feedback}, {call["id"] for call in calls})
@@ -432,7 +432,7 @@ class CampaignDeliveryTests(unittest.TestCase):
         window = {"kind": "campaign", "event": "秋奶", "year": 2026}
         with patch.object(data, "campaign_window") as read_window:
             with self.assertRaisesRegex(ValueError, "单独提交.*适售目录的计划"):
-                t.prepare_batch({WINDOW: window, PRODUCTS: {}})
+                t.prepare_batch([(WINDOW, window), (PRODUCTS, {})])
             bad_plan = plan_call()[1]
             bad_plan["steps"][0]["action"] = "无效\x1b[31m动作"
             with self.assertRaises(ValueError):
@@ -448,7 +448,7 @@ class CampaignDeliveryTests(unittest.TestCase):
         with (patch.object(data, "campaign_window") as calendar, patch.object(data, "daily_by_channel") as sales):
             tools.invoke(PLAN, plan)
             args = {"products": ["MT02"]}
-            tools.prepare_batch({PRODUCTS: args})
+            tools.prepare_batch([(PRODUCTS, args)])
             result = tools.invoke(PRODUCTS, args)
         self.assertEqual(tuple(result["skus"]), ("MT02",))
         calendar.assert_not_called()
@@ -1071,7 +1071,7 @@ class DailyDataTests(unittest.TestCase):
             daily.assert_called_once_with(date(2026, 6, 7), date(2026, 6, 7), ("CF01",))
         self.assertIn("净销量 249 件", month.text)
         self.assertIn("净销量 8 件", day.text)
-        self.assertNotIn("249", day.text)
+        self.assertNotIn("净销量 249 件", day.text)
         missing = self.agent.submit(Intent("actuals", product="美式", day="2026-06-08"))
         self.assertEqual(missing.status, "insufficient_data")
         self.assertNotIn("净销量 0 件", missing.text)
@@ -1450,7 +1450,7 @@ class SupportRAGTests(unittest.TestCase):
         self.assertEqual(set(ledger.evidence), {"e1"})
         self.assertIn("净销量 16 件", "\n".join(ledger.evidence["e1"].facts))
         self.assertEqual([{tool["name"] for tool in call.kwargs["tools"]} for call in send.call_args_list[5:9]],
-                         [{ROUTE}, {BUSINESS_RULE}, {PLAN}, {PLAN, MONTHLY}])
+                         [{ROUTE}, {BUSINESS_RULE}, {PLAN, GET_ASSET}, {PLAN, GET_ASSET, MONTHLY}])
         self.assertEqual(len(store.history(store.get("unified"))), 2)
         gateway.customer = "customer-bob"
         self.assertIn("不属于", session_command(agent, gateway, "/resume").text)
@@ -1488,8 +1488,10 @@ class SupportRAGTests(unittest.TestCase):
         self.assertEqual(audit["evidence"], {"e1": observation})
         self.assertEqual(audit["evidence"]["e1"]["sales"]["skus"], ["CF01"])
         self.assertIn("净销量 8 件。", audit["evidence"]["e1"]["facts"])
-        self.assertEqual(reply, Reply("complete", "2026-06-07，经典美式全渠道净销量为 8 件。\n\n核验来源：\n"
-                                     "来源：日销售（data/daily_sales/2026-06-07.csv）；指标口径：metrics@v1（data/metrics.csv）。"))
+        self.assertEqual(reply.status, "complete")
+        self.assertTrue(reply.text.startswith("2026-06-07，经典美式全渠道净销量为 8 件。\n\n核验来源：\n" + observation["source"]))
+        self.assertIn("data/daily_sales/2026-06-07.csv", observation["source"])
+        self.assertIn("data/metrics.csv#net_units@", reply.text)
         self.assertEqual(audit["report"], {"status": reply.status, "text": reply.text})
         self.assertEqual(send.call_count, 6)
 
@@ -1529,7 +1531,7 @@ class SupportRAGTests(unittest.TestCase):
         catalog = json.loads(wire[0]["messages"][0]["content"])["business_rule_catalog"]
         self.assertEqual(set(next(row for row in catalog if row["id"] == "sales")), {"id", "scope"})
         self.assertEqual([{tool["name"] for tool in call["tools"]} for call in wire[:4]],
-                         [{ROUTE}, {BUSINESS_RULE}, {BUSINESS_RULE}, {PLAN}])
+                         [{ROUTE}, {BUSINESS_RULE}, {BUSINESS_RULE}, {PLAN, GET_ASSET}])
         self.assertIn("意图一致", wire[2]["messages"][-1]["content"][0]["content"])
         observed = json.loads(wire[3]["messages"][-1]["content"][0]["content"])
         requirements = "".join(observed["rule"]["requirements"])
@@ -2229,7 +2231,7 @@ class SalesSourceTests(unittest.TestCase):
         self.assertEqual(result["report"]["source_selection"]["id"], "retail_month")
         self.assertEqual(result["report"]["source_selection"]["required"]["measures"], ["cents"])
         self.assertIn("retail_month", command(Agent(None, data), "/knowledge").text)
-        self.assertIn("retail_month", [source["id"] for source in data.intent_catalog()["sales_sources"]])
+        self.assertIn("source:retail_month", [asset["asset_id"] for asset in data.asset_catalog()])
 
     def test_disabled_daily_source_blocks_online_and_offline_reads(self):
         data = self.with_catalog(lambda text: "\n".join(text.splitlines()[:2]) + "\n")
@@ -2765,7 +2767,11 @@ class GatewayTests(unittest.TestCase):
         self.assertEqual(units["sales"]["current"][0]["integer"], 16)
         self.assertEqual(revenue["sales"]["current"][0]["integer"], 16000)
         self.assertEqual(units["source"], revenue["source"])
-        self.assertEqual(reply, Reply("complete", f"{narrative}\n\n核验来源：\n{units['source']}"))
+        self.assertEqual(reply.status, "complete")
+        self.assertTrue(reply.text.startswith(f"{narrative}\n\n核验来源：\n{units['source']}\n元数据："))
+        for citation in ("data/sales/2026-06.csv", "data/sales_sources.csv#sales@", "data/metrics.csv#net_units@",
+                         "data/metrics.csv#net_sales@"):
+            self.assertEqual(reply.text.count(citation), 1, reply.text)
 
     def test_reviewer_rejects_unverified_legacy_direct_answer(self):
         data = BusinessData()
@@ -3118,7 +3124,7 @@ class MessagesProtocolTest(unittest.TestCase):
         self.assertEqual(observation["tool_use_id"], "toolu_test")
         self.assertIn("净销量 16 件", observation["content"])
         body = requests[0][1]
-        self.assertEqual({tool["name"] for tool in body["tools"]}, {PLAN, MONTHLY, WINDOW, SALES})
+        self.assertEqual({tool["name"] for tool in body["tools"]}, {PLAN, GET_ASSET, MONTHLY, WINDOW, SALES})
         self.assertIn(FINISH, [tool["name"] for tool in requests[1][1]["tools"]])
         agent.on_model_plan.assert_not_called()
         self.assertFalse(body["tools"][0]["input_schema"]["additionalProperties"])
@@ -3128,7 +3134,7 @@ class MessagesProtocolTest(unittest.TestCase):
         self.assertIsNone(payload["previous"])
         self.assertEqual(payload["catalog"]["subjects"]["晨光"], ["A01"])
         self.assertIn("2026-06", payload["catalog"]["monthly_files"])
-        self.assertIn("净销量", payload["catalog"]["definitions"])
+        self.assertTrue(any(asset["asset_id"] == "metric:net_units" for asset in payload["catalog"]["asset_catalog"]))
         self.assertNotIn("个人测试别名", content)
         self.assertNotIn("sales", payload["catalog"])
         self.assertIn("本轮日期：2026-12-24。", body["system"])

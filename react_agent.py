@@ -56,7 +56,7 @@ class MessagesModel(BaseChatModel):
     """Translate LangChain messages at the already authorized local proxy boundary."""
 
     request_model: Callable[[str, list[dict], list[dict]], object]
-    decode_calls: Callable[[list], dict[str, tuple[str, dict]]]
+    decode_calls: Callable[[list], list[tuple[str, str, dict]]]
     definitions: dict[str, dict]
 
     @property
@@ -101,14 +101,14 @@ class MessagesModel(BaseChatModel):
             stop_reason, content = getattr(result, "stop_reason", None), getattr(result, "content", None)
             if stop_reason not in ("end_turn", "tool_use") or not isinstance(content, list):
                 raise ModelError("模型未返回完整回复，本轮没有新的工具被执行。", True)
-            calls = self.decode_calls(content) if stop_reason == "tool_use" else {}
+            calls = self.decode_calls(content) if stop_reason == "tool_use" else []
             text = "\n".join(block.text for block in content if getattr(block, "type", None) == "text").strip()
             # Preserve the wire form, but keep token accounting local to graph state.
             wire_content = [block.model_dump(mode="json", exclude_none=True) if hasattr(block, "model_dump")
                             else vars(block).copy() for block in content]
             message = AIMessage(content=text, additional_kwargs={"wire_content": wire_content, **usage},
                                 tool_calls=[{"name": name, "id": call_id, "args": args}
-                                            for name, (call_id, args) in calls.items()])
+                                            for name, call_id, args in calls])
         except ModelError as exc:
             # Malformed responses still consumed tokens; save the receipt, not their tool requests.
             text = "模型未返回可执行结果。"
@@ -162,7 +162,7 @@ def run_react(
     system: str,
     initial_message: str,
     request_model: Callable[[str, list[dict], list[dict]], object],
-    decode_calls: Callable[[list], dict[str, tuple[str, dict]]],
+    decode_calls: Callable[[list], list[tuple[str, str, dict]]],
     review_report: Callable[[ReportDraft], MeteredReview],
     tools: RequestTools,
     trace_tools: ToolTrace,
@@ -448,18 +448,24 @@ def run_react(
                 return {"reply": reply, "jump_to": "end"}
             return {"messages": [HumanMessage(instruction)], "jump_to": "model"}
 
-        arguments = {call["name"]: call["args"] for call in message.tool_calls}
-        actions = {name: args for name, args in arguments.items() if name != PLAN}
+        batch = [(call["name"], call["args"]) for call in message.tool_calls]
+        # Preserve same-name calls for preflight and tracing. Approval still only accepts a single protected read.
+        actions = {name: args for name, args in batch if name != PLAN}
+        traced = {}
+        for index, (name, args) in enumerate(batch, 1):
+            if name != PLAN:
+                label = name if name not in traced else f"{name}[{index}]"
+                traced[label] = safe_tool_arguments(name, args)
         tools.state = deepcopy(ledger)
         needs_approval = state["requires_approval"] and requests_sales(actions)
         try:
-            tools.prepare_batch(arguments)
-            if arguments.keys() - offered_tools(state):
+            tools.prepare_batch(batch)
+            if {name for name, _ in batch} - offered_tools(state):
                 raise ValueError("本轮工具未开放，或已进入只允许提交报告的收尾轮。")
             scope = tools.approval_scope(actions) if needs_approval else None
         except SourceCapabilityError as exc:
             # The daily contract failed before approval or any sales read. Return the same typed gap as the tool.
-            trace_tools(state["turn"], safe_actions(actions), True)
+            trace_tools(state["turn"], traced, True)
             result = tools.record_daily_failure(exc)
             call, = message.tool_calls
             feedback = ToolMessage(json.dumps(result, ensure_ascii=False, allow_nan=False),
@@ -468,7 +474,7 @@ def run_react(
                     "jump_to": "model"}
         except ValueError as exc:
             if actions:
-                trace_tools(state["turn"], safe_actions(actions), True)
+                trace_tools(state["turn"], traced, True)
             feedback = [error_message(call, public_data_error(tools.data, exc)) for call in message.tool_calls]
             return {"messages": feedback, "jump_to": "model"}
         pause = {"question": question, "calls": actions, "turn": state["turn"]}
@@ -485,7 +491,7 @@ def run_react(
                 return {"messages": feedback, "reply": Reply("cancelled", "已拒绝本次工具执行，未读取该批业务数据。"),
                         "jump_to": "end"}
         if actions:
-            trace_tools(state["turn"], safe_actions(actions), False)
+            trace_tools(state["turn"], traced, False)
         return {"approved_calls": frozenset(call["id"] for call in message.tool_calls)}
 
     @after_model(state_schema=ReActState, can_jump_to=["model", "end"])

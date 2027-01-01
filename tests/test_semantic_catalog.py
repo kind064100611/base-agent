@@ -8,9 +8,12 @@ import unittest
 from unittest.mock import Mock, patch
 
 from agent import Agent
-from agent_tools import BUSINESS_RULE, MONTHLY, ROUTE, SALES, WINDOW, RequestTools
+from agent_tools import BUSINESS_RULE, GET_ASSET, MONTHLY, PLAN, ROUTE, SALES, WINDOW, RequestTools
+from data_tool.assets import asset_ref
 from data_tool.sales import DEFAULT_DATA, BusinessData
 from gateway import Gateway
+from main import session_command
+from session import SessionStore
 from tests.test_agent import finish, latest_receipt, tool_message
 
 
@@ -29,6 +32,53 @@ class SemanticCatalogTests(unittest.TestCase):
         return tool_message(("review_report", {"approved": True, "scope_matches": True,
                                                "answer_complete": True, "issue": ""}))
 
+    def test_personal_alias_uses_asset_lookup_and_only_resolved_alias_is_cited(self):
+        data = self.data()
+        gateway = Gateway("test-model", self.client)
+        agent = Agent(gateway, data)
+        agent.set_alias("早咖", "CF01")
+        agent.set_alias("另一条个人别名", "A01")
+        self.send.side_effect = [tool_message((GET_ASSET, {"asset_id": "alias:早咖"})),
+                                 tool_message((SALES, {"day": "2026-06-07", "channel": "all", "product": "早咖",
+                                                       "metrics": ["net_units"]})),
+                                 finish("e1", narrative="当日早咖对应的经典美式净销量 8 件。"), self.publish()]
+        with patch.object(data, "daily_by_channel", wraps=data.daily_by_channel) as reads:
+            reply = agent.ask("2026-06-07 早咖卖了多少？")
+        self.assertEqual(reply.status, "complete", reply.text)
+        self.assertEqual(reads.call_args.args[2], ("CF01",))
+        reads.assert_called_once()
+        first = json.loads(self.send.call_args_list[0].kwargs["messages"][0]["content"])
+        self.assertTrue(all(item["kind"] != "alias" for item in first["catalog"]["asset_catalog"]))
+        wire = [request.kwargs["messages"] for request in self.send.call_args_list]
+        self.assertNotIn("另一条个人别名", json.dumps(wire, ensure_ascii=False))
+        asset = latest_receipt(wire[1])["asset"]
+        self.assertEqual((asset["asset_id"], asset["kind"], asset["details"]),
+                         ("alias:早咖", "alias", {"target": "CF01", "target_type": "sku"}))
+        selected = latest_receipt(wire[2])["report"]["source_selection"]["assets"]
+        self.assertIn(asset_ref(asset), selected)
+        self.assertIn(f"个人词典#早咖@{asset['revision'][:12]}", reply.text)
+        strangers = RequestTools("查看别名", 2027, data, Mock())
+        with self.assertRaisesRegex(ValueError, "未找到该别名"):
+            strangers.invoke(GET_ASSET, {"asset_id": "alias:早咖"})
+
+    def test_changed_alias_invalidates_monthly_receipt_but_preserves_canonical_scope(self):
+        data = self.data()
+        agent = Agent(None, data)
+        agent.set_alias("早餐", "A01")
+        tools = RequestTools("六月早餐卖了多少？", 2026, data, lambda intent: agent.query_for_resume(intent, None),
+                             aliases=agent.aliases)
+        result = tools.invoke(MONTHLY, {"kind": "actuals", "product": "早餐", "period": "2026-06"})
+        receipt = tools.state.evidence[result["evidence_id"]]
+        first_alias = tools.invoke(GET_ASSET, {"asset_id": "alias:早餐"})["asset"]
+        self.assertIn(asset_ref(first_alias), result["report"]["source_selection"]["assets"])
+        self.assertEqual(receipt.continuation.product, "A01")
+        agent.set_alias("早餐", "CF01")
+        second_alias = tools.invoke(GET_ASSET, {"asset_id": "alias:早餐"})["asset"]
+        self.assertNotEqual(first_alias["revision"], second_alias["revision"])
+        with self.assertRaisesRegex(ValueError, "元数据已变更"):
+            tools.validate_evidence({result["evidence_id"]: receipt})
+        self.assertEqual(receipt.continuation.product, "A01")
+
     def test_alternate_root_supplies_metric_meaning_and_rule_text(self):
         root = Path(self.enterContext(TemporaryDirectory())) / "data"
         copytree(DEFAULT_DATA, root)
@@ -45,19 +95,133 @@ class SemanticCatalogTests(unittest.TestCase):
         tools = RequestTools("查本期净销量", 2026, data, Mock(), support=Mock())
         self.assertIn({"id": "sales", "scope": sales["goal"]}, tools.rule_catalog())
         tools.invoke(ROUTE, {"intent": "sales"})
+        selected_id = "metric:fixture_units"
+        with self.assertRaisesRegex(ValueError, "未开放销售元数据"):
+            tools.invoke(GET_ASSET, {"asset_id": selected_id})
         self.assertEqual(tools.invoke(BUSINESS_RULE, {"rule_id": "sales"})["rule"], sales)
-        gateway = Gateway("test-model", self.client, catalog=data.intent_catalog())
-        self.send.side_effect = [tool_message((SALES, {"day": "2026-06-07", "channel": "all", "product": "CF01",
-                                                      "metrics": ["fixture_units"]})),
+        self.assertEqual(tools.invoke(GET_ASSET, {"asset_id": selected_id})["asset"]["details"]["unit"], "件")
+        for unknown in ("metric:net_units", "rule:waybill", "../../data/support/waybills.csv"):
+            with self.subTest(unknown=unknown), self.assertRaisesRegex(ValueError, "未找到"):
+                tools.invoke(GET_ASSET, {"asset_id": unknown})
+        self.assertFalse(tools.state.evidence)
+        gateway = Gateway("test-model", self.client)
+        self.send.side_effect = [tool_message((GET_ASSET, {"asset_id": selected_id})),
+                                 tool_message((GET_ASSET, {"asset_id": "metric:net_sales"})),
+                                 tool_message((SALES, {"day": "2026-06-07", "channel": "all", "product": "CF01",
+                                                       "metrics": ["fixture_units"]})),
                                  finish("e1", narrative="当日经典美式净销量 8 件。"), self.publish()]
         reply = Agent(gateway, data).ask("2026-06-07 经典美式净销量是多少？")
         payload = json.loads(self.send.call_args_list[0].kwargs["messages"][0]["content"])
-        metric = next(m for m in payload["catalog"]["metric_catalog"] if m["id"] == "fixture_units")
-        self.assertEqual((metric["name"], metric["measure"], metric["unit"]), ("净销量", "units", "件"))
-        self.assertIn("daily_sales", payload["catalog"]["table_guide"])
-        self.assertIn("无法确认变化原因", payload["catalog"]["analysis_limits"]["why"])
+        directory = {row["asset_id"]: row for row in payload["catalog"]["asset_catalog"]}
+        self.assertEqual(directory[selected_id], {"asset_id": selected_id, "kind": "metric", "name": "净销量", "aliases": ["销量"]})
+        self.assertIn("table:daily_sales", directory)
+        self.assertNotIn("metric_catalog", payload["catalog"])
+        self.assertNotIn("无法确认变化原因", json.dumps(payload["catalog"], ensure_ascii=False))
+        self.assertIn("无法确认变化原因", data.get_asset("analysis:why")["details"]["limits"])
+        observed = latest_receipt(self.send.call_args_list[1].kwargs["messages"])
+        metric = observed["asset"]
+        self.assertEqual((metric["name"], metric["details"]["measure"], metric["details"]["unit"]), ("净销量", "units", "件"))
         self.assertEqual(payload["business_rule"], sales)
+        audit = json.loads(self.send.call_args.kwargs["messages"][0]["content"])
+        self.assertEqual(audit["evidence"]["e1"]["source_selection"]["assets"],
+                         [asset_ref(data.get_asset("source:daily_sales")), asset_ref(metric)])
+        self.assertIn(f"data/metrics.csv#fixture_units@{metric['revision'][:12]}", reply.text)
+        self.assertNotIn("#net_sales", reply.text)
         self.assertEqual(reply.status, "complete", reply.text)
+
+    def test_campaign_reads_two_metrics_and_calendar_in_the_same_model_turn(self):
+        data = self.data()
+        gateway = Gateway("test-model", self.client, support=Mock(), today=lambda: date(2027, 1, 1))
+        question = "2026年秋奶活动期间，外卖卖了多少？"
+        batch = tool_message((GET_ASSET, {"asset_id": "metric:net_units"}),
+                             (GET_ASSET, {"asset_id": "metric:net_sales"}),
+                             (WINDOW, {"kind": "campaign", "event": "秋奶", "year": 2026}))
+
+        def query_sales(**request):
+            blocks = request["messages"][-1]["content"]
+            self.assertTrue(all(not item["is_error"] for item in blocks))
+            by_id = {item["tool_use_id"]: json.loads(item["content"]) for item in blocks}
+            units, revenue, window = (by_id[call.id] for call in batch.content)
+            self.assertEqual(units["asset"]["asset_id"], "metric:net_units")
+            self.assertEqual(revenue["asset"]["asset_id"], "metric:net_sales")
+            self.assertEqual(window["current"][1:], ["2026-08-07", "2026-08-09"])
+            return tool_message((SALES, {"window_id": window["window_id"], "channel": "delivery",
+                                          "metrics": ["net_units", "net_sales"]}))
+
+        def report(**request):
+            result = latest_receipt(request["messages"])
+            sales = result["report"]["sales"]
+            self.assertEqual(sales["channel"], "delivery")
+            self.assertCountEqual(sales["skus"], data.products)
+            self.assertEqual([metric["integer"] for metric in sales["current"]], [42, 106000])
+            return finish(result["evidence_id"], narrative="秋奶活动期间，外卖净销量 42 件，净销售额 1,060.00 元。")
+
+        script = iter([tool_message((ROUTE, {"intent": "sales"})), tool_message((BUSINESS_RULE, {"rule_id": "sales"})),
+                       tool_message((PLAN, {"steps": [{"tools": [GET_ASSET, WINDOW], "action": "核对口径与活动日期。"},
+                                                       {"tools": [SALES], "action": "汇总外卖实绩。"}]})),
+                       batch, query_sales, report, self.publish()])
+
+        def respond(**request):
+            message = next(script)
+            return message(**request) if callable(message) else message
+
+        agent = Agent(gateway, data)
+        agent.on_tool_round = Mock()
+        self.send.side_effect = respond
+        with patch.object(data, "daily_by_channel", wraps=data.daily_by_channel) as reads:
+            reply = agent.ask(question)
+        self.assertEqual(reply.status, "complete", reply.text)
+        reads.assert_called_once()
+        audited = json.loads(self.send.call_args.kwargs["messages"][0]["content"])
+        self.assertEqual(set(audited["evidence"]), {"e1"})
+        self.assertTrue(any(len(call.args[1]) == 3 and not call.args[2] for call in agent.on_tool_round.call_args_list))
+
+    def test_invalid_batches_do_not_read_sales_and_feedback_keeps_each_call_id(self):
+        data = self.data()
+        gateway = Gateway("test-model", self.client)
+        args = {"day": "2026-06-07", "channel": "delivery", "metrics": ["net_units"]}
+        batches = [tool_message((SALES, args), (SALES, args)),
+                   tool_message((GET_ASSET, {"asset_id": "metric:net_units"}), (SALES, args))]
+        for batch, reason in zip(batches, ("每批只能调用一次", "有依赖的工具须等待前置结果")):
+            with self.subTest(reason=reason):
+                self.send.reset_mock()
+                self.send.side_effect = [batch, tool_message((SALES, args)), finish("e1"), self.publish()]
+                with patch.object(data, "daily_by_channel", wraps=data.daily_by_channel) as reads:
+                    reply = Agent(gateway, data).ask("2026-06-07 外卖净销量多少？")
+                self.assertEqual(reply.status, "complete", reply.text)
+                reads.assert_called_once()
+                feedback = self.send.call_args_list[1].kwargs["messages"][-1]["content"]
+                self.assertCountEqual([item["tool_use_id"] for item in feedback], [call.id for call in batch.content])
+                self.assertTrue(all(item["is_error"] and reason in item["content"] for item in feedback))
+
+    def test_daily_approval_pins_metric_revision_even_when_source_id_is_unchanged(self):
+        directory = Path(self.enterContext(TemporaryDirectory()))
+        root = directory / "data"
+        copytree(DEFAULT_DATA, root)
+        original = self.data(root)
+        store = SessionStore(directory / "sessions.sqlite3")
+        self.addCleanup(store.close)
+        gateway = Gateway("test-model", self.client)
+        gateway.sessions, gateway.session_id, gateway.requires_approval = store, "metric-revision", True
+        self.send.return_value = tool_message((SALES, {"day": "2026-06-07", "channel": "all", "metrics": ["net_units"]}))
+        pending = Agent(gateway, original).ask("2026-06-07 净销量多少？")
+        self.assertEqual(pending.status, "awaiting_approval", pending.text)
+        revision = original.get_asset("metric:net_units")["revision"]
+        self.assertIn(revision, pending.text)
+
+        metrics = root / "metrics.csv"
+        contents = metrics.read_text(encoding="utf-8")
+        metrics.write_bytes(contents.replace("销量,units", " 销量 ,units", 1).replace("\n", "\r\n").encode())
+        self.assertEqual(self.data(root).get_asset("metric:net_units")["revision"], revision)
+        metrics.write_text(contents.replace("不含取消订单", "不含作废订单", 1), encoding="utf-8")
+        replacement = self.data(root)
+        self.assertNotEqual(replacement.get_asset("metric:net_units")["revision"], revision)
+        self.assertEqual(replacement.get_asset("source:daily_sales"), original.get_asset("source:daily_sales"))
+        with patch.object(replacement, "daily_by_channel") as reads:
+            reply = session_command(Agent(gateway, replacement), gateway, "/approve")
+        reads.assert_not_called()
+        self.send.assert_called_once()
+        self.assertIn("原审批不再有效", reply.text)
 
     def test_missing_channel_is_rejected_before_the_model_corrects_it(self):
         data = self.data()

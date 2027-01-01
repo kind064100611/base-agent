@@ -37,10 +37,16 @@ SALES = obj(grain={"enum": ["day", "month", "fiscal_week", "fiscal_quarter"]}, p
             channel={"enum": ["all", "store", "delivery"]}, current=array(METRIC, 1),
             comparison_period=nullable(TEXT), baseline=array(METRIC), store=nullable(TEXT), region=nullable(TEXT),
             by_channel=nullable(obj(store=CHANNEL_EVIDENCE, delivery=CHANNEL_EVIDENCE)), comparison=nullable(COMPARISON))
-SOURCE = obj(id=NONEMPTY, executor=NONEMPTY, grain=NONEMPTY,
-             required=obj(**{key: array(NONEMPTY) for key in ("periods", "measures", "filters", "groups", "comparisons")}))
-RANK = {"type": "integer", "minimum": 1}
 HASH = {"type": "string", "pattern": "^[0-9a-f]{64}$"}
+ASSET_KIND = {"enum": ["metric", "source", "table", "analysis", "alias"]}
+ASSET_REF = obj(asset_id=NONEMPTY, source=NONEMPTY, revision=HASH)
+ASSET = obj(**ASSET_REF["properties"], kind=ASSET_KIND, name=NONEMPTY, aliases=array(NONEMPTY),
+            details={"type": "object", "minProperties": 1})
+ASSET_RESULT = obj(status={"const": "asset_loaded"}, asset=ASSET)
+SOURCE = obj(id=NONEMPTY, executor=NONEMPTY, grain=NONEMPTY,
+             required=obj(**{key: array(NONEMPTY) for key in ("periods", "measures", "filters", "groups", "comparisons")}),
+             assets={**array(ASSET_REF, 2), "uniqueItems": True})
+RANK = {"type": "integer", "minimum": 1}
 RULE_ID = {"type": "string", "pattern": "^[a-z][a-z0-9_]*$"}
 KNOWLEDGE_KIND = {"enum": ["help", "policy"]}
 KNOWLEDGE_TARGET = obj(kind=KNOWLEDGE_KIND, as_of=DATE)

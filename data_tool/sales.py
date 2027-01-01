@@ -1,4 +1,5 @@
 """Deterministic, synthetic sales facts. No production connectors."""
+from copy import deepcopy
 import csv
 from dataclasses import dataclass
 from datetime import date, timedelta
@@ -6,12 +7,11 @@ from decimal import Decimal, ROUND_HALF_UP
 from pathlib import Path
 import sqlite3
 
+from .assets import asset_ref, describe_asset
 from .csv_io import catalog_rows, csv_rows
 from .query_scope import is_month
 
 DEFAULT_DATA = Path(__file__).resolve().parents[1] / "data"
-SOURCE = "营业数据 sales@v1"
-METRIC_VERSION = "metrics@v1"
 DAILY_CHANNELS = ("store", "delivery")
 DAILY_COLUMNS = ["sku", "product_name", "region", "delivery", "units", "cents"]
 
@@ -62,6 +62,7 @@ class Metric:
     measure: str
     unit: str
     definition: str
+    aliases: tuple[str, ...] = ()
 
     def value(self, sales: "Sales") -> int:
         return getattr(sales, self.measure)
@@ -105,6 +106,7 @@ class BusinessData:
                                 catalog_rows(root / "definitions.csv", ["term", "definition"])}
             self._load_knowledge(root)
             self.sales_sources = self._load_sales_sources(root / "sales_sources.csv")
+            self._assets = self._metadata_assets()
             self.db.executescript("""
                 CREATE TABLE store(id TEXT PRIMARY KEY, region TEXT NOT NULL);
                 CREATE TABLE sales(sku TEXT, period TEXT, store_id TEXT, listed INTEGER NOT NULL,
@@ -133,8 +135,8 @@ class BusinessData:
                 ["metric_id", "name", "aliases", "measure", "unit", "definition"], ("aliases",)):
             if (measure, unit) not in {("units", "件"), ("cents", "元")}:
                 raise ValueError(f"{where}: 指标必须引用支持的可加度量及单位")
-            metric = Metric(metric_id, name, measure, unit, definition)
-            for label in (metric_id, name, *split_labels(aliases)):
+            metric = Metric(metric_id, name, measure, unit, definition, split_labels(aliases))
+            for label in (metric_id, name, *metric.aliases):
                 if label in self.metric_names:
                     raise ValueError(f"{where}: 指标名称或别名重复")
                 self.metric_names[label] = metric
@@ -201,8 +203,55 @@ class BusinessData:
             sources.append(SalesSource(source, executor, grain, *capabilities))
         return tuple(sources)
 
+    def _metadata_assets(self) -> dict[str, dict]:
+        assets = [describe_asset("metric", m.id, m.name, f"data/metrics.csv#{m.id}",
+                                 {"measure": m.measure, "unit": m.unit, "definition": m.definition}, m.aliases)
+                  for m in self.metrics.values()]
+        assets.extend(describe_asset("source", source.id, source.id, f"data/sales_sources.csv#{source.id}", source.describe())
+                      for source in self.sales_sources)
+        assets.extend(describe_asset("table", name, name, f"data/table_guide.csv#{name}",
+                                     {"grain": grain, "keys": keys, "coverage": coverage, "limits": limits})
+                      for name, (grain, keys, coverage, limits) in self.tables.items())
+        assets.extend(describe_asset("analysis", kind, name, f"data/analysis_frameworks.csv#{kind}", {"limits": limits})
+                      for kind, (name, _, limits) in self.frameworks.items())
+        return {asset["asset_id"]: asset for asset in assets}
+
+    def asset_catalog(self) -> list[dict]:
+        return [{"asset_id": asset["asset_id"], "kind": asset["kind"], "name": asset["name"],
+                 "aliases": list(asset["aliases"])} for asset in self._assets.values()]
+
+    def personal_alias(self, label: str, aliases: dict[str, str]) -> dict | None:
+        key = label.strip().casefold()
+        target = aliases.get(key)
+        if target in self.products:
+            target_type = "sku"
+        elif target in self.categories:
+            target_type = "category"
+        else:
+            return None
+        return describe_asset("alias", key, key, f"个人词典#{key}", {"target": target, "target_type": target_type})
+
+    def resolve_subject(self, label: str, aliases: dict[str, str]) -> tuple[set[str], dict | None]:
+        alias = self.personal_alias(label, aliases)
+        return ({alias["details"]["target"]} if alias else self.subject_matches(label)), alias
+
+    def get_asset(self, asset_id: str, *, aliases: dict[str, str] | None = None) -> dict:
+        if asset_id.startswith("alias:"):
+            if aliases is not None and (asset := self.personal_alias(asset_id.removeprefix("alias:"), aliases)):
+                return asset
+            raise ValueError("当前个人词典中未找到该别名。")
+        if asset_id not in self._assets:
+            raise ValueError("未找到该元数据资产；请使用目录中的准确 asset_id。")
+        return deepcopy(self._assets[asset_id])
+
+    def validate_asset_refs(self, refs: list[dict], *, aliases: dict[str, str] | None = None) -> None:
+        for ref in refs:
+            if ref != asset_ref(self.get_asset(ref["asset_id"], aliases=aliases)):
+                raise ValueError(f"{ref['asset_id']} 的元数据已变更，请重新查证。")
+
     def select_sales_source(self, period: str, metrics: tuple[Metric, ...], *, filters: tuple[str, ...] = (),
-                            groups: tuple[str, ...] = (), compare: bool = False) -> dict:
+                            groups: tuple[str, ...] = (), compare: bool = False,
+                            subject_alias: dict | None = None) -> dict:
         required = {"periods": [period], "measures": sorted({metric.measure for metric in metrics}),
                     "filters": list(filters), "groups": list(groups), "comparisons": [period] if compare else []}
         matches = [source for source in self.sales_sources
@@ -214,7 +263,11 @@ class BusinessData:
         if len(matches) > 1:
             raise SourceCapabilityError("有多个兼容来源，目录未指定唯一数据源：" + "、".join(source.id for source in matches))
         source = matches[0]
-        return {"id": source.id, "executor": source.executor, "grain": source.grain, "required": required}
+        asset_ids = [f"source:{source.id}", *(f"metric:{metric.id}" for metric in metrics)]
+        refs = [asset_ref(self._assets[key]) for key in asset_ids]
+        if subject_alias is not None:
+            refs.append(asset_ref(subject_alias))
+        return {"id": source.id, "executor": source.executor, "grain": source.grain, "required": required, "assets": refs}
 
     def sales_reader(self, selection: dict, view: str):
         return getattr(self, SOURCE_READERS[selection["executor"]][view])
@@ -225,18 +278,13 @@ class BusinessData:
             "monthly_files": sorted(self.periods),
             "daily_files": sorted(file.stem for file in (self.root / "daily_sales").glob("*.csv")),
             "daily_channels": DAILY_CHANNELS,
-            "sales_sources": [source.describe() for source in self.sales_sources],
+            "asset_catalog": self.asset_catalog(),
             "subjects": {label: sorted(targets) for label, targets in self.subjects.items()},
             "sku_launch_months": {sku: product.launch_month for sku, product in self.products.items()},
             "regions": self.regions,
             "stores": self.stores,
-            "metrics": {label: metric.name for label, metric in self.metric_names.items()},
-            "metric_catalog": [{"id": m.id, "name": m.name, "measure": m.measure, "unit": m.unit,
-                                "definition": m.definition} for m in self.metrics.values()],
-            "table_guide": {asset: dict(zip(("grain", "keys", "coverage", "limits"), fields))
-                            for asset, fields in self.tables.items()},
-            "analysis_limits": {kind: limits for kind, (_, _, limits) in self.frameworks.items()},
-            "definitions": {label: definition for label, (definition, _) in self.definitions.items()},
+            "definitions": {label: definition for label, (definition, _) in self.definitions.items()
+                            if label not in self.metric_names},
             "events": self.event_names,
         }
 
