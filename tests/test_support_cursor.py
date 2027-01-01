@@ -11,7 +11,7 @@ from unittest.mock import Mock
 
 from agent import Agent
 from agent_tools import BUSINESS_RULE, FINISH, PLAN, ROUTE, SUPPORT_SEARCH, RequestTools
-from data import BusinessData
+from data_tool.sales import BusinessData
 from gateway import Gateway
 from rag_tool.knowledge import ROOT, SupportKnowledge
 from tests.test_agent import finish, tool_message

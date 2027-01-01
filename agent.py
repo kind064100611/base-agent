@@ -7,8 +7,8 @@ from pathlib import Path
 from typing import Callable, Literal, Protocol, Sequence
 
 from campaign import CampaignPlan
-from data import METRIC_VERSION, SOURCE, BusinessData, Metric, Sales, SourceCapabilityError, delta
-from query_scope import NEEDS_BASELINE, baseline, is_comparison, is_month
+from data_tool.sales import METRIC_VERSION, SOURCE, BusinessData, Metric, Sales, SourceCapabilityError, delta
+from data_tool.query_scope import NEEDS_BASELINE, baseline, is_comparison, is_month
 
 
 class ModelError(Exception):
@@ -468,8 +468,6 @@ def build_report(data: BusinessData, intent: Intent, aliases: dict[str, str]) ->
         return Report("complete", (f"{term}：{definition}",), (), f"来源：{path}（{version}）。")
     if intent.day or intent.event:
         return daily_report(data, intent, aliases)
-    if intent.product and intent.product.casefold() in data.event_names and not intent.period:
-        return daily_report(data, replace(intent, event=intent.product, product=None), aliases)
     if intent.metrics is not None and any(label not in data.metric_names for label in intent.metrics):
         return note(f"此指标暂无定义或可用数据，只支持{'、'.join(data.metrics)}。", "unsupported")
     metrics = (tuple(dict.fromkeys(data.metric_names[label] for label in intent.metrics))
@@ -657,5 +655,6 @@ class Agent:
             return Reply("needs_input", str(exc))
         except ModelError as exc:
             return model_error_reply(exc)
-        self.previous, self.pending = next_intent, None
+        self.previous = next_intent
+        self.pending = question if reply.status == "error" else None
         return reply

@@ -12,13 +12,13 @@ from uuid import uuid4
 
 from agent import Agent, Intent, IntentError, ModelError, Reply, model_error_reply
 from campaign import CampaignPlan
-from data import BusinessData
+from data_tool.sales import BusinessData
 from gateway import MAX_MODEL_TOKENS, Gateway
 from knowledge_runtime import KnowledgeRefresh
-from query_scope import is_month
+from data_tool.query_scope import is_month
 from rag_tool.knowledge import SupportKnowledge
 from session import DEFAULT_SESSION_DB, SessionStore, safe_tool_arguments
-from waybills import read_waybills
+from data_tool.waybills import read_waybills
 from wiki_tool import PolicyWiki
 
 DEFAULT_MODEL = "anthropic/openai/gpt-6.2-sol"
@@ -134,7 +134,7 @@ def command(agent: Agent, text: str) -> Reply | None:
 def session_command(agent: Agent, model: Gateway, text: str) -> Reply:
     name, *args = text.split(maxsplit=1)
     store = model.sessions
-    if name in ("/resume", "/approve", "/deny", "/trace") and args:
+    if name in ("/resume", "/retry", "/approve", "/deny", "/trace") and args:
         return Reply("needs_input", f"请直接输入 {name}，不需要参数。")
     if name in ("/new", "/reset"):
         model.session_id = uuid4().hex[:12]
@@ -152,6 +152,13 @@ def session_command(agent: Agent, model: Gateway, text: str) -> Reply:
         return Reply("needs_input", str(exc))
     except (OSError, sqlite3.Error, ValueError) as exc:
         return Reply("error", f"读取会话检查点异常（{type(exc).__name__}），本次未完成。")
+    if name == "/retry":
+        values = saved.checkpoint["channel_values"]
+        reply = values.get("reply") if "__start__" not in values else None
+        if reply is not None and reply.status == "error":
+            # A terminal failure can be retried explicitly as a fresh, unapproved attempt.
+            agent.previous = previous
+            return agent.ask(payload["question"])
     if name == "/trace":
         return model.resume(payload, lambda action: agent.query_for_resume(action, previous), data=agent.data,
                             trace_tools=agent.on_tool_round, show_model_plan=agent.on_model_plan, trace_history=True)
@@ -273,7 +280,7 @@ def main() -> None:
                 elif question == "/retry" or not question.startswith("/"):
                     print("正在处理，可按 Ctrl+C 中断。", flush=True)
                     if question == "/retry" and sessions is not None and sessions.get(model.session_id) is not None:
-                        reply = session_command(agent, model, "/continue")
+                        reply = session_command(agent, model, "/retry")
                     else:
                         reply = agent.retry() if question == "/retry" else agent.ask(question)
                 else:

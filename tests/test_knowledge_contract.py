@@ -9,9 +9,10 @@ from unittest.mock import Mock
 from agent import Report
 from agent_tools import (BUSINESS_RULE, CASE_CHECK, FINISH, MONTHLY, MY_WAYBILLS, PLAN, ROUTE,
                          SUPPORT_SEARCH, WAYBILL, WIKI_INDEX, WIKI_LOOKUP, ReportDraft, RequestTools)
+from data_tool.sales import DEFAULT_DATA
+from data_tool.waybills import WAYBILLS_FILENAME
 from rag_tool.knowledge import ROOT, SupportKnowledge
 from tests.test_agent import FixtureNeuralSearch, edit_waybill_fixture
-from waybills import WAYBILLS_FILENAME
 from wiki_tool import PolicyWiki
 
 
@@ -21,7 +22,7 @@ POLICY_DAY = "2026-05-19"
 
 class KnowledgeContractTests(unittest.TestCase):
     def tools(self, question="查政策和帮助", *, wiki=True, root=ROOT, monthly=None):
-        return RequestTools(question, TODAY.year, Mock(), monthly or Mock(), today=TODAY,
+        return RequestTools(question, TODAY.year, Mock(root=DEFAULT_DATA), monthly or Mock(), today=TODAY,
                             support=Mock(ready=False, tenant_id="logistics", root=root),
                             policy_wiki=PolicyWiki() if wiki else None, customer="customer-alice")
 

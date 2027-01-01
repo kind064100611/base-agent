@@ -6,9 +6,10 @@ from decimal import Decimal, ROUND_HALF_UP
 from pathlib import Path
 import sqlite3
 
-from query_scope import is_month
+from .csv_io import catalog_rows, csv_rows
+from .query_scope import is_month
 
-DEFAULT_DATA = Path(__file__).resolve().with_name("data")
+DEFAULT_DATA = Path(__file__).resolve().parents[1] / "data"
 SOURCE = "营业数据 sales@v1"
 METRIC_VERSION = "metrics@v1"
 DAILY_CHANNELS = ("store", "delivery")
@@ -56,6 +57,7 @@ class Product:
 
 @dataclass(frozen=True)
 class Metric:
+    id: str
     name: str
     measure: str
     unit: str
@@ -81,35 +83,8 @@ class Sales:
     missing: tuple[str, ...] = ()
 
 
-def csv_rows(path: Path, header: list[str], optional: tuple[str, ...] = ()):
-    with path.open(encoding="utf-8-sig", newline="") as source:
-        reader = csv.reader(source, strict=True)
-        if next(reader, None) != header:
-            raise ValueError(f"{path}: 列名应为 {','.join(header)}")
-        for row in reader:
-            if not row:
-                continue
-            where = f"{path}:{reader.line_num}"
-            row = [value.strip() for value in row]
-            if len(row) != len(header) or any(not value and key not in optional for key, value in zip(header, row)):
-                raise ValueError(f"{where}: 字段缺失或列数不符")
-            yield where, row
-
-
 def split_labels(text: str) -> tuple[str, ...]:
     return tuple(label.strip() for label in text.split("|") if label.strip())
-
-
-def catalog_rows(path: Path, header: list[str], optional: tuple[str, ...] = ()):
-    seen = set()
-    for where, row in csv_rows(path, header, optional):
-        key = row[0].casefold()
-        if key in seen:
-            raise ValueError(f"{where}: {header[0]} 重复")
-        seen.add(key)
-        yield where, row
-    if not seen:
-        raise ValueError(f"{path}: 没有记录")
 
 
 class BusinessData:
@@ -153,13 +128,13 @@ class BusinessData:
     def _load_knowledge(self, root: Path) -> None:
         self.metrics: dict[str, Metric] = {}
         self.metric_names: dict[str, Metric] = {}
-        for where, (_, name, aliases, measure, unit, definition) in catalog_rows(
+        for where, (metric_id, name, aliases, measure, unit, definition) in catalog_rows(
                 root / "metrics.csv" if (root / "metrics.csv").exists() else DEFAULT_DATA / "metrics.csv",
                 ["metric_id", "name", "aliases", "measure", "unit", "definition"], ("aliases",)):
             if (measure, unit) not in {("units", "件"), ("cents", "元")}:
                 raise ValueError(f"{where}: 指标必须引用支持的可加度量及单位")
-            metric = Metric(name, measure, unit, definition)
-            for label in (name, *split_labels(aliases)):
+            metric = Metric(metric_id, name, measure, unit, definition)
+            for label in (metric_id, name, *split_labels(aliases)):
                 if label in self.metric_names:
                     raise ValueError(f"{where}: 指标名称或别名重复")
                 self.metric_names[label] = metric
@@ -256,6 +231,11 @@ class BusinessData:
             "regions": self.regions,
             "stores": self.stores,
             "metrics": {label: metric.name for label, metric in self.metric_names.items()},
+            "metric_catalog": [{"id": m.id, "name": m.name, "measure": m.measure, "unit": m.unit,
+                                "definition": m.definition} for m in self.metrics.values()],
+            "table_guide": {asset: dict(zip(("grain", "keys", "coverage", "limits"), fields))
+                            for asset, fields in self.tables.items()},
+            "analysis_limits": {kind: limits for kind, (_, _, limits) in self.frameworks.items()},
             "definitions": {label: definition for label, (definition, _) in self.definitions.items()},
             "events": self.event_names,
         }

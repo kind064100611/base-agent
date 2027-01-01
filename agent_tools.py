@@ -17,12 +17,12 @@ from agent import (INHERIT_FIELDS, CampaignIssue, Intent, IntentError, PlanPrevi
                    campaign_failure, campaign_metrics, campaign_skus, campaign_window,
                    window_sales_report)
 from campaign import PRODUCTS
-from data import DEFAULT_DATA, BusinessData, SourceCapabilityError
-from query_scope import NEEDS_BASELINE
+from data_tool.query_scope import NEEDS_BASELINE
+from data_tool.sales import BusinessData, SourceCapabilityError
+from data_tool.waybills import WAYBILL_SOURCE, Waybill, read_waybills, waybill_list_revision, waybill_revision
 from rag_tool.knowledge import (Collection, MAX_SEARCH_QUERIES, MAX_SEARCH_QUERY_LENGTH, MAX_SECTION_READ,
                                 SupportKnowledge)
 import tool_results as receipts
-from waybills import WAYBILL_SOURCE, Waybill, read_waybills, waybill_list_revision, waybill_revision
 from wiki_tool.navigation import MAX_PAGES, lookup_page, validate_directory
 from wiki_tool.wire_schema import WikiIndexArgs, WikiLookupArgs
 
@@ -47,7 +47,6 @@ SUPPORT_CASE = "support_case"
 SALES_PLAN_TOOLS = {MONTHLY, WINDOW, PRODUCTS, SALES, FINISH}
 UNMATCHED_INTENTS = {"general", "unmatched_business", "clarify"}
 RuleId = Annotated[str, StringConstraints(pattern=receipts.RULE_ID["pattern"])]
-LOOKUP_RULES_PATH = DEFAULT_DATA / "business_rules.json"
 MAX_SUPPORT_SEARCHES = 2
 MAX_SECTION_READS = 2
 SUPPORT_SEARCH_LIMIT = "本轮资料检索已达上限；用有效证据收尾，缺条款就说明缺口。"
@@ -84,12 +83,12 @@ class MonthlyArgs(Args):
     kind: Literal["definition", "actuals", "why", "unsupported", "clarify"] = Field(
         description="问整月销量用 actuals；问月度变化原因用 why。只缺比较基期时仍用 actuals 或 why。")
     product: str | None = Field(None, description="原话中的商品、品类、SKU 或别名。")
-    period: str | None = Field(None, description="整月 YYYY-MM；‘这个月’用当前年月，未指定年份按今年。")
+    period: str | None = Field(None, description="模型根据原问、提问日期和业务规则确定的完整自然月 YYYY-MM。")
     comparison: str | None = Field(None, description=f"由模型判断是否比较。同比 yoy、环比 mom、指定基期 YYYY-MM；有比较意图但基期无法确定用 {NEEDS_BASELINE}，无比较可省略。")
     analysis_breakdown: Literal["region"] | None = Field(None, description="仅在原问需要按地区拆解两期变化时用 region；不因提问原因自动拆解。")
     region: str | None = Field(None, description="明示地区或 all；只提门店则留空。")
     store: str | None = Field(None, description="原话中的一个门店编号，包括未知编号；不可放宽为全区。")
-    metrics: Labels | None = Field(None, description="明确指定的指标，保留未知指标。")
+    metrics: Labels | None = Field(None, description="按原问和业务规则选择指标 ID、名称或别名；明确提到但未登记的指标不要省略。")
     term: str | None = Field(None, description="原话中要解释的术语。")
     unsupported: str | None = Field(None, description="摘录不支持的限制，例如多店或排除项。")
     inherit: list[Literal[*INHERIT_FIELDS]] | None = Field(None, description="只列出明确沿用且本轮未重新指定的字段。")
@@ -151,8 +150,8 @@ class DailyArgs(Args):
     product: str | None = Field(None, description="原话中的商品、品类、SKU 或别名；未指定为全部商品。")
     region: str | None = Field(None, description="明确指定的已登记地区；省略则不加地区过滤，按数据源实际覆盖汇总。")
     store: str | None = Field(None, description="明确指定的单店编号；保留需求，由数据源能力目录判断是否支持。")
-    channel: Literal["all", "delivery", "store"] = Field("all", description="实际成交渠道；all 包含所有渠道。")
-    metrics: Labels | None = Field(None, description="明确指定指标则保留；默认净销售额和净销量。")
+    channel: Literal["all", "delivery", "store"] = Field(description="明确提交实际成交渠道：all 为全渠道，delivery 为外卖，store 为门店。")
+    metrics: Labels | None = Field(None, description="根据原问与业务规则选择指标，接受指标 ID、名称或别名；不限制指标时返回目录中已登记的指标。")
     breakdown: bool = Field(False, description="对两期全渠道变化按渠道拆贡献。需要已经核验的两个时间窗口。")
     unsupported: str | None = Field(None, description="用户要求但当前不支持的条件，例如单店、排除项或无法绑定的比较。")
 
@@ -435,7 +434,8 @@ class RequestTools:
         self.question, self.year, self.data = question, year, data
         self.support, self.customer = support, customer
         self.policy_wiki = policy_wiki
-        self.rule_scopes = {key: rule["goal"] for key, rule in _read_rule_file(LOOKUP_RULES_PATH).items()}
+        self.rule_path = data.root / "business_rules.json"
+        self.rule_scopes = {key: rule["goal"] for key, rule in _read_rule_file(self.rule_path).items()}
         self.today, self.aliases = today or date.today(), aliases or {}
         self.case_policy_day = case_policy_day or self.today
         self.monthly, self.show_model_plan = monthly, show_model_plan
@@ -728,14 +728,11 @@ class RequestTools:
             with tracing_context(enabled=False):
                 result = self.tools[name].invoke(arguments)
         except (CampaignIssue, SourceCapabilityError) as exc:
-            report = campaign_failure(self.data, exc)
             if name == SALES:
-                self._discard_daily()
-                result = self._record(report)
-                self.state.daily_result = result
+                result = self.record_daily_failure(exc)
             else:
                 self._clear_error(name)
-                result = self._record(report)
+                result = self._record(campaign_failure(self.data, exc))
                 if name in (WINDOW, PRODUCTS):
                     self.state.prerequisite_errors[name] = result["evidence_id"]
             return result
@@ -771,6 +768,11 @@ class RequestTools:
         if self.state.daily_result is not None:
             self._forget(self.state.daily_result["evidence_id"])
         self.state.daily_key = self.state.daily_result = None
+
+    def record_daily_failure(self, issue: CampaignIssue | SourceCapabilityError) -> dict:
+        self._discard_daily()
+        self.state.daily_result = self._record(campaign_failure(self.data, issue))
+        return self.state.daily_result
 
     def resume_case_selection(self, previous: ToolState) -> dict[str, str] | None:
         return previous.pending_case.copy() if previous.pending_case else None
@@ -901,11 +903,11 @@ class RequestTools:
         return catalog
 
     def read_rule_receipt(self, rule_id: str) -> dict:
-        rule = _read_rule_file(LOOKUP_RULES_PATH).get(rule_id)
+        rule = _read_rule_file(self.rule_path).get(rule_id)
         if rule is None:
             raise ValueError("当前目录找不到此规则，请发起新请求。")
         receipts.validated_json(LOOKUP_RULE_VALIDATOR, rule)
-        source = f"data/{LOOKUP_RULES_PATH.name}#{rule_id}（{rule['version']}）"
+        source = f"data/{self.rule_path.name}#{rule_id}（{rule['version']}）"
         return {"status": "rule_loaded", "source": source, "rule": rule}
 
     def _loaded_rule(self) -> dict:

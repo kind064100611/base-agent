@@ -10,7 +10,7 @@ from unittest.mock import Mock, patch
 from agent import Agent
 from agent_tools import (BUSINESS_RULE, CASE_CHECK, FINISH, PLAN, ROUTE, SECTION_READ, SUPPORT_SEARCH, WAYBILL,
                          WIKI_INDEX, WIKI_LOOKUP, RequestTools)
-from data import BusinessData
+from data_tool.sales import BusinessData
 from gateway import Gateway
 from main import session_command
 from rag_tool.knowledge import SupportKnowledge

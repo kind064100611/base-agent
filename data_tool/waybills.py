@@ -9,7 +9,7 @@ from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, StrictBool, StringConstraints
 
-from data import csv_rows
+from .csv_io import csv_rows
 
 
 WAYBILLS_FILENAME = "waybills.csv"

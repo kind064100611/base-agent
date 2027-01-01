@@ -12,7 +12,7 @@ from unittest.mock import Mock, patch
 from agent import Agent, ModelBudgetExceeded, build_report
 from agent_tools import (BUSINESS_RULE, CASE_CHECK, FINISH, MONTHLY, PLAN, ROUTE, SUPPORT_SEARCH, WAYBILL,
                          WIKI_INDEX, WIKI_LOOKUP, RequestTools)
-from data import BusinessData
+from data_tool.sales import BusinessData
 from gateway import Gateway
 from main import main, parse_sales, session_command
 from rag_tool.knowledge import ROOT as SUPPORT_ROOT, SupportKnowledge

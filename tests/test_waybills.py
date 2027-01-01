@@ -4,7 +4,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
 
-from waybills import WAYBILLS_FILENAME, Waybill, read_waybills, waybill_revision
+from data_tool.waybills import WAYBILLS_FILENAME, Waybill, read_waybills, waybill_revision
 
 
 class WaybillCSVTests(unittest.TestCase):

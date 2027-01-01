@@ -22,7 +22,7 @@ from agent import Agent, Intent, ModelBudgetExceeded, ModelError, Reply, build_r
 from agent_tools import (CASE_CHECK, FINISH, MONTHLY, MY_WAYBILLS, PLAN, PRODUCTS, ROUTE, SALES, SUPPORT_SEARCH,
                          WAYBILL, WINDOW, WIKI_INDEX, WIKI_LOOKUP, BUSINESS_RULE, ReportReview, RequestTools, ToolState)
 from campaign import CampaignPlan
-from data import DAILY_COLUMNS, DEFAULT_DATA, BusinessData, SourceCapabilityError
+from data_tool.sales import DAILY_COLUMNS, DEFAULT_DATA, BusinessData, SourceCapabilityError
 from gateway import MAX_ROUNDS, Gateway
 from main import command, main, session_command
 from rag_tool.chunks import parse_sections
@@ -32,7 +32,7 @@ from react_agent import MeteredReview
 from session import SessionStore
 from tokenizers import Tokenizer, models, pre_tokenizers
 from tool_results import ToolResultError
-from waybills import WAYBILLS_FILENAME
+from data_tool.waybills import WAYBILLS_FILENAME
 from wiki_tool import PolicyWiki
 from wiki_tool.compiler import compile_release
 
@@ -373,7 +373,7 @@ class CampaignDeliveryTests(unittest.TestCase):
                 return tool_message((WINDOW, {"kind": "campaign", "event": "秋奶", "year": 2026}))
             if len(messages) == 3:
                 observed = latest_receipt(messages)
-                return tool_message((SALES, {"window_id": observed["window_id"], "product": "晨光"}))
+                return tool_message((SALES, {"window_id": observed["window_id"], "product": "晨光", "channel": "all"}))
             observed = latest_receipt(messages)
             sales = observed["report"]["sales"]
             self.assertEqual((sales["skus"], sales["channel"]), (["A01"], "all"))
@@ -721,8 +721,8 @@ class FiscalWeekTests(unittest.TestCase):
     BASELINE = {"label": "2026-W50", "start": "2026-12-07", "end": "2026-12-13"}
     CURRENT_ONLY = {"kind": "fiscal_week", "current": CURRENT}
     ARGS = {**CURRENT_ONLY, "comparison": "previous_period", "baseline": BASELINE}
-    SALES_ARGS = {"region": "华东", "breakdown": True}
-    SOURCE = "data/business_rules.json#sales（v4）"
+    SALES_ARGS = {"region": "华东", "channel": "all", "breakdown": True}
+    SOURCE = "data/business_rules.json#sales（v5）"
 
     def setUp(self):
         root = Path(self.enterContext(TemporaryDirectory())) / "data"
@@ -1098,7 +1098,7 @@ class DailyDataTests(unittest.TestCase):
         ):
             with self.subTest(question=question):
                 tools = RequestTools(question, 2026, self.data, Mock())
-                result = tools.invoke(SALES, {"day": day, "metrics": ["净销量"], **scope})
+                result = tools.invoke(SALES, {"day": day, "channel": "all", "metrics": ["净销量"], **scope})
                 self.assertEqual(result["status"], "complete", result)
                 report = result["report"]
                 sales = report["sales"]
@@ -1168,7 +1168,7 @@ class ToolResultTests(unittest.TestCase):
             (PLAN, {"steps": [{"tools": [WINDOW], "action": "查日期。"}]}, {
                 "status": "plan_displayed", "requires_confirmation": False, "steps": ["查日期。"],
             }),
-            (SALES, {"day": "2026-06-07"}, {"status": "complete", "evidence_id": "e1", "report": {
+            (SALES, {"day": "2026-06-07", "channel": "all"}, {"status": "complete", "evidence_id": "e1", "report": {
                 "status": "complete", "facts": [], "notes": [], "source": "", "sales": None,
             }}),
             (FINISH, {"evidence_ids": ["e1"], "narrative": NARRATIVE}, {"status": "report_reviewed"}),
@@ -1467,7 +1467,7 @@ class SupportRAGTests(unittest.TestCase):
             tool_message((ROUTE, {"intent": "sales"})),
             tool_message((BUSINESS_RULE, {"rule_id": "sales"})),
             tool_message((PLAN, {"steps": steps})),
-            tool_message((SALES, {"day": "2026-06-07", "product": "美式", "metrics": ["净销量"]})),
+            tool_message((SALES, {"day": "2026-06-07", "product": "美式", "channel": "all", "metrics": ["净销量"]})),
         ]
 
         def respond(**request):
@@ -1518,7 +1518,7 @@ class SupportRAGTests(unittest.TestCase):
             response = next(script)
             if response is None:
                 window = json.loads(request["messages"][-1]["content"][0]["content"])
-                return tool_message((SALES, {"window_id": window["window_id"], "region": "华东", "breakdown": True}))
+                return tool_message((SALES, {"window_id": window["window_id"], "region": "华东", "channel": "all", "breakdown": True}))
             return response
 
         send.side_effect = respond
@@ -2235,7 +2235,7 @@ class SalesSourceTests(unittest.TestCase):
         data = self.with_catalog(lambda text: "\n".join(text.splitlines()[:2]) + "\n")
         tools = RequestTools("2026-06-07 美式净销量", 2026, data, Mock())
         with (patch.object(data, "daily_by_channel") as daily, patch.object(data, "sales") as monthly):
-            result = tools.invoke(SALES, {"day": "2026-06-07", "product": "美式", "metrics": ["净销量"]})
+            result = tools.invoke(SALES, {"day": "2026-06-07", "product": "美式", "channel": "all", "metrics": ["净销量"]})
             self.assertEqual(result["status"], "unsupported")
             self.assertIn("没有数据源同时支持", result["report"]["notes"][0])
             offline = Agent(None, data).submit_campaign(CampaignPlan("秋奶", 2026))
@@ -2253,7 +2253,7 @@ class SalesSourceTests(unittest.TestCase):
         tools = RequestTools("E1 店 2026-W51 对比前一财务周外卖贡献", 2026, data, Mock(), today=date(2026, 12, 26))
         window = tools.invoke(WINDOW, FiscalWeekTests.ARGS)
         with patch.object(data, "daily_by_channel") as reads:
-            result = tools.invoke(SALES, {"window_id": window["window_id"], "store": "E1", "breakdown": True})
+            result = tools.invoke(SALES, {"window_id": window["window_id"], "store": "E1", "channel": "all", "breakdown": True})
         reads.assert_not_called()
         self.assertEqual(result["status"], "unsupported")
         self.assertIn("store", result["report"]["notes"][0])
@@ -2271,7 +2271,7 @@ class SalesSourceTests(unittest.TestCase):
         self.assertEqual(window["current"], ["2026-Q1", "2026-07-01", "2026-09-30"])
         self.assertEqual(window["baseline"], ["2025-Q1", "2025-07-01", "2025-09-30"])
         with patch.object(data, "daily_by_channel", wraps=data.daily_by_channel) as reads:
-            result = tools.invoke(SALES, {"window_id": window["window_id"], "region": "华东", "breakdown": True})
+            result = tools.invoke(SALES, {"window_id": window["window_id"], "region": "华东", "channel": "all", "breakdown": True})
         reads.assert_called_once_with(date(2026, 7, 1), date(2026, 9, 30), tuple(data.products), region="华东")
         self.assertEqual(result["status"], "insufficient_data")
         self.assertEqual(result["report"]["source_selection"]["id"], "daily_sales")
@@ -2282,7 +2282,7 @@ class SalesSourceTests(unittest.TestCase):
         data = self.with_catalog(lambda text: text + text.splitlines()[2].replace("daily_sales,", "daily_copy,", 1) + "\n")
         tools = RequestTools("2026-06-07 美式净销量", 2026, data, Mock())
         with patch.object(data, "daily_by_channel") as reads:
-            result = tools.invoke(SALES, {"day": "2026-06-07", "product": "美式"})
+            result = tools.invoke(SALES, {"day": "2026-06-07", "product": "美式", "channel": "all"})
         reads.assert_not_called()
         self.assertEqual(result["status"], "unsupported")
         self.assertIn("多个兼容来源", result["report"]["notes"][0])
@@ -2308,7 +2308,7 @@ class SalesSourceTests(unittest.TestCase):
         self.addCleanup(store.close)
         client = Mock()
         send = client.with_options.return_value.messages.create
-        send.return_value = tool_message((SALES, {"day": "2026-06-07", "product": "美式"}))
+        send.return_value = tool_message((SALES, {"day": "2026-06-07", "product": "美式", "channel": "all"}))
         gateway = FixtureGateway("test-model", client)
         gateway.sessions, gateway.session_id, gateway.requires_approval = store, "source-test", True
         pending = Agent(gateway, data).ask("2026-06-07 美式卖了多少？")
@@ -2325,7 +2325,7 @@ class SalesSourceTests(unittest.TestCase):
         self.addCleanup(data.db.close)
         tools = RequestTools("2026-06-08 美式净销量", 2026, data, Mock())
         with patch.object(data, "sales") as monthly:
-            result = tools.invoke(SALES, {"day": "2026-06-08", "product": "美式"})
+            result = tools.invoke(SALES, {"day": "2026-06-08", "product": "美式", "channel": "all"})
         monthly.assert_not_called()
         self.assertEqual(result["status"], "insufficient_data")
         self.assertEqual(result["report"]["source_selection"]["id"], "daily_sales")
@@ -2653,11 +2653,8 @@ class GatewayTests(unittest.TestCase):
             with self.subTest(code=code, delay=delay):
                 self.send.reset_mock()
                 self.send.side_effect = self.rate_limit(code, delay)
-                if delay == "120":
-                    self.assertEqual(self.run_gateway("新品卖得怎么样？").status, "budget_exhausted")
-                else:
-                    with self.assertRaises(ModelError):
-                        self.run_gateway("新品卖得怎么样？")
+                reply = self.run_gateway("新品卖得怎么样？")
+                self.assertEqual(reply.status, "budget_exhausted" if delay == "120" else "error", reply.text)
                 self.send.assert_called_once()
                 self.assertEqual(self.delays, [])
 
@@ -2672,8 +2669,8 @@ class GatewayTests(unittest.TestCase):
 
     def test_connection_drop_is_retried_only_up_to_budget(self):
         self.send.side_effect = anthropic.APIConnectionError(request=None)
-        with self.assertRaises(ModelError):
-            self.run_gateway("新品卖得怎么样？")
+        reply = self.run_gateway("新品卖得怎么样？")
+        self.assertEqual(reply.status, "error", reply.text)
         self.assertEqual(self.send.call_count, 3)
         self.assertEqual(self.delays, [1, 2])
 
@@ -2807,7 +2804,7 @@ class GatewayTests(unittest.TestCase):
         data = BusinessData()
         self.addCleanup(data.db.close)
         gateway = Gateway("test-model", self.client)
-        query = tool_message((SALES, {"product": "美式", "day": "2026-06-07", "metrics": ["净销量"]}))
+        query = tool_message((SALES, {"product": "美式", "day": "2026-06-07", "channel": "all", "metrics": ["净销量"]}))
         # A wording-only rejection with no identified scope conflict must not blacklist e1,
         # even if the auditor mistakenly also marks the evidence scope unconfirmed.
         reject = tool_message(("review_report", {"approved": False, "scope_matches": False, "answer_complete": False, "issue": "单位写成元了。"}))
@@ -2866,7 +2863,7 @@ class GatewayTests(unittest.TestCase):
         agent = Agent(self.gateway, data)
         label = "个人测试别名"
         agent.set_alias(label, "CF01")
-        query = {"day": "2026-06-07", "product": label}
+        query = {"day": "2026-06-07", "product": label, "channel": "all"}
         with (patch.object(data, "daily_by_channel", wraps=data.daily_by_channel) as daily,
               patch.object(data, "sales_for") as monthly):
             self.send.side_effect = [tool_message((SALES, query)), finish("e1")]
@@ -2892,8 +2889,8 @@ class GatewayTests(unittest.TestCase):
         self.addCleanup(store.close)
         self.gateway.sessions, self.gateway.session_id, self.gateway.requires_approval = store, "day", True
         question = "2026-06-07 美式卖了多少？"
-        day = {"day": "2026-06-07", "product": "美式"}
-        cases = ({"product": "美式"}, {**day, "window_id": "invented"},
+        day = {"day": "2026-06-07", "product": "美式", "channel": "all"}
+        cases = ({"product": "美式", "channel": "all"}, {**day, "window_id": "invented"},
                  {**day, "day": "2026-06-31"}, {**day, "scope_id": "invented"})
         with patch.object(data, "daily_by_channel") as daily:
             for params in cases:
@@ -2909,7 +2906,7 @@ class GatewayTests(unittest.TestCase):
         self.addCleanup(data.db.close)
         for wrong, period, quantity in (
             (self.message({"kind": "actuals", "product": "美式", "period": "2026-06"}), "2026-06", 249),
-            (tool_message((SALES, {"day": "2026-08-07", "product": "美式"})), "2026-08-07", 2),
+            (tool_message((SALES, {"day": "2026-08-07", "product": "美式", "channel": "all"})), "2026-08-07", 2),
         ):
             with self.subTest(period=period):
                 gateway = Gateway("test-model", self.client)
@@ -3150,7 +3147,7 @@ from datetime import date
 from pathlib import Path
 from tests.test_agent import FiscalWeekTests, FixtureGateway, Mock, WINDOW, PRODUCTS, SALES, FINISH, PLAN, finish, plan_call, text_message, tool_message
 from agent_tools import RequestTools
-from data import BusinessData
+from data_tool.sales import BusinessData
 import gateway as gateway_module
 import react_agent
 from session import SessionStore
@@ -3243,7 +3240,7 @@ def respond(**request):
             assert phase == 'clarify-fiscal', observed
             return finish(observed['evidence_id'], narrative='本期为 2026-W51。请确认比较基期。')
         if 'window_id' in observed:
-            return tool_message((SALES, {'window_id': observed['window_id'], 'region': '华东', 'breakdown': True}))
+            return tool_message((SALES, {'window_id': observed['window_id'], 'region': '华东', 'channel': 'all', 'breakdown': True}))
         sales = observed['report']['sales']
         points = sales['by_channel']['delivery']['contribution_pp']['净销售额']
         return finish(observed['evidence_id'], narrative=f"华东外卖贡献 {points} 个百分点；无法确认经营原因。")
@@ -3734,7 +3731,7 @@ class DurableSessionTests(unittest.TestCase):
             ("净销量是什么意思？", MONTHLY, {"kind": "definition", "term": "净销量"}, "complete"),
             ("6 月晨光卖了多少？", MONTHLY, {"kind": "actuals", "period": "2026-06", "product": "晨光"}, "awaiting_approval"),
             ("6 月晨光为什么卖得少？", MONTHLY, {"kind": "why", "period": "2026-06", "product": "晨光"}, "awaiting_approval"),
-            ("2026 年 6 月 7 日美式卖了多少？", SALES, {"day": "2026-06-07", "product": "美式"}, "awaiting_approval"),
+            ("2026 年 6 月 7 日美式卖了多少？", SALES, {"day": "2026-06-07", "product": "美式", "channel": "all"}, "awaiting_approval"),
         ):
             with self.subTest(question=question), TemporaryDirectory() as directory:
                 store = SessionStore(Path(directory) / "sessions.sqlite3")

@@ -18,9 +18,9 @@ from langsmith import tracing_context
 
 from agent import Intent, IntentError, ModelBudgetExceeded, ModelError, Reply, ToolTrace, public_data_error
 from agent_tools import (CASE_CHECK, FINISH, MY_WAYBILLS, PLAN, ROUTE, SECTION_READ, SUPPORT_SEARCH, WAYBILL,
-                         WIKI_INDEX, WIKI_LOOKUP, WINDOW, ReportDraft, ReportReview, RequestTools, ToolState,
+                         WIKI_INDEX, WIKI_LOOKUP, ReportDraft, ReportReview, RequestTools, ToolState,
                          requests_sales)
-from data import SourceCapabilityError
+from data_tool.sales import SourceCapabilityError
 from rag_tool.models import RAGSetupError
 from session import render_trace, safe_tool_arguments
 import tool_results as receipts
@@ -331,14 +331,12 @@ def run_react(
 
     @wrap_model_call(state_schema=ReActState)
     def stage(request, handler):
-        ledger = request.state["ledger"].value
         allowed = offered_tools(request.state)
         offered = [tool for tool in request.tools if tool.name in allowed]
         try:
             return handler(request.override(tools=offered, messages=model_messages(request.messages, request.state)))
         except ModelError as exc:
-            if ledger.latest is None and not isinstance(exc, ModelBudgetExceeded):
-                raise  # Preserve the existing checkpoint retry path when no evidence was obtained.
+            # A handled failure completes this turn even before its first evidence receipt.
             status = "budget_exhausted" if isinstance(exc, ModelBudgetExceeded) else "error"
             text = "模型调用未完成。"
             return ModelResponse(result=[AIMessage(content=text, additional_kwargs={
@@ -416,7 +414,8 @@ def run_react(
                     if not text:
                         if state.get("direct_repair") is not None:
                             return {"reply": Reply("needs_input", "未取得可发布的答复，可重新提问。"), "jump_to": "end"}
-                        raise IntentError("模型未生成可用答复，可以用 /retry 重试。")
+                        return {"reply": Reply("error", "模型未生成可用答复。可直接提问，或用 /retry 重试。"),
+                                "jump_to": "end"}
                     if intent == "unmatched_business":
                         reply = Reply("draft", "本轮未匹配到已登记的业务规则。以下仅为待审核草案，未登记、未执行。\n\n" + text)
                     else:
@@ -459,9 +458,14 @@ def run_react(
                 raise ValueError("本轮工具未开放，或已进入只允许提交报告的收尾轮。")
             scope = tools.approval_scope(actions) if needs_approval else None
         except SourceCapabilityError as exc:
+            # The daily contract failed before approval or any sales read. Return the same typed gap as the tool.
             trace_tools(state["turn"], safe_actions(actions), True)
-            return {"messages": [error_message(call, str(exc)) for call in message.tool_calls],
-                    "reply": Reply("unsupported", str(exc)), "jump_to": "end"}
+            result = tools.record_daily_failure(exc)
+            call, = message.tool_calls
+            feedback = ToolMessage(json.dumps(result, ensure_ascii=False, allow_nan=False),
+                                   name=call["name"], tool_call_id=call["id"])
+            return {"messages": [feedback], "ledger": Ledger(state["ledger"].version + 1, deepcopy(tools.state)),
+                    "jump_to": "model"}
         except ValueError as exc:
             if actions:
                 trace_tools(state["turn"], safe_actions(actions), True)
@@ -496,7 +500,8 @@ def run_react(
         )}
         if problem := message.additional_kwargs.get("response_error"):
             status = message.additional_kwargs["error_status"]
-            reason = f"模型调用异常，本次未完成：{problem}" if status == "error" else problem
+            reason = (f"模型调用异常，本次未完成：{problem} 可直接提问，或用 /retry 重试。"
+                      if status == "error" else problem)
             return {**usage, "reply": stopped(state, ledger, status, reason), "jump_to": "end"}
         if charged is None or used >= state["model_token_limit"]:
             reply = stop_for_tokens(state, ledger, used if charged is not None else None)
@@ -586,7 +591,7 @@ def run_react(
                             else:
                                 raise ValueError(review.issue or "报告未通过范围或证据审核，请修正后再提交。")
                 result = {"status": "report_reviewed" if published else "report_not_published"}
-            elif call["name"] in (WINDOW, WAYBILL, MY_WAYBILLS) and result["status"] == "needs_input":
+            elif call["name"] in (WAYBILL, MY_WAYBILLS) and result["status"] == "needs_input":
                 clarification = tools.state.evidence[result["evidence_id"]]
                 if not clarification.facts:
                     update["reply"] = Reply("needs_input", clarification.render())

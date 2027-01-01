@@ -8,12 +8,12 @@ from unittest.mock import Mock, patch
 
 from agent import Agent
 from agent_tools import BUSINESS_RULE, FINISH, MONTHLY, PLAN, ROUTE, WAYBILL
-from data import BusinessData
+from data_tool.sales import BusinessData
 from gateway import Gateway
 from rag_tool.knowledge import SupportKnowledge
 from session import SessionStore
 from tests.test_agent import FixtureNeuralSearch, finish, text_message, tool_message
-from waybills import read_waybills
+from data_tool.waybills import read_waybills
 
 
 APPROVE = tool_message(("review_report", {

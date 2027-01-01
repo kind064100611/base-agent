@@ -3,7 +3,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 from agent_tools import BUSINESS_RULE, ROUTE, RequestTools, SALES, WINDOW
-from data import BusinessData
+from data_tool.sales import BusinessData
 
 
 def span(label, start, end):
@@ -42,7 +42,7 @@ class FiscalWindowToolTests(unittest.TestCase):
             sales.assert_not_called()
             self.assertEqual(window["current"], ["2026-W52", "2026-12-21", "2026-12-27"])
             self.assertEqual(window["baseline"], ["2026-W51", "2026-12-14", "2026-12-20"])
-            result = tools.invoke(SALES, {"window_id": window["window_id"], "region": "华东", "breakdown": True})
+            result = tools.invoke(SALES, {"window_id": window["window_id"], "channel": "all", "region": "华东", "breakdown": True})
         self.assertEqual([call.args[:2] for call in sales.call_args_list],
                          [(date(2026, 12, 21), date(2026, 12, 27)), (date(2026, 12, 14), date(2026, 12, 20))])
         self.assertEqual(result["status"], "partial")
@@ -65,7 +65,7 @@ class FiscalWindowToolTests(unittest.TestCase):
         # Supply simulated totals without changing the project's daily files.
         channels, paths = self.data.daily_by_channel(date(2026, 6, 7), date(2026, 6, 7), tuple(self.data.products))
         with patch.object(self.data, "daily_by_channel", return_value=(channels, paths)) as sales:
-            report = tools.invoke(SALES, {"window_id": window["window_id"], "breakdown": True})["report"]
+            report = tools.invoke(SALES, {"window_id": window["window_id"], "channel": "all", "breakdown": True})["report"]
         self.assertEqual([call.args[:2] for call in sales.call_args_list],
                          [(date(2026, 10, 1), date(2026, 12, 31)), (date(2026, 7, 1), date(2026, 9, 30))])
         self.assertEqual(report["sales"]["grain"], "fiscal_quarter")
