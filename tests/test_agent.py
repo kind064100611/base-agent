@@ -1591,7 +1591,7 @@ class SupportRAGTests(unittest.TestCase):
         self.assertNotIn("WB-1002", reply.text)
         self.assertNotIn("我替你选择", reply.text)
         offered = [{tool["name"] for tool in call.kwargs["tools"]} for call in send.call_args_list]
-        self.assertEqual(offered[:2], [{ROUTE}, {PLAN}])
+        self.assertEqual(offered[:2], [{ROUTE}, {PLAN, GET_ASSET}])
         self.assertIn(MY_WAYBILLS, offered[2])
         self.assertIn(FINISH, offered[3])
         self.assertTrue(all({WAYBILL, WIKI_INDEX, WIKI_LOOKUP, CASE_CHECK}.isdisjoint(names) for names in offered))
@@ -1623,7 +1623,7 @@ class SupportRAGTests(unittest.TestCase):
         self.assertEqual(planner["system"], send.call_args_list[0].kwargs["system"])
         self.assertNotIn(MY_WAYBILLS, planner["system"])
         routed = json.loads(planner["messages"][-1]["content"][0]["content"])
-        self.assertEqual({row["name"] for row in routed["plan_capabilities"]}, {FINISH, MY_WAYBILLS, WIKI_INDEX, WIKI_LOOKUP})
+        self.assertEqual({row["name"] for row in routed["plan_capabilities"]}, {FINISH, GET_ASSET, MY_WAYBILLS, WIKI_INDEX, WIKI_LOOKUP})
         self.assertTrue(all(row["purpose"] for row in routed["plan_capabilities"]))
         rejected = json.loads(send.call_args_list[2].kwargs["messages"][-1]["content"][0]["content"])
         self.assertEqual(rejected["status"], "not_executed")
@@ -1716,7 +1716,7 @@ class SupportRAGTests(unittest.TestCase):
 
     def test_case_can_read_policy_first_but_case_check_requires_both_evidence_types(self):
         tools = self.case_tools(self.kb)
-        self.assertEqual(tools.available(tools.state), {PLAN})
+        self.assertEqual(tools.available(tools.state), {PLAN, GET_ASSET})
         with self.assertRaises(ValueError):
             tools.invoke(WIKI_INDEX, {})
         policy_first = self.case_plan((WIKI_INDEX, "先查政策目录。"), (WIKI_LOOKUP, "阅读政策正文。"),

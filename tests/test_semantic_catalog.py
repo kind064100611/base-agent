@@ -96,7 +96,7 @@ class SemanticCatalogTests(unittest.TestCase):
         self.assertIn({"id": "sales", "scope": sales["goal"]}, tools.rule_catalog())
         tools.invoke(ROUTE, {"intent": "sales"})
         selected_id = "metric:fixture_units"
-        with self.assertRaisesRegex(ValueError, "未开放销售元数据"):
+        with self.assertRaisesRegex(ValueError, "未开放业务元数据"):
             tools.invoke(GET_ASSET, {"asset_id": selected_id})
         self.assertEqual(tools.invoke(BUSINESS_RULE, {"rule_id": "sales"})["rule"], sales)
         self.assertEqual(tools.invoke(GET_ASSET, {"asset_id": selected_id})["asset"]["details"]["unit"], "件")

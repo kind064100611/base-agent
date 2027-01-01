@@ -7,7 +7,7 @@ import unittest
 from unittest.mock import Mock
 
 from agent import Report
-from agent_tools import (BUSINESS_RULE, CASE_CHECK, FINISH, MONTHLY, MY_WAYBILLS, PLAN, ROUTE,
+from agent_tools import (BUSINESS_RULE, CASE_CHECK, FINISH, GET_ASSET, MONTHLY, MY_WAYBILLS, PLAN, ROUTE,
                          SUPPORT_SEARCH, WAYBILL, WIKI_INDEX, WIKI_LOOKUP, ReportDraft, RequestTools)
 from data_tool.sales import DEFAULT_DATA
 from data_tool.waybills import WAYBILLS_FILENAME
@@ -33,6 +33,48 @@ class KnowledgeContractTests(unittest.TestCase):
 
     def plan(self, tools, *names):
         return self.run_tool(tools, PLAN, steps=[{"tools": [name], "action": name} for name in names])
+
+    def test_support_metadata_scope_follows_route_and_revised_knowledge_targets(self):
+        tools = self.tools()
+        help_only = [{"kind": "help", "as_of": str(TODAY)}]
+        policy_only = [{"kind": "policy", "as_of": POLICY_DAY}]
+        routed = self.run_tool(tools, ROUTE, intent="support_info", knowledge_targets=help_only)
+        self.assertEqual([entry["asset_id"] for entry in routed["asset_catalog"]], ["support:help"])
+        self.assertNotIn(GET_ASSET, tools.available(tools.state))
+        self.run_tool(tools, BUSINESS_RULE, rule_id="support_info")
+        prior = set(tools.state.evidence)
+        for blocked in ("support:policy", "support:waybills", "metric:net_units", "help:help-claim"):
+            with self.subTest(blocked=blocked), self.assertRaisesRegex(ValueError, "未找到该元数据"):
+                self.run_tool(tools, GET_ASSET, asset_id=blocked)
+        help_asset = self.run_tool(tools, GET_ASSET, asset_id="support:help")
+        self.assertEqual(help_asset["asset"]["details"]["read_with"], [SUPPORT_SEARCH])
+        self.assertNotIn("evidence_id", help_asset)
+        self.assertEqual(set(tools.state.evidence), prior)
+        revised = self.run_tool(tools, ROUTE, intent="support_info", knowledge_targets=policy_only, revise_knowledge=True)
+        self.assertEqual([entry["asset_id"] for entry in revised["asset_catalog"]], ["support:policy"])
+        with self.assertRaisesRegex(ValueError, "未找到该元数据"):
+            self.run_tool(tools, GET_ASSET, asset_id="support:help")
+        policy = self.run_tool(tools, GET_ASSET, asset_id="support:policy")
+        self.assertEqual(policy["asset"]["details"]["read_with"], [WIKI_INDEX, WIKI_LOOKUP])
+        self.assertNotIn(WIKI_LOOKUP, tools.available(tools.state))
+        self.plan(tools, WIKI_INDEX, WIKI_LOOKUP)
+        self.assertNotIn(WIKI_LOOKUP, tools.available(tools.state))
+
+    def test_waybill_and_case_metadata_do_not_open_private_reads(self):
+        for route, expected in (("waybill", {"support:waybills"}),
+                                ("support_case", {"support:waybills", "support:policy", "support:case_evidence"})):
+            with self.subTest(route=route):
+                tools = self.tools("核对这票运单")
+                result = self.run_tool(tools, ROUTE, intent=route)
+                self.assertEqual({row["asset_id"] for row in result["asset_catalog"]}, expected)
+                if route == "waybill":
+                    with self.assertRaisesRegex(ValueError, "业务口径尚未加载"):
+                        self.run_tool(tools, GET_ASSET, asset_id="support:waybills")
+                    self.run_tool(tools, BUSINESS_RULE, rule_id="waybill")
+                asset = self.run_tool(tools, GET_ASSET, asset_id="support:waybills")["asset"]
+                self.assertEqual(asset["details"]["data_source"], "data/support/waybills.csv")
+                self.assertFalse({MY_WAYBILLS, WAYBILL, CASE_CHECK, WIKI_LOOKUP} & tools.available(tools.state))
+                self.assertEqual(tools.state.evidence, {})
 
     def test_exact_mixed_scope_limits_unavailable_backend_and_requires_its_receipt(self):
         tools = self.tools()
@@ -75,7 +117,7 @@ class KnowledgeContractTests(unittest.TestCase):
         corrected = self.run_tool(tools, ROUTE, intent="support_info", knowledge_targets=[policy, revised_help],
                                   revise_knowledge=True)
         new_gap = corrected["unavailable_evidence"][0]["evidence_id"]
-        self.assertEqual(tools.available(tools.state), {PLAN, ROUTE})
+        self.assertEqual(tools.available(tools.state), {PLAN, ROUTE, GET_ASSET})
         self.assertIn(old_gap, tools.state.invalid_evidence)
         self.assertNotIn(retained, tools.state.invalid_evidence)
         with self.assertRaisesRegex(ValueError, "已纠正"):

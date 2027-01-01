@@ -10,7 +10,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 from agent import Agent, ModelBudgetExceeded, build_report
-from agent_tools import (BUSINESS_RULE, CASE_CHECK, FINISH, MONTHLY, PLAN, ROUTE, SUPPORT_SEARCH, WAYBILL,
+from agent_tools import (BUSINESS_RULE, CASE_CHECK, FINISH, GET_ASSET, MONTHLY, PLAN, ROUTE, SUPPORT_SEARCH, WAYBILL,
                          WIKI_INDEX, WIKI_LOOKUP, RequestTools)
 from data_tool.sales import BusinessData
 from gateway import Gateway
@@ -148,7 +148,8 @@ class ReviewIntegrationTests(unittest.TestCase):
         self.send.side_effect = [
             route, text_message("先在页面找附件按钮。"), route,
             tool_message((BUSINESS_RULE, {"rule_id": "support_info"})), text_message("在这里直接上传。"),
-            plan(SUPPORT_SEARCH), tool_message((SUPPORT_SEARCH, {"collection": "help", "queries": ["售后材料上传"]})),
+            tool_message((GET_ASSET, {"asset_id": "support:help"})), plan(SUPPORT_SEARCH),
+            tool_message((SUPPORT_SEARCH, {"collection": "help", "queries": ["售后材料上传"]})),
             finish("e1", narrative="在帮助入口选售后材料、运单和问题类型，到经身份验证的页面上传照片或凭证。"), verdict(),
         ]
         with patch.object(knowledge, "search_many", wraps=knowledge.search_many) as search:
@@ -171,6 +172,10 @@ class ReviewIntegrationTests(unittest.TestCase):
         self.assertEqual(duplicate["status"], "not_executed")
         self.assertIn(BUSINESS_RULE, duplicate["reason"])
         self.assertIn(PLAN, self.send.call_args_list[5].kwargs["messages"][-1]["content"])
+        metadata = json.loads(self.send.call_args_list[6].kwargs["messages"][-1]["content"][0]["content"])
+        self.assertEqual(metadata["asset"]["asset_id"], "support:help")
+        self.assertNotIn("evidence_id", metadata)
+        self.assertNotIn("support_assets.csv", reply.text)
 
     def test_drifted_help_receipt_is_not_replayed_before_next_model_turn(self):
         directory = Path(self.enterContext(TemporaryDirectory()))

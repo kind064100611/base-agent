@@ -17,7 +17,7 @@ from agent import (INHERIT_FIELDS, CampaignIssue, Intent, IntentError, PlanPrevi
                    campaign_failure, campaign_metrics, campaign_skus, campaign_window,
                    window_sales_report)
 from campaign import PRODUCTS
-from data_tool.assets import metadata_citation
+from data_tool.assets import asset_summary, load_support_assets, metadata_citation
 from data_tool.query_scope import NEEDS_BASELINE
 from data_tool.sales import BusinessData, SourceCapabilityError
 from data_tool.waybills import WAYBILL_SOURCE, Waybill, read_waybills, waybill_list_revision, waybill_revision
@@ -219,7 +219,7 @@ class BusinessRuleArgs(Args):
 
 class AssetArgs(Args):
     asset_id: Annotated[str, Field(min_length=1)] = Field(
-        description="共享资产用 catalog.asset_catalog 的完整 ID，例如 metric:net_units；个人词典用 alias:<用户说的别名> 精确查询。")
+        description="按 catalog.asset_catalog 或路由回执 asset_catalog 的完整 ID 查询，如 metric:net_units、support:help；个人词典用 alias:<用户说的别名>。")
 
 
 class CaseCondition(Args):
@@ -348,6 +348,7 @@ RESULT_VALIDATORS = {
                                            knowledge_targets={**receipts.array(receipts.KNOWLEDGE_TARGET), "uniqueItems": True},
                                            unavailable_evidence=receipts.array(receipts.KNOWLEDGE_GAP_EVIDENCE),
                                            continued_from=receipts.nullable(receipts.NONEMPTY),
+                                           asset_catalog=receipts.array(receipts.ASSET_SUMMARY),
                                            pending_prerequisite=receipts.nullable(receipts.obj(
                                                tool={"enum": [BUSINESS_RULE, PLAN]}, detail=receipts.NONEMPTY)),
                                            plan_capabilities=receipts.array(receipts.obj(name=receipts.RULE_ID,
@@ -445,6 +446,11 @@ class RequestTools:
         self.policy_wiki = policy_wiki
         self.rule_path = data.root / "business_rules.json"
         self.rule_scopes = {key: rule["goal"] for key, rule in _read_rule_file(self.rule_path).items()}
+        asset_path = data.root / "support_assets.csv"
+        try:
+            self.support_assets = load_support_assets(asset_path) if support is not None and asset_path.is_file() else ()
+        except (OSError, ValueError, csv.Error) as exc:
+            raise IntentError(f"无法读取客服元数据目录：{asset_path.name}。") from exc
         self.today, self.aliases = today or date.today(), aliases or {}
         self.case_policy_day = case_policy_day or self.today
         self.monthly, self.show_model_plan = monthly, show_model_plan
@@ -453,7 +459,7 @@ class RequestTools:
             StructuredTool.from_function(self.submit_plan, args_schema=PlanArgs,
                                          description="展示并记录模型拟定的工作计划，不执行工具、不等待用户确认。若回执显示缺少计划，可用已列出的可规划工具拟定计划；若拟做的动作改变，可更新计划。"),
             StructuredTool.from_function(self.get_asset, args_schema=AssetArgs,
-                                         description="精确读取共享销售元数据或当前个人词典中的一个别名资产，不读实绩、不替代 get_business_rule。"
+                                         description="精确读取适用的业务元数据或个人别名。不读取实绩、私有运单或政策和帮助正文，也不替代 get_business_rule。"
                                                      f"每批最多查 {MAX_ASSET_LOOKUPS_PER_BATCH} 项，可与独立的窗口或适售目录查询同批。"),
             StructuredTool.from_function(self.query_sales_data, args_schema=MonthlyArgs,
                                          description="返回自然月销售汇总或已登记术语的定义。"),
@@ -492,7 +498,7 @@ class RequestTools:
             if intent is None:
                 return {ROUTE}
             if self.is_case_request(ledger):
-                allowed = {PLAN}
+                allowed = {PLAN, GET_ASSET}
                 if self.has_current_case_plan(ledger):
                     allowed.update(ledger.planned_tools & self.case_plan_tools(ledger))
                     if not self._case_fact_observed(ledger) or not any(
@@ -505,15 +511,13 @@ class RequestTools:
             elif ledger.loaded_business_rule is None:
                 return {BUSINESS_RULE, ROUTE} if intent == "support_info" else {BUSINESS_RULE}
             elif not ledger.planned_tools:
-                if intent == "sales":
-                    return {PLAN, GET_ASSET}
-                return {PLAN, ROUTE} if intent == "support_info" else {PLAN}
+                return {PLAN, GET_ASSET, ROUTE} if intent == "support_info" else {PLAN, GET_ASSET}
             elif intent == "sales":
                 allowed = (ledger.planned_tools & SALES_PLAN_TOOLS) | {PLAN, GET_ASSET}
             elif intent == "support_info":
                 allowed = {PLAN, ROUTE} | (self._support_plan_tools(ledger) - {SECTION_READ})
             elif intent == "waybill":
-                allowed = {PLAN, WAYBILL} if ledger.requested_waybill else {PLAN, MY_WAYBILLS}
+                allowed = {PLAN, GET_ASSET, WAYBILL if ledger.requested_waybill else MY_WAYBILLS}
             else:
                 return set()
         if not any(key not in ledger.invalid_evidence and report.wiki_index is not None and (not self.is_case_request(ledger)
@@ -608,7 +612,7 @@ class RequestTools:
         return tuple({"kind": kind, "as_of": day} for kind, day in ledger.knowledge_targets)
 
     def case_plan_tools(self, ledger: ToolState) -> set[str]:
-        tools = {FINISH, WAYBILL if ledger.requested_waybill else MY_WAYBILLS}
+        tools = {FINISH, GET_ASSET, WAYBILL if ledger.requested_waybill else MY_WAYBILLS}
         if self.policy_available:
             tools.update({WIKI_INDEX, WIKI_LOOKUP})
             if ledger.requested_waybill:
@@ -616,7 +620,7 @@ class RequestTools:
         return tools
 
     def _support_plan_tools(self, ledger: ToolState) -> set[str]:
-        names = {FINISH}
+        names = {FINISH, GET_ASSET}
         kinds = {kind for kind, _ in ledger.knowledge_targets}
         if self.help_available and "help" in kinds:
             names.update({SUPPORT_SEARCH, SECTION_READ})
@@ -631,7 +635,7 @@ class RequestTools:
         if ledger.request_intent == "sales":
             return SALES_PLAN_TOOLS
         if ledger.request_intent == "waybill":
-            return {FINISH, WAYBILL if ledger.requested_waybill else MY_WAYBILLS}
+            return {FINISH, GET_ASSET, WAYBILL if ledger.requested_waybill else MY_WAYBILLS}
         if ledger.request_intent == "support_info":
             return self._support_plan_tools(ledger)
         return set()
@@ -916,6 +920,7 @@ class RequestTools:
         return {"status": "intent_selected", "intent": intent, "waybill_number": state.requested_waybill,
                 "knowledge_targets": list(self._knowledge_targets_wire(state)), "unavailable_evidence": gaps,
                 "continued_from": state.continued_from, "pending_prerequisite": self.pending_prerequisite(state),
+                "asset_catalog": [asset_summary(asset) for asset in self._support_asset_scope(state).values()],
                 "plan_capabilities": capabilities}
 
     def rule_catalog(self) -> list[dict]:
@@ -950,10 +955,22 @@ class RequestTools:
         self.state.loaded_business_rule = receipt
         return receipt
 
+    def _support_asset_scope(self, ledger: ToolState) -> dict[str, dict]:
+        kinds = ("policy",) if self.is_case_request(ledger) else {kind for kind, _ in ledger.knowledge_targets}
+        return {entry.asset["asset_id"]: entry.asset for entry in self.support_assets
+                if ledger.request_intent in entry.routes and (not entry.knowledge_kind or entry.knowledge_kind in kinds)}
+
     def get_asset(self, asset_id: str) -> dict:
         if GET_ASSET not in self.available(self.state):
-            raise ValueError("本轮未开放销售元数据；请先匹配并读取销售规则。")
-        return {"status": "asset_loaded", "asset": self.data.get_asset(asset_id, aliases=self.aliases)}
+            raise ValueError("本轮未开放业务元数据；请先匹配意图并按要求读取业务规则。")
+        if self.support is None or self.state.request_intent == "sales":
+            asset = self.data.get_asset(asset_id, aliases=self.aliases)
+        else:
+            asset = self._support_asset_scope(self.state).get(asset_id)
+            if asset is None:
+                raise ValueError("未找到该元数据资产；请使用本轮资产目录中的准确 asset_id。")
+            asset = deepcopy(asset)
+        return {"status": "asset_loaded", "asset": asset}
 
     def _support_report(self, report: Report) -> dict:
         return self._record(replace(report, domain="support"))

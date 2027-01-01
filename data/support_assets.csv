@@ -1,0 +1,5 @@
+id,name,routes,knowledge_kind,data_source,read_with,description
+waybills,运单事实字段,waybill|support_case,,data/support/waybills.csv,lookup_waybill|list_my_waybills,status 与 scanned_at 是物流状态和最近扫描。recipient_confirmed 区分已确认、明确未确认和无记录。投递凭证和签收扫描是不同字段。本资产不包含任何运单记录。
+help,客服帮助入口,support_info,help,data/support/help.md,search_support_docs,帮助正文用于查询办理步骤与注意事项。先明确资料适用日期；查询结果需引用检索到的正文，不用目录代替。
+policy,政策 Wiki 入口,support_info|support_case,policy,data/support/wiki/release.json,list_wiki_index|lookup_wiki,先按适用日期查询可访问的词条目录，再查看正文。目录和元数据不是政策证据；政策适用条件与例外以正文为准。
+case_evidence,个案核查输入,support_case,,agent_tools.py#CaseCheckArgs,verify_support_case,个案核查使用同一票的事实凭证与当天适用的政策正文。元数据不代替凭证，也不证明已经办理。

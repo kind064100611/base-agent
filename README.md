@@ -80,7 +80,9 @@ SDK 用本机代理的客户端 key（可设 `BASE_AGENT_PROXY_KEY`）。在线�
 | 分析边界 | [`data/analysis_frameworks.csv`](data/analysis_frameworks.csv) 记录术语、实绩、变化分析的注意事项。模型看到结论边界，不把表内步骤当作执行计划。 |
 | 个人词典 | `/alias 别名 SKU或品类`、`/aliases`、`/unalias 别名` 管理当前进程的个人别名资产；不落盘，不覆盖公共口径、时间、地区或对象。模型通过同一个 `get_asset` 按 `alias:<别名>` 精确取用单条映射，整份词典不进入共享目录。 |
 
-**模型按需读元数据。** `catalog.asset_catalog` 只给 ID、类型、名称和别名。模型可用 `get_asset` 精确读取 `metric:net_units`、`source:daily_sales`、`table:daily_sales`、`analysis:why` 等资产的详细字段、来源和内容指纹。它不读取实绩、不产生销售证据，也不替代当前意图的 `get_business_rule`。一轮可提交最多四个独立的 `get_asset` 调用，并可与独立的活动窗口或适售目录查询同批；每条回执按调用 ID 回填，读取实绩仍须另起一轮。资料和政策检索仍分别使用帮助 RAG 和政策 Wiki。
+**各业务共用 `get_asset` 按需读取元数据。** 模型从销售目录 `catalog.asset_catalog` 或客服路由回执的 `asset_catalog` 选择准确 ID。例如 `metric:net_units` 是指标口径；[`data/support_assets.csv`](data/support_assets.csv) 登记 `support:help`、`support:policy`、`support:waybills` 和 `support:case_evidence` 等公开字段说明及查询入口。工具按本轮业务路线和已声明的帮助／政策范围开放资产，不替代 `get_business_rule`。
+
+`get_asset` 返回来源和内容指纹，不产生证据 ID，也不读取实绩、私有运单或帮助／政策正文。查单、检索帮助和读取政策仍用专用工具，保留原有审批、权限、适用日期和证据要求。每轮最多提交四个独立的元数据调用，可与独立的活动窗口或适售目录查询同批；每条回执按调用 ID 回填，业务事实和正文另行取证。
 
 **选表先查能力，再查覆盖。** 模型提出业务条件，程序用同一份目录匹配全部条件。兼容来源不唯一或不存在就不读实绩，也不发起审批；工具把限制返回给模型，由模型决定按原范围补查还是如实说明缺口。例如日表能拆财务周的渠道贡献，但不能查单店；月表有门店，也不能代替财务周。选中来源后如果缺分区，仍报数据不足，不换表凑数。
 

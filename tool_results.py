@@ -38,7 +38,8 @@ SALES = obj(grain={"enum": ["day", "month", "fiscal_week", "fiscal_quarter"]}, p
             comparison_period=nullable(TEXT), baseline=array(METRIC), store=nullable(TEXT), region=nullable(TEXT),
             by_channel=nullable(obj(store=CHANNEL_EVIDENCE, delivery=CHANNEL_EVIDENCE)), comparison=nullable(COMPARISON))
 HASH = {"type": "string", "pattern": "^[0-9a-f]{64}$"}
-ASSET_KIND = {"enum": ["metric", "source", "table", "analysis", "alias"]}
+ASSET_KIND = {"enum": ["metric", "source", "table", "analysis", "alias", "support"]}
+ASSET_SUMMARY = obj(asset_id=NONEMPTY, kind=ASSET_KIND, name=NONEMPTY, aliases=array(NONEMPTY))
 ASSET_REF = obj(asset_id=NONEMPTY, source=NONEMPTY, revision=HASH)
 ASSET = obj(**ASSET_REF["properties"], kind=ASSET_KIND, name=NONEMPTY, aliases=array(NONEMPTY),
             details={"type": "object", "minProperties": 1})

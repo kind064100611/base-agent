@@ -7,7 +7,7 @@ from decimal import Decimal, ROUND_HALF_UP
 from pathlib import Path
 import sqlite3
 
-from .assets import asset_ref, describe_asset
+from .assets import asset_ref, asset_summary, describe_asset
 from .csv_io import catalog_rows, csv_rows
 from .query_scope import is_month
 
@@ -217,8 +217,7 @@ class BusinessData:
         return {asset["asset_id"]: asset for asset in assets}
 
     def asset_catalog(self) -> list[dict]:
-        return [{"asset_id": asset["asset_id"], "kind": asset["kind"], "name": asset["name"],
-                 "aliases": list(asset["aliases"])} for asset in self._assets.values()]
+        return [asset_summary(asset) for asset in self._assets.values()]
 
     def personal_alias(self, label: str, aliases: dict[str, str]) -> dict | None:
         key = label.strip().casefold()

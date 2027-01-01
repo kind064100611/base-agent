@@ -8,7 +8,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 from agent import Agent
-from agent_tools import (BUSINESS_RULE, CASE_CHECK, FINISH, PLAN, ROUTE, SECTION_READ, SUPPORT_SEARCH, WAYBILL,
+from agent_tools import (BUSINESS_RULE, CASE_CHECK, FINISH, GET_ASSET, PLAN, ROUTE, SECTION_READ, SUPPORT_SEARCH, WAYBILL,
                          WIKI_INDEX, WIKI_LOOKUP, RequestTools)
 from data_tool.sales import BusinessData
 from gateway import Gateway
@@ -95,7 +95,7 @@ class WikiAgentTests(unittest.TestCase):
         self.assertIn("未提交工单、赔付或执行变更", reply.text)
         self.assertNotIn("三十元", reply.text)
         offered = self.offered()
-        self.assertEqual(offered[:3], [{ROUTE}, {PLAN}, {PLAN, WAYBILL, WIKI_INDEX}])
+        self.assertEqual(offered[:3], [{ROUTE}, {PLAN, GET_ASSET}, {PLAN, GET_ASSET, WAYBILL, WIKI_INDEX}])
         self.assertIn(WIKI_INDEX, offered[3])
         self.assertNotIn(WIKI_LOOKUP, offered[3])
         self.assertIn(WIKI_LOOKUP, offered[4])
@@ -136,7 +136,7 @@ class WikiAgentTests(unittest.TestCase):
         with patch.object(self.kb, "search_many", wraps=self.kb.search_many) as rag:
             result = agent.ask("我的快递WB-1005显示签收了, 但是我没看到货。")
         rag.assert_not_called()
-        self.assertEqual(self.offered()[:3], [{ROUTE}, {PLAN}, {PLAN, WAYBILL, WIKI_INDEX}])
+        self.assertEqual(self.offered()[:3], [{ROUTE}, {PLAN, GET_ASSET}, {PLAN, GET_ASSET, WAYBILL, WIKI_INDEX}])
         agent.on_model_plan.assert_called_once()
         self.assertEqual(result.status, "partial", result.text)
         self.assertEqual(result.text.count("待核实："), 1)
