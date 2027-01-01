@@ -385,14 +385,16 @@ def window_sales_report(data: BusinessData, window: dict, skus: Sequence[str], m
     period = label(current)
     channel_label = {"all": "全渠道", "delivery": "外卖", "store": "门店渠道"}[channel]
     scope = "｜".join(filter(None, (region, subject, channel_label)))
-    title = f"{scope}｜{'财务周 ' if kind == 'fiscal_week' else ''}{period}"
+    period_prefix = {"fiscal_week": "财务周 ", "fiscal_quarter": "财务季 "}.get(kind, "")
+    title = f"{scope}｜{period_prefix}{period}"
     sources = [*window.get("sources", [])]
     if eligible_only:
         sources.append("data/delivery_products.csv")
 
     def insufficient(exc: Exception) -> Report:
         issue = campaign_failure(data, exc)
-        return Report(issue.status, (title,), issue.notes, "来源：" + "、".join(sources) if sources else "",
+        facts = (title, f"所选基期：{label(baseline_window)}") if baseline_window else (title,)
+        return Report(issue.status, facts, issue.notes, "来源：" + "、".join(sources) if sources else "",
                       source_selection=source_selection)
 
     def launched(month: str) -> tuple[str, ...]:
@@ -424,7 +426,7 @@ def window_sales_report(data: BusinessData, window: dict, skus: Sequence[str], m
         except (FileNotFoundError, ValueError) as exc:
             if breakdown:
                 return insufficient(exc)
-            notes.append(f"无法完成所请求的对比：{campaign_failure(data, exc).notes[0]}")
+            notes.append(f"无法完成与 {label(baseline_window)} 的对比：{campaign_failure(data, exc).notes[0]}")
         else:
             sources.extend(base_files)
             base, base_period = total(base_channels), label(baseline_window)

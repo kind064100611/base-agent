@@ -17,7 +17,7 @@ from gateway import Gateway
 from main import main, parse_sales, session_command
 from rag_tool.knowledge import ROOT as SUPPORT_ROOT, SupportKnowledge
 from session import SessionStore
-from tests.test_agent import FixtureNeuralSearch, finish, text_message, tool_message
+from tests.test_agent import FixtureNeuralSearch, edit_waybill_fixture, finish, text_message, tool_message
 from wiki_tool import PolicyWiki
 
 
@@ -134,6 +134,44 @@ class ReviewIntegrationTests(unittest.TestCase):
         self.assertEqual(set(draft.evidence), {narrow})
         self.assertEqual(draft.evidence[narrow].sales.store, "E1")
 
+    def test_help_recovery_reports_missing_rule_and_plan_without_changing_route(self):
+        class UploadRanker(FixtureNeuralSearch):
+            @staticmethod
+            def rerank(query, passages):
+                return [0.9 if "售后材料上传步骤" in passage else 0.01 for passage in passages]
+
+        knowledge = SupportKnowledge(models=UploadRanker())
+        self.addCleanup(knowledge.close)
+        gateway = self.gateway(support=knowledge, customer="customer-alice")
+        route = tool_message((ROUTE, {"intent": "support_info",
+            "knowledge_targets": [{"kind": "help", "as_of": str(TODAY)}]}))
+        self.send.side_effect = [
+            route, text_message("先在页面找附件按钮。"), route,
+            tool_message((BUSINESS_RULE, {"rule_id": "support_info"})), text_message("在这里直接上传。"),
+            plan(SUPPORT_SEARCH), tool_message((SUPPORT_SEARCH, {"collection": "help", "queries": ["售后材料上传"]})),
+            finish("e1", narrative="在帮助入口选售后材料、运单和问题类型，到经身份验证的页面上传照片或凭证。"), verdict(),
+        ]
+        with patch.object(knowledge, "search_many", wraps=knowledge.search_many) as search:
+            reply = Agent(gateway, self.data).ask("售后申请里，照片和凭证怎么上传？")
+        self.assertEqual(reply.status, "complete", reply.text)
+        self.assertIn("help.md#help-claim", reply.text)
+        self.assertNotIn("附件按钮", reply.text)
+        self.assertNotIn("已读索引", reply.text)
+        self.assertNotIn("上传后保留受理编号", reply.text)
+        audit = json.loads(self.send.call_args.kwargs["messages"][0]["content"])
+        page, = audit["evidence"]["e1"]["retrieval"]["section_pages"]
+        self.assertTrue(any("上传后保留受理编号" in chunk["text"] for chunk in page["chunks"]))
+        search.assert_called_once()
+        routed = json.loads(self.send.call_args_list[1].kwargs["messages"][-1]["content"][0]["content"])
+        self.assertEqual(routed["pending_prerequisite"]["tool"], BUSINESS_RULE)
+        feedback = self.send.call_args_list[2].kwargs["messages"][-1]["content"]
+        self.assertIn(BUSINESS_RULE, feedback)
+        self.assertIn("rule_id 为 support_info", feedback)
+        duplicate = json.loads(self.send.call_args_list[3].kwargs["messages"][-1]["content"][0]["content"])
+        self.assertEqual(duplicate["status"], "not_executed")
+        self.assertIn(BUSINESS_RULE, duplicate["reason"])
+        self.assertIn(PLAN, self.send.call_args_list[5].kwargs["messages"][-1]["content"])
+
     def test_drifted_help_receipt_is_not_replayed_before_next_model_turn(self):
         directory = Path(self.enterContext(TemporaryDirectory()))
         root = copytree(SUPPORT_ROOT, directory / "support")
@@ -205,10 +243,8 @@ class ReviewIntegrationTests(unittest.TestCase):
         ]
         agent = Agent(gateway, self.data)
         self.assertEqual(agent.ask("查 WB-1003 的物流。 ").status, "complete")
-        path = root / "waybills.json"
-        rows = json.loads(path.read_text(encoding="utf-8"))
-        next(item for item in rows if item["id"] == "WB-1003")["owner"] = "customer-bob"
-        path.write_text(json.dumps(rows, ensure_ascii=False), encoding="utf-8")
+        with edit_waybill_fixture(root) as rows:
+            next(item for item in rows if item["id"] == "WB-1003")["owner"] = "customer-bob"
         for command in ("/trace", "/resume"):
             with self.subTest(command=command), redirect_stdout(StringIO()) as output:
                 reply = session_command(agent, gateway, command)

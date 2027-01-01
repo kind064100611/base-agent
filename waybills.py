@@ -1,5 +1,6 @@
 """Host-side waybill records; not part of the document index."""
 from collections.abc import Iterable
+import csv
 from datetime import date
 from hashlib import sha256
 import json
@@ -8,7 +9,11 @@ from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, StrictBool, StringConstraints
 
+from data import csv_rows
 
+
+WAYBILLS_FILENAME = "waybills.csv"
+WAYBILL_SOURCE = f"data/support/{WAYBILLS_FILENAME}"
 ProofRef = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
 
 
@@ -43,9 +48,23 @@ def waybill_list_revision(records: Iterable[Waybill], customer: str) -> str:
 
 
 def read_waybills(root: Path) -> dict[str, Waybill]:
-    rows = json.loads((root / "waybills.json").read_text(encoding="utf-8"))
-    waybills = [Waybill.model_validate(row) for row in rows]
-    by_id = {item.id: item for item in waybills}
-    if len(by_id) != len(waybills):
-        raise ValueError("运单号重复。")
+    path = root / WAYBILLS_FILENAME
+    fields = Waybill.model_fields
+    columns = list(fields)
+    optional = tuple(name for name, field in fields.items() if not field.is_required())
+    by_id = {}
+    try:
+        for where, row in csv_rows(path, columns, optional):
+            values = {name: value for name, value in zip(columns, row) if value}
+            for name in ("declared_value", "recipient_confirmed"):
+                if (value := values.get(name)) is not None:
+                    if value not in ("true", "false"):
+                        raise ValueError(f"{where}: {name} 只能填写 true、false 或留空。")
+                    values[name] = value == "true"
+            item = Waybill.model_validate(values)
+            if item.id in by_id:
+                raise ValueError(f"{where}: 运单号重复。")
+            by_id[item.id] = item
+    except csv.Error as exc:
+        raise ValueError(f"{path}: CSV 格式有误：{exc}") from exc
     return by_id

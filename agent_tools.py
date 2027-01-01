@@ -1,7 +1,7 @@
 """LangChain tools and the verified state of one online request."""
 from copy import deepcopy
 from dataclasses import InitVar, asdict, dataclass, field, replace
-from datetime import date, timedelta
+from datetime import date
 import csv
 from itertools import groupby
 import json
@@ -15,14 +15,14 @@ from pydantic import BaseModel, ConfigDict, Field, StringConstraints, model_vali
 
 from agent import (INHERIT_FIELDS, CampaignIssue, Intent, IntentError, PlanPreview, Report, Reply, campaign_event,
                    campaign_failure, campaign_metrics, campaign_skus, campaign_window,
-                   public_data_error, window_sales_report)
+                   window_sales_report)
 from campaign import PRODUCTS
 from data import DEFAULT_DATA, BusinessData, SourceCapabilityError
 from query_scope import NEEDS_BASELINE
 from rag_tool.knowledge import (Collection, MAX_SEARCH_QUERIES, MAX_SEARCH_QUERY_LENGTH, MAX_SECTION_READ,
                                 SupportKnowledge)
 import tool_results as receipts
-from waybills import Waybill, read_waybills, waybill_list_revision, waybill_revision
+from waybills import WAYBILL_SOURCE, Waybill, read_waybills, waybill_list_revision, waybill_revision
 from wiki_tool.navigation import MAX_PAGES, lookup_page, validate_directory
 from wiki_tool.wire_schema import WikiIndexArgs, WikiLookupArgs
 
@@ -95,25 +95,46 @@ class MonthlyArgs(Args):
     inherit: list[Literal[*INHERIT_FIELDS]] | None = Field(None, description="只列出明确沿用且本轮未重新指定的字段。")
 
 
+class WindowSpan(Args):
+    label: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)] = Field(description="依据业务规则得到的周期标签。")
+    start: str = Field(description="包含的第一天（YYYY-MM-DD）。")
+    end: str = Field(description="包含的最后一天（YYYY-MM-DD）。")
+
+    @model_validator(mode="after")
+    def dates(self):
+        if _iso_day(self.start) is None or _iso_day(self.end) is None or self.start > self.end:
+            raise ValueError("窗口必须使用有效的 YYYY-MM-DD，且开始日不得晚于结束日。")
+        return self
+
+    def span(self) -> list[str]:
+        return [self.label, self.start, self.end]
+
+
 class WindowArgs(Args):
-    kind: Literal["campaign", "fiscal_week"] = Field(description="活动日历或财务日历。本工具只绑定时间，不传地区、商品、渠道或指标。")
+    kind: Literal["campaign", "fiscal_week", "fiscal_quarter"] = Field(description="活动、财务周或财务季。本工具只绑定时间，不传地区、商品、渠道或指标。")
     event: str | None = Field(None, description="campaign 专用：用户说的活动名，例如秋奶。")
     year: Annotated[int, Field(ge=1, le=9999)] | None = Field(None, description="campaign 必填：由模型结合原问与本轮日期确认的本期年份。")
-    period: str | None = Field(None, description="fiscal_week：已登记周编号，或用 previous_completed 表示上一个已结束财务周；明确只补充已有查询的基期时省略。")
+    current: WindowSpan | None = Field(None, description="财务周期：按已读销售规则和本轮日期给出本期标签及完整起止日期；只补充已确认的基期时省略。活动不填。")
     comparison: Literal["previous_period", "previous_year", "explicit"] | None = Field(
         None, description="相对本期的比较关系：前一个同类周期、去年可比周期或指定基期。可由意图推断；无比较则省略。")
-    baseline: str | None = Field(None, description="仅 explicit 使用：财务周编号，或活动场次的四位年份。")
+    baseline: str | WindowSpan | None = Field(None, description="财务周期有比较时提交按规则得出的基期窗口；活动仅 explicit 时填四位年份。")
     comparison_inferred: bool = Field(False, description="比较关系来自合理默认而非用户明确指定时为 true。")
-    require_comparison: bool = Field(False, description="此次需要基期而比较关系仍未确定时，返回待澄清。")
+    require_comparison: bool = Field(False, description="需要比较但尚无可用基期时，省略 comparison、baseline 并设为 true，返回待澄清。")
 
     @model_validator(mode="after")
     def time_kind(self):
-        if self.kind == "campaign" and (not self.event or self.year is None or self.period is not None):
-            raise ValueError("活动窗口需要 event 和 year，不能同时指定财务周。")
-        if self.kind == "fiscal_week" and (self.event is not None or self.year is not None):
-            raise ValueError("财务周不能同时指定活动或活动年份。")
-        if (self.comparison == "explicit") != (self.baseline is not None):
-            raise ValueError("仅指定基期时填写 baseline，且必须填写周编号或场次年份。")
+        if self.kind == "campaign":
+            if not self.event or self.year is None or self.current is not None:
+                raise ValueError("活动窗口需要 event 和 year，不能提交本期日期。")
+            if ((self.comparison == "explicit") != isinstance(self.baseline, str)
+                    or isinstance(self.baseline, WindowSpan)):
+                raise ValueError("活动仅在指定基期时填写四位年份 baseline。")
+        else:
+            if self.event is not None or self.year is not None:
+                raise ValueError("财务周期不能同时指定活动或活动年份。")
+            if ((self.comparison is not None) != isinstance(self.baseline, WindowSpan)
+                    or isinstance(self.baseline, str)):
+                raise ValueError("财务周期比较须同时提交比较关系及基期标签和日期；无可用基期时不要填入替代周期。")
         if self.comparison is None and self.comparison_inferred:
             raise ValueError("只有提供比较关系才能标记为推断。")
         return self
@@ -124,7 +145,7 @@ class ProductsArgs(Args):
 
 
 class DailyArgs(Args):
-    day: str | None = Field(None, description="仅当原问查唯一单日，用模型理解原问后归一化的 YYYY-MM-DD；活动和财务周用 window_id。")
+    day: str | None = Field(None, description="仅当原问查唯一单日，用模型理解原问后归一化的 YYYY-MM-DD；活动和财务周期用 window_id。")
     window_id: str | None = Field(None, description="本次时间工具已回传的句柄，不是周编号或活动名。")
     scope_id: str | None = Field(None, description="可选的适售商品范围句柄，仅用于用户明确要求按适售目录筛选的活动外卖查询；活动窗口和外卖成交渠道本身不要求此字段。")
     product: str | None = Field(None, description="原话中的商品、品类、SKU 或别名；未指定为全部商品。")
@@ -242,7 +263,7 @@ class CaseReportContent(Args):
 class FinishArgs(Args):
     evidence_ids: Labels = Field(description="按顺序提交已回传的证据 ID，必须含最新证据。")
     narrative: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=1500)] | CaseReportContent = Field(
-        description="根据所引证据撰写完整用户正文，写明实际回答原问的结论与口径。已取得个案核查结果时用结构化正文，其他答复可用文本。销售和个案只自动附来源，不附原始回执。若等待选择，列出已有的本人单号并请用户选择；若仅核实事实，写明事实及未能核实的事项。不逐条复读或越过证据。")
+        description="根据所引证据撰写完整用户正文，写明实际回答原问的结论与口径。已取得个案核查结果时用结构化正文，其他答复可用文本。销售、资料问答和个案只自动附来源，不附原始回执。若等待选择，列出已有的本人单号并请用户选择；若仅核实事实，写明事实及未能核实的事项。不逐条复读或越过证据。")
 
 
 @dataclass(frozen=True)
@@ -253,6 +274,7 @@ class ReportDraft:
     continued_from: str | None = None
     previous_query: dict | None = None
     knowledge_targets: tuple[dict[str, str], ...] = ()
+    continued_on: str | None = None
 
 
 class ScopeConflict(Args):
@@ -319,6 +341,8 @@ RESULT_VALIDATORS = {
                                            knowledge_targets={**receipts.array(receipts.KNOWLEDGE_TARGET), "uniqueItems": True},
                                            unavailable_evidence=receipts.array(receipts.KNOWLEDGE_GAP_EVIDENCE),
                                            continued_from=receipts.nullable(receipts.NONEMPTY),
+                                           pending_prerequisite=receipts.nullable(receipts.obj(
+                                               tool={"enum": [BUSINESS_RULE, PLAN]}, detail=receipts.NONEMPTY)),
                                            plan_capabilities=receipts.array(receipts.obj(name=receipts.RULE_ID,
                                                                                        purpose=receipts.NONEMPTY)))),
     BUSINESS_RULE: receipts.validator(receipts.BUSINESS_RULE),
@@ -378,6 +402,7 @@ class ToolState:
     pending_case: dict[str, str] | None = None
     case_policy_ids: tuple[str, ...] = ()
     continued_from: str | None = None
+    continued_on: str | None = None
     # Decode older histories without restoring legacy scope or obsolete receipts.
     policy_dates: InitVar[tuple[str, ...] | None] = None
     knowledge_scope: InitVar[str | None] = None
@@ -417,11 +442,11 @@ class RequestTools:
         self.state = ToolState()
         self.tools = {tool.name: tool for tool in (
             StructuredTool.from_function(self.submit_plan, args_schema=PlanArgs,
-                                         description="展示并记录模型为当前问题拟定的工作计划，不执行工具、不等待用户确认。若拟做的动作改变，可更新计划。"),
+                                         description="展示并记录模型拟定的工作计划，不执行工具、不等待用户确认。若回执显示缺少计划，可用已列出的可规划工具拟定计划；若拟做的动作改变，可更新计划。"),
             StructuredTool.from_function(self.query_sales_data, args_schema=MonthlyArgs,
                                          description="返回自然月销售汇总或已登记术语的定义。"),
             StructuredTool.from_function(self.resolve_sales_window, args_schema=WindowArgs,
-                                         description="按业务日历解析本期和可选基期，返回日期、来源及窗口句柄，不读取销售。"),
+                                         description="活动按已登记日历查日期；财务周期由模型按已读业务规则提交日期。校验并绑定本期及可选基期，返回来源及窗口句柄，不读取销售。"),
             StructuredTool.from_function(self.get_delivery_products, args_schema=ProductsArgs,
                                          description="查询外卖适售目录，不是外卖成交。仅当原问要求按适售商品范围筛选时，才把此工具返回的句柄用于查实绩。"),
             StructuredTool.from_function(self.query_daily_sales, args_schema=DailyArgs,
@@ -429,15 +454,15 @@ class RequestTools:
             StructuredTool.from_function(self.finish_report, args_schema=FinishArgs,
                                          description="用正文与证据 ID 提交报告；系统附上事实和来源并核验正文。"),
             StructuredTool.from_function(self.route_request, args_schema=RouteArgs,
-                                         description="根据完整问题声明本轮意图；不搜资料也不查数据。"),
+                                         description="声明本轮意图；不搜资料也不查数据。回执区分缺少的执行前置条件和可规划工具。已确认的意图不重复声明；仅当资料范围需要纠正时用 revise_knowledge。"),
             StructuredTool.from_function(self.get_business_rule, args_schema=BusinessRuleArgs,
-                                         description="只读加载本轮已匹配的业务口径原文。"),
+                                         description="加载本轮匹配的业务口径原文。对已登记的意图，取得口径是提交计划和开放查证工具的前置条件。"),
             StructuredTool.from_function(self.list_my_waybills, args_schema=MyWaybillsArgs,
                                          description="按宿主绑定的客户身份列出名下运单；不需要单号，须先提交计划。"),
             StructuredTool.from_function(self.lookup_waybill, args_schema=WaybillArgs,
                                          description="按本轮明确单号查询本人名下的运单事实，例如物流扫描、收件确认和核查所需的凭证状态；不判断政策资格。"),
             StructuredTool.from_function(self.search_support_docs, args_schema=SupportSearchArgs,
-                                         description="检索客服帮助文档，返回一个小节的有序初始窗口；不用于获取政策条款。"),
+                                         description="检索客服帮助文档，返回一个小节的有序初始窗口；不用于获取政策条款。已声明帮助范围、加载查询口径并提交计划后可用。"),
             StructuredTool.from_function(self.read_section_chunks, args_schema=SectionReadArgs,
                                          description="当前资料不足时，按回执索引读取同一小节的相邻块。够用就结束，不读无关尾段、不跨节。"),
             StructuredTool.from_function(self.list_wiki_index, args_schema=WikiIndexArgs,
@@ -495,6 +520,18 @@ class RequestTools:
         else:
             allowed.add(FINISH)
         return allowed
+
+    def pending_prerequisite(self, ledger: ToolState) -> dict[str, str] | None:
+        if self.support is None:
+            return None
+        intent = ledger.request_intent
+        if intent in self.rule_scopes and ledger.loaded_business_rule is None:
+            return {"tool": BUSINESS_RULE,
+                    "detail": f"本轮意图已确认为 {intent}，但业务口径尚未加载。{BUSINESS_RULE} 已开放，rule_id 为 {intent}。"}
+        if ((intent in self.rule_scopes and not ledger.planned_tools)
+                or (self.is_case_request(ledger) and not self.has_current_case_plan(ledger))):
+            return {"tool": PLAN, "detail": f"本轮缺少有效的执行计划。可用 {PLAN} 按原问和已知条件提交计划。"}
+        return None
 
     @staticmethod
     def _case_fact_observed(ledger: ToolState) -> bool:
@@ -605,6 +642,8 @@ class RequestTools:
             raise ValueError("本批未执行：只有活动窗口和外卖商品可以同批；有依赖的工具须等待前置结果。")
         if self.support is not None:
             if actions - self.available(self.state):
+                if prerequisite := self.pending_prerequisite(self.state):
+                    raise ValueError(prerequisite["detail"])
                 if self.is_case_request(self.state):
                     raise ValueError("工具不适用于当前个案阶段。请核对已提交的计划和工具所需的前置证据。")
                 raise ValueError("工具不适用于当前意图或阶段：先匹配规则，再加载规则和提交计划。")
@@ -617,9 +656,9 @@ class RequestTools:
             if number.upper() != self.state.requested_waybill:
                 raise ValueError("只允许查询本轮用户明确提供的运单号。")
         window = WindowArgs.model_validate(calls[WINDOW]) if WINDOW in actions else None
-        if (window is not None and window.kind == "fiscal_week" and (window.require_comparison or window.comparison)
+        if (window is not None and window.kind != "campaign" and (window.require_comparison or window.comparison)
                 and WINDOW not in self.state.planned_tools):
-            raise ValueError("财务周对比须先单独提交并展示计划；基期未确认也先展示计划，再核验时间条件。")
+            raise ValueError("财务周期对比须先单独提交并展示计划；基期未确认也先展示计划，再核验时间条件。")
         if PRODUCTS in actions:
             if not actions <= self.state.planned_tools:
                 raise ValueError("请先单独提交并展示覆盖适售目录的计划。")
@@ -814,7 +853,9 @@ class RequestTools:
         if state.request_intent is None and revise_knowledge:
             raise ValueError("请先声明本轮意图，再纠正已声明的资料范围。")
         if state.request_intent is not None and not (state.request_intent == intent == "support_info" and revise_knowledge):
-            raise ValueError("本轮意图已经确认；只允许显式纠正同一资料查询的范围。")
+            prerequisite = self.pending_prerequisite(state)
+            detail = f" {prerequisite['detail']}" if prerequisite else ""
+            raise ValueError("本轮意图已经确认；仅当同一资料查询的范围需要纠正时才用 revise_knowledge。" + detail)
         pending = state.pending_case
         if continue_case and (not pending or intent != SUPPORT_CASE or waybill_number is None):
             raise ValueError("承接待核查事项须选择 support_case，并提供本轮明确给出的唯一运单号。")
@@ -850,7 +891,8 @@ class RequestTools:
                         for name in sorted(self._plan_capabilities())]
         return {"status": "intent_selected", "intent": intent, "waybill_number": state.requested_waybill,
                 "knowledge_targets": list(self._knowledge_targets_wire(state)), "unavailable_evidence": gaps,
-                "continued_from": state.continued_from, "plan_capabilities": capabilities}
+                "continued_from": state.continued_from, "pending_prerequisite": self.pending_prerequisite(state),
+                "plan_capabilities": capabilities}
 
     def rule_catalog(self) -> list[dict]:
         catalog = [{"id": key, "scope": scope} for key, scope in self.rule_scopes.items()]
@@ -979,7 +1021,7 @@ class RequestTools:
         facts = tuple(f"{item.id}｜{item.status}｜最近扫描：{item.scanned_at}｜保价标记：{labels[item.declared_value]}"
                       + (f"｜收件人确认收货：{confirmation[item.recipient_confirmed]}" if item.stage == "delivered" else "") + "。"
                       for item in items)
-        sources = "、".join(f"data/support/waybills.json#{item.id}" for item in items)
+        sources = "、".join(f"{WAYBILL_SOURCE}#{item.id}" for item in items)
         case_facts = None
         if single and self.is_case_request(self.state):
             item = items[0]
@@ -1012,7 +1054,7 @@ class RequestTools:
                 result = self._waybill_facts(sorted(items, key=lambda item: item.scanned_at, reverse=True))
             else:
                 result = self._support_report(Report("insufficient_data", (), ("当前客户名下没有运单。",),
-                    "来源：data/support/waybills.json。", waybill_list_revision=waybill_list_revision(items, self.customer)))
+                    f"来源：{WAYBILL_SOURCE}。", waybill_list_revision=waybill_list_revision(items, self.customer)))
         self.state.support_list_evidence = result["evidence_id"]
         return result
 
@@ -1035,7 +1077,7 @@ class RequestTools:
             item = read_waybills(self.support.root).get(number.upper())
             if item is None or item.owner != self.customer:
                 result = self._support_report(Report("insufficient_data", (), ("没有找到当前客户可查看的该运单。",),
-                                                   "来源：data/support/waybills.json。", waybill_number=number.upper()))
+                                                   f"来源：{WAYBILL_SOURCE}。", waybill_number=number.upper()))
             else:
                 result = self._waybill_facts([item], single=True)
         if case:
@@ -1267,11 +1309,11 @@ class RequestTools:
 
     def resolve_sales_window(self, **params) -> dict:
         args = WindowArgs.model_validate(params)
-        if args.kind == "fiscal_week":
-            return self._fiscal_time(args)
+        if args.kind != "campaign":
+            return self._bind_rule_window(args)
         event, year, base_year = self._campaign_reference(args)
         self.state.fiscal_pending = None
-        self.state.continued_from = None
+        self.state.continued_from = self.state.continued_on = None
         if args.require_comparison and args.comparison is None:
             self._discard_daily()
             self.state.window = None
@@ -1300,62 +1342,38 @@ class RequestTools:
         return self._save_window({"kind": args.kind, "current": [event, str(first), str(last)], "baseline": base,
                                   "baseline_note": note, "sources": ["data/business_terms.csv", "data/campaign_windows.csv"]}, args)
 
-    def _fiscal_time(self, args: WindowArgs) -> dict:
+    def _bind_rule_window(self, args: WindowArgs) -> dict:
         state = self.state
+        rule = self._loaded_rule() if self.support is not None else self.read_rule_receipt("sales")
+        source = rule["source"]
         pending = state.fiscal_pending or {}
-        period, comparison = args.period, args.comparison
-        inherit = period is None and comparison is not None and bool(pending.get("week"))
-        request_question = pending["question"] if inherit else self.question
-        period = pending["week"] if inherit else period
-        state.continued_from = request_question if inherit else None
+        inherit = (args.current is None and args.comparison is not None and pending.get("kind") == args.kind
+                   and pending.get("source") == source)
+        current = pending["current"] if inherit else args.current.span() if args.current else None
+        state.continued_from = pending["question"] if inherit else None
+        state.continued_on = pending["date"] if inherit else None
         state.fiscal_pending = None
-        source = "财务日历：data/fiscal_weeks.csv。"
 
-        def stop(status: str, note: str, facts: tuple[str, ...] = ()) -> dict:
+        def stop(status: str, note: str) -> dict:
             self._discard_daily()
             state.window = None
-            return self._record(Report(status, facts, (note,), source))
+            facts = (f"提交的本期：{current[0]}（{current[1]} 至 {current[2]}）",) if current else ()
+            return self._record(Report(status, facts, (note,), f"时间口径：{source}。"))
 
-        if not period:
-            return stop("needs_input", "请明确本期财务周，例如上个财务周或已登记周编号。")
-        try:
-            weeks = self.data.fiscal_weeks()
-        except ValueError as exc:
-            return stop("insufficient_data", f"财务日历无法核验：{public_data_error(self.data, exc)}")
-
-        def preceding(anchor: date) -> str | None:
-            return next((week for week, (_, end) in weeks.items() if end + timedelta(days=1) == anchor), None)
-
-        def registered(ref: str) -> str | None:
-            return next((week for week in weeks if week.casefold() == ref.casefold()), None)
-
-        if period == "previous_completed":
-            anchor = next((start for start, end in weeks.values() if start <= self.today <= end), None)
-            current = preceding(anchor) if anchor is not None else None
-        else:
-            current = registered(period)
-        if current is None or weeks[current][1] >= self.today:
-            return stop("insufficient_data", "日历中没有匹配的已结束财务周，不使用自然周代替。")
-        start, end = weeks[current]
-        fact = (f"{current}（{start} 至 {end}）",)
-        baseline = None
-        def ask_baseline(note: str) -> dict:
-            result = stop("needs_input", note, fact)
-            state.fiscal_pending = {"week": current, "question": request_question, "evidence_id": result["evidence_id"]}
+        if current is None:
+            return stop("needs_input", "请按业务规则提交本期的标签和起止日期。")
+        if current[2] >= self.today.isoformat():
+            return stop("insufficient_data", "提交的本期尚未结束，未读取完整周期实绩。")
+        baseline = args.baseline.span() if isinstance(args.baseline, WindowSpan) else None
+        if (baseline is None and args.require_comparison) or (baseline is not None and baseline[2] >= current[1]):
+            note = ("比较基期必须完整早于本期。" if baseline else "尚未提供可用的比较窗口，未读取销售实绩。")
+            result = stop("needs_input", note)
+            state.fiscal_pending = {"kind": args.kind, "current": current, "question": state.continued_from or self.question,
+                                    "date": state.continued_on or self.today.isoformat(), "source": source,
+                                    "evidence_id": result["evidence_id"]}
             return result
-
-        if comparison is None and args.require_comparison:
-            return ask_baseline("请确认基期：前一财务周，还是已登记的周编号？未读取销售实绩。")
-        if comparison == "previous_year":
-            return ask_baseline("财务日历未登记同比的可比周映射，请指定基期周编号。")
-        if comparison is not None:
-            base = preceding(start) if comparison == "previous_period" else registered(args.baseline)
-            if base is None or weeks[base][1] >= start:
-                return ask_baseline("没有可用的比较周，请指定早于本期且已登记的财务周。")
-            base_start, base_end = weeks[base]
-            baseline = [base, str(base_start), str(base_end)]
-        return self._save_window({"kind": args.kind, "current": [current, str(start), str(end)], "baseline": baseline,
-                                  "baseline_note": None, "sources": ["data/fiscal_weeks.csv"]}, args)
+        return self._save_window({"kind": args.kind, "current": current, "baseline": baseline,
+                                  "baseline_note": None, "sources": [source]}, args)
 
     def _get_window(self, window_id: str) -> dict:
         window = self.state.window
@@ -1502,7 +1520,7 @@ class RequestTools:
         status = self._report_status(reports, narrative)
         body = narrative if isinstance(narrative, str) else narrative.render()
         case = self.is_case_request(self.state)
-        if case or self.state.request_intent in (None, "sales"):
+        if case or self.state.request_intent in (None, "sales", "support_info"):
             lines = [r.source for r in reports.values() if r.case_check is None and r.source]
             if lines:
                 body += "\n\n核验来源：\n" + "\n".join(dict.fromkeys(lines))
@@ -1510,4 +1528,4 @@ class RequestTools:
             body += "\n\n核验数据与来源：\n" + "\n\n".join(report.render() for report in reports.values())
         rule = None if case else self._loaded_rule() if self.support is not None else self.read_rule_receipt("sales")
         return ReportDraft(Reply(status, body), reports, rule, self.state.continued_from,
-                           knowledge_targets=self._knowledge_targets_wire(self.state))
+                           knowledge_targets=self._knowledge_targets_wire(self.state), continued_on=self.state.continued_on)

@@ -703,7 +703,7 @@ class SupportKnowledge:
 
 
 def evaluate(kb: SupportKnowledge) -> dict:
-    cases = json.loads((ROOT / "golden.json").read_text(encoding="utf-8"))
+    cases = json.loads((PROJECT_ROOT / "tests" / "support_golden.json").read_text(encoding="utf-8"))
     recall, before, after, rejected = [], [], [], []
     for case in cases:
         result = kb.search(case["collection"], case["query"], date.fromisoformat(case["date"]))

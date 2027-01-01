@@ -1,7 +1,0 @@
-[
-  {"id": "WB-1001", "owner": "customer-alice", "status": "运输中：中转站扫描", "scanned_at": "2026-12-26T10:20:00+08:00", "stage": "in_transit", "incident": "loss", "incident_on": "2026-12-28", "declared_value": true},
-  {"id": "WB-1002", "owner": "customer-bob", "status": "已签收：仅有投递扫描，未核实领取人", "scanned_at": "2026-12-26T14:10:00+08:00", "stage": "delivered", "declared_value": false, "delivered_on": "2026-12-26", "incident": "damage", "incident_on": "2026-12-26"},
-  {"id": "WB-1003", "owner": "customer-alice", "status": "异常待核查：包装破损", "scanned_at": "2026-12-27T09:00:00+08:00", "stage": "in_transit", "incident": "damage", "incident_on": "2026-12-27", "declared_value": true, "value_cents": 12800, "value_proof": "WB-PROOF-V103", "damage_proof": "WB-PROOF-D103", "sender_approval": "WB-APPROVAL-A103"},
-  {"id": "WB-1004", "owner": "customer-bob", "status": "待发出：运单已创建", "scanned_at": "2026-12-28T08:00:00+08:00", "stage": "pending_dispatch", "declared_value": false, "sender_approval": "WB-APPROVAL-A104"},
-  {"id": "WB-1005", "owner": "customer-alice", "status": "物流显示已签收；客户反馈未收到货，签收凭证待核验", "scanned_at": "2026-12-29T09:30:00+08:00", "stage": "delivered", "delivered_on": "2026-12-29", "recipient_confirmed": false, "delivery_proof": null}
-]

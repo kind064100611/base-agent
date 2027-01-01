@@ -146,7 +146,7 @@ class WikiAgentTests(unittest.TestCase):
         self.assertNotIn("符合或不适用：", result.text)
         self.assertNotIn("待补充：", result.text)
         self.assertEqual(result.text.count("policy.md#signed"), 1)
-        self.assertEqual(result.text.count("waybills.json#WB-1005"), 1)
+        self.assertEqual(result.text.count("waybills.csv#WB-1005"), 1)
         self.assertNotIn(assessments[2]["reason"], result.text)
         self.assertNotIn("已赔付", result.text)
         self.assertNotIn("已认定遗失", result.text)

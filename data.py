@@ -21,7 +21,8 @@ SOURCE_READERS = {
 }
 SOURCE_SUPPORT = {
     "monthly_sql": ("month", "month", "units|cents", "sku|region|store", "region", "month"),
-    "daily_csv": ("day", "day|campaign|fiscal_week", "units|cents", "sku|region|channel", "channel", "campaign|fiscal_week"),
+    "daily_csv": ("day", "day|campaign|fiscal_week|fiscal_quarter", "units|cents", "sku|region|channel", "channel",
+                  "campaign|fiscal_week|fiscal_quarter"),
 }
 SOURCE_FIELDS = ("periods", "measures", "filters", "groups", "comparisons")
 
@@ -291,19 +292,6 @@ class BusinessData:
             if candidate < year and (previous is None or candidate > previous):
                 previous = candidate
         return previous
-
-    def fiscal_weeks(self) -> dict[str, tuple[date, date]]:
-        path = self.root / "fiscal_weeks.csv"
-        weeks = {}
-        for where, (week, start, end) in catalog_rows(path, ["week", "start_date", "end_date"]):
-            first, last = date.fromisoformat(start), date.fromisoformat(end)
-            if (first.isoformat(), last.isoformat()) != (start, end) or (last - first).days != 6:
-                raise ValueError(f"{where}: 财务周必须包含七个连续自然日。")
-            weeks[week] = (first, last)
-        spans = sorted(weeks.values())
-        if any(left[1] >= right[0] for left, right in zip(spans, spans[1:])):
-            raise ValueError(f"{path}: 财务周不能重叠。")
-        return weeks
 
     def delivery_products(self) -> tuple[str, ...]:
         path = self.root / "delivery_products.csv"

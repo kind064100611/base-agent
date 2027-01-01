@@ -33,7 +33,7 @@ COMPARISON = obj(relation={"enum": ["previous_period", "previous_year", "explici
 METRIC = obj(name=NONEMPTY, integer={"type": "integer"}, storage_unit=NONEMPTY, display_unit=NONEMPTY)
 CHANNEL_EVIDENCE = obj(current=array(METRIC, 1), baseline=array(METRIC, 1), difference=array(METRIC, 1),
                        contribution_pp={"type": "object", "additionalProperties": nullable(TEXT)})
-SALES = obj(grain={"enum": ["day", "month", "fiscal_week"]}, period=NONEMPTY, skus=array(NONEMPTY, 1),
+SALES = obj(grain={"enum": ["day", "month", "fiscal_week", "fiscal_quarter"]}, period=NONEMPTY, skus=array(NONEMPTY, 1),
             channel={"enum": ["all", "store", "delivery"]}, current=array(METRIC, 1),
             comparison_period=nullable(TEXT), baseline=array(METRIC), store=nullable(TEXT), region=nullable(TEXT),
             by_channel=nullable(obj(store=CHANNEL_EVIDENCE, delivery=CHANNEL_EVIDENCE)), comparison=nullable(COMPARISON))
@@ -107,7 +107,7 @@ SALES_RESULT = {"allOf": [EVIDENCE, {
     "then": {"properties": {"report": {"properties": {"sales": SALES}}}},
 }]}
 WINDOW = obj(status={"const": "ok"}, window_id={"type": "string", "pattern": "^window_[0-9a-f]{32}$"},
-             kind={"enum": ["campaign", "fiscal_week"]}, current=SPAN, baseline=nullable(SPAN),
+             kind={"enum": ["campaign", "fiscal_week", "fiscal_quarter"]}, current=SPAN, baseline=nullable(SPAN),
              baseline_note=nullable(TEXT), sources=array(NONEMPTY, 1), comparison=nullable(COMPARISON))
 PRODUCTS = obj(status={"const": "ok"}, scope_id={"type": "string", "pattern": "^scope_[0-9a-f]{32}$"},
                skus={**array(NONEMPTY, 1), "uniqueItems": True}, source=NONEMPTY)

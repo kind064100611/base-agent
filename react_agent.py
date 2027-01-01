@@ -422,8 +422,8 @@ def run_react(
                     else:
                         reply = Reply("complete" if intent == "general" else "needs_input", text)
                     return review_direct_reply(state, reply, intent)
-                elif not ledger.planned_tools:
-                    instruction = "请根据当前可用工具补齐业务依据；不要把尚未核实的内容作为结果。"
+                elif prerequisite := tools.pending_prerequisite(ledger):
+                    instruction = prerequisite["detail"] + " 路由回执不是查证结果；不要把未核实的内容作为答复。"
             else:
                 if not text and not (ledger.planned_tools and ledger.latest is None):
                     if state.get("direct_repair") is not None and ledger.latest is None:

@@ -1,6 +1,7 @@
-from contextlib import redirect_stdout
+from contextlib import contextmanager, redirect_stdout
+import csv
 from dataclasses import replace
-from datetime import date
+from datetime import date, timedelta
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from io import StringIO
 import json
@@ -31,6 +32,7 @@ from react_agent import MeteredReview
 from session import SessionStore
 from tokenizers import Tokenizer, models, pre_tokenizers
 from tool_results import ToolResultError
+from waybills import WAYBILLS_FILENAME
 from wiki_tool import PolicyWiki
 from wiki_tool.compiler import compile_release
 
@@ -69,6 +71,19 @@ def latest_receipt(messages):
     return json.loads(messages[-1]["content"][0]["content"])
 
 
+@contextmanager
+def edit_waybill_fixture(root):
+    path = root / WAYBILLS_FILENAME
+    with path.open(encoding="utf-8", newline="") as source:
+        reader = csv.DictReader(source)
+        rows = list(reader)
+    yield rows
+    with path.open("w", encoding="utf-8", newline="") as target:
+        writer = csv.DictWriter(target, fieldnames=reader.fieldnames)
+        writer.writeheader()
+        writer.writerows(rows)
+
+
 class FixtureGateway(Gateway):
     """Use a fixed reviewer in tests of other agent-loop branches."""
 
@@ -96,6 +111,15 @@ def add_campaign_baseline(data):
                                 if region == "华东" else (0, 0))
                 rows.extend([f"{sku},{product.name},{region},false,0,0", f"{sku},{product.name},{region},true,{units},{cents}"])
     (data.root / "daily_sales" / "2025-08-07.csv").write_text("\n".join(rows) + "\n", encoding="utf-8")
+
+
+def copy_iso_week_sales(root):
+    copytree(DEFAULT_DATA, root)
+    sales = root / "daily_sales"
+    # Keep the synthetic two-week totals but align the copies to Monday–Sunday.
+    for offset in range(14):
+        day = date(2026, 12, 10) + timedelta(days=offset)
+        (sales / f"{day}.csv").rename(sales / f"{day - timedelta(days=3)}.csv")
 
 
 def text_message(text):
@@ -173,8 +197,8 @@ class BusinessCLITest(unittest.TestCase):
 
         def interpret(question, _):
             self.assertTrue(output.getvalue().endswith("正在处理，可按 Ctrl+C 中断。\n"))
-            if question == "今年秋奶卖得怎么样？":
-                return Intent("actuals", product="秋奶")
+            if question == "2026 年秋奶卖得怎么样？":
+                return Intent("actuals", event="秋奶", event_year="2026")
             self.assertEqual(question, "净销量是什么意思？")
             return Intent("definition", term="净销量")
 
@@ -182,7 +206,7 @@ class BusinessCLITest(unittest.TestCase):
         with (patch("sys.argv", ["main.py", "--model", "test-model"]),
               patch("main.Gateway", return_value=model),
               patch("main.BusinessData", return_value=data),
-              patch("builtins.input", side_effect=["今年秋奶卖得怎么样？", "净销量是什么意思？", "/quit"]),
+              patch("builtins.input", side_effect=["2026 年秋奶卖得怎么样？", "净销量是什么意思？", "/quit"]),
               redirect_stdout(output)):
             main()
 
@@ -693,11 +717,17 @@ class CampaignDeliveryTests(unittest.TestCase):
 class FiscalWeekTests(unittest.TestCase):
     TODAY = date(2026, 12, 26)
     QUESTION = "华东上个财务周比前一财务周为什么下滑，外卖贡献多少？"
-    ARGS = {"kind": "fiscal_week", "period": "previous_completed", "comparison": "previous_period", "require_comparison": True}
+    CURRENT = {"label": "2026-W51", "start": "2026-12-14", "end": "2026-12-20"}
+    BASELINE = {"label": "2026-W50", "start": "2026-12-07", "end": "2026-12-13"}
+    CURRENT_ONLY = {"kind": "fiscal_week", "current": CURRENT}
+    ARGS = {**CURRENT_ONLY, "comparison": "previous_period", "baseline": BASELINE}
     SALES_ARGS = {"region": "华东", "breakdown": True}
+    SOURCE = "data/business_rules.json#sales（v4）"
 
     def setUp(self):
-        self.data = BusinessData()
+        root = Path(self.enterContext(TemporaryDirectory())) / "data"
+        copy_iso_week_sales(root)
+        self.data = BusinessData(root)
         self.addCleanup(self.data.db.close)
         self.client = Mock()
         self.gateway = Gateway("test-model", self.client, today=lambda: self.TODAY, clock=lambda: 0)
@@ -724,7 +754,7 @@ class FiscalWeekTests(unittest.TestCase):
             if observed["status"] == "ok":
                 return tool_message((SALES, {"window_id": observed["window_id"], **(sales_args or self.SALES_ARGS)}))
             if observed["status"] == "needs_input":
-                return finish(observed["evidence_id"], narrative="本期为 FY2026-W51。请确认基期：前一财务周，还是已登记的周编号？")
+                return finish(observed["evidence_id"], narrative="本期为 2026-W51。请确认基期：前一财务周、去年同期，还是指定周编号？")
             sales = observed["report"]["sales"]
             contribution = sales["by_channel"]["delivery"]["contribution_pp"]["净销售额"]
             narrative = (f"{sales['region']}全渠道本期 {sales['period']}，基期 {sales['comparison_period']}，"
@@ -754,7 +784,7 @@ class FiscalWeekTests(unittest.TestCase):
             trace = session_command(self.agent, self.gateway, "/trace")
         self.assertEqual(trace.status, "complete", trace.text)
         for text in ("[执行轨迹]", "模型轮 1", "模型轮 4", "审核 1", "Token", "证据 e1", "下一步：结束",
-                     "请求 resolve_sales_window", "回执 resolve_sales_window", "FY2026-W50", "FY2026-W51",
+                     "请求 resolve_sales_window", "回执 resolve_sales_window", "2026-W50", "2026-W51",
                      "请求 query_daily_sales", "回执 query_daily_sales", "-12.00 个百分点",
                      '"source_selection": {"id": "daily_sales"', '"groups": ["channel"]',
                      "report_reviewed", "本轮状态：[partial]"):
@@ -787,9 +817,9 @@ class FiscalWeekTests(unittest.TestCase):
         self.assertEqual(reads.call_count, 2)
         self.assertEqual({call.kwargs["region"] for call in reads.call_args_list}, {"华东"})
         self.assertIn("外卖对净销售额变化贡献 -12.00 个百分点；无法确认经营原因", report.text)
-        self.assertIn("data/fiscal_weeks.csv", report.text)
-        self.assertIn("data/daily_sales/2026-12-10.csv", report.text)
-        self.assertIn("data/daily_sales/2026-12-23.csv", report.text)
+        self.assertIn(self.SOURCE, report.text)
+        self.assertIn("data/daily_sales/2026-12-07.csv", report.text)
+        self.assertIn("data/daily_sales/2026-12-20.csv", report.text)
         audit = json.loads(self.send.call_args.kwargs["messages"][0]["content"])
         receipt = audit["evidence"]["e1"]
         facts = "\n".join(receipt["facts"])
@@ -809,27 +839,36 @@ class FiscalWeekTests(unittest.TestCase):
         self.agent.on_model_plan = Mock()
         original = "华东上个财务周的销售额为什么下滑，外卖贡献多少？"
         with patch.object(self.data, "daily_by_channel", wraps=self.data.daily_by_channel) as reads:
-            self.model({"kind": "fiscal_week", "period": "previous_completed", "require_comparison": True})
+            self.model({**self.CURRENT_ONLY, "require_comparison": True})
             reply = self.agent.ask(original)
             self.assertEqual(reply.status, "needs_input", reply.text)
-            self.assertIn("FY2026-W51", reply.text)
+            self.assertIn("2026-W51", reply.text)
             self.assertIn("请确认基期", reply.text)
             self.agent.on_model_plan.assert_called_once()
             self.assertEqual(self.send.call_count, 4)
             clarification_audit = json.loads(self.send.call_args.kwargs["messages"][0]["content"])
             self.assertEqual(clarification_audit["report"]["status"], "needs_input")
-            self.assertIn("FY2026-W51", clarification_audit["evidence"]["e1"]["facts"][0])
+            self.assertIn("2026-W51", clarification_audit["evidence"]["e1"]["facts"][0])
             saved = store.get("fiscal-session").checkpoint["channel_values"]
             self.assertEqual(saved["reply"], reply)
+            self.assertEqual(saved["ledger"].value.fiscal_pending, {
+                "kind": "fiscal_week", "current": list(self.CURRENT.values()), "question": original,
+                "date": self.TODAY.isoformat(), "source": self.SOURCE, "evidence_id": "e1",
+            })
             reads.assert_not_called()
-            self.model({"kind": "fiscal_week", "comparison": "previous_period", "require_comparison": True},
+            self.gateway.today = lambda: date(2027, 1, 4)
+            self.model({"kind": "fiscal_week", "comparison": "previous_period", "baseline": self.BASELINE},
                        {**self.SALES_ARGS, "metrics": ["销售额"]})
             reply = self.agent.ask("跟前一财务周比。")
             self.assertEqual(reply.status, "partial", reply.text)
             self.assertIn("华东全渠道", reply.text)
             self.assertNotIn("净销量", reply.text)
-            self.assertEqual(reads.call_count, 2)
-            self.assertEqual(json.loads(self.send.call_args.kwargs["messages"][0]["content"])["continued_from"], original)
+            self.assertCountEqual([call.args[:2] for call in reads.call_args_list], [
+                (date(2026, 12, 14), date(2026, 12, 20)), (date(2026, 12, 7), date(2026, 12, 13)),
+            ])
+            audit = json.loads(self.send.call_args.kwargs["messages"][0]["content"])
+            self.assertEqual(audit["continued_from"], original)
+            self.assertEqual(audit["continued_on"], self.TODAY.isoformat())
         saved = store.get("fiscal-session").checkpoint["channel_values"]
         receipt = saved["ledger"].value.evidence["e1"]
         self.assertIn("华东｜全部商品｜全渠道", "\n".join(receipt.facts))
@@ -837,7 +876,7 @@ class FiscalWeekTests(unittest.TestCase):
 
     def test_fiscal_window_can_be_retried_after_model_displays_plan(self):
         prompt = "华东上个财务周为什么下滑，外卖贡献多少？"
-        window = {"kind": "fiscal_week", "period": "previous_completed", "require_comparison": True}
+        window = {**self.CURRENT_ONLY, "require_comparison": True}
         self.send.side_effect = [
             tool_message((WINDOW, window)),
             tool_message((PLAN, {"steps": [
@@ -845,19 +884,21 @@ class FiscalWeekTests(unittest.TestCase):
                 {"tools": [SALES], "action": "基期明确后再查销售与外卖贡献。"},
             ]})),
             tool_message((WINDOW, window)),
-            finish("e1", narrative="本期为 FY2026-W51。请确认基期：前一财务周，还是已登记的周编号？"),
+            finish("e1", narrative="本期为 2026-W51。请确认基期：前一财务周、去年同期，还是指定周编号？"),
             tool_message(("review_report", {"approved": True, "scope_matches": True, "answer_complete": True, "issue": ""})),
         ]
         self.agent.on_model_plan = Mock()
 
-        def check_calendar():
-            self.agent.on_model_plan.assert_called_once()
-            return BusinessData.fiscal_weeks(self.data)
+        bind = RequestTools._bind_rule_window
 
-        with (patch.object(self.data, "fiscal_weeks", side_effect=check_calendar) as calendar,
+        def check_binding(tools, args):
+            self.agent.on_model_plan.assert_called_once()
+            return bind(tools, args)
+
+        with (patch.object(RequestTools, "_bind_rule_window", autospec=True, side_effect=check_binding) as binder,
               patch.object(self.data, "daily_by_channel") as reads):
             reply = self.agent.ask(prompt)
-        calendar.assert_called_once()
+        binder.assert_called_once()
         reads.assert_not_called()
         self.assertEqual(reply.status, "needs_input", reply.text)
         self.assertIn("请确认基期", reply.text)
@@ -866,16 +907,16 @@ class FiscalWeekTests(unittest.TestCase):
         self.assertIn("计划", feedback["content"])
         self.assertEqual(self.send.call_count, 5)
         audit = json.loads(self.send.call_args.kwargs["messages"][0]["content"])
-        self.assertIn("FY2026-W51", audit["evidence"]["e1"]["facts"][0])
+        self.assertIn("2026-W51", audit["evidence"]["e1"]["facts"][0])
 
     def test_fiscal_comparison_cannot_skip_the_plan(self):
         prompt = "华东上个财务周为什么下滑，外卖贡献多少？"
-        window = {"kind": "fiscal_week", "period": "previous_completed", "require_comparison": True}
+        window = {**self.CURRENT_ONLY, "require_comparison": True}
         self.send.side_effect = [tool_message((WINDOW, window)), tool_message(("unknown", {}))]
-        with patch.object(self.data, "fiscal_weeks", wraps=self.data.fiscal_weeks) as calendar:
+        with patch.object(RequestTools, "_bind_rule_window", autospec=True) as binder:
             reply = self.agent.ask(prompt)
         self.assertEqual(reply.status, "error", reply.text)
-        calendar.assert_not_called()
+        binder.assert_not_called()
         feedback = self.send.call_args.kwargs["messages"][-1]["content"][0]
         self.assertTrue(feedback["is_error"])
         self.assertIn("先单独提交并展示计划", feedback["content"])
@@ -896,18 +937,19 @@ class FiscalWeekTests(unittest.TestCase):
         self.assertNotIn(first, json.dumps(correction, ensure_ascii=False))
         reads.assert_not_called()
 
-    def test_sales_approval_does_not_pause_the_calendar_or_read_before_denial(self):
+    def test_sales_approval_binds_the_window_without_reading_sales_before_denial(self):
         self.sessions(requires_approval=True)
         self.model(self.ARGS)
-        with (patch.object(self.data, "fiscal_weeks", wraps=self.data.fiscal_weeks) as calendar,
+        with (patch.object(RequestTools, "_bind_rule_window", autospec=True,
+                           side_effect=RequestTools._bind_rule_window) as binder,
               patch.object(self.data, "daily_by_channel", wraps=self.data.daily_by_channel) as reads):
             reply = self.agent.ask(self.QUESTION)
             self.assertEqual(reply.status, "awaiting_approval", reply.text)
             self.assertIn(f'"{SALES}"', reply.text)
             self.assertNotIn(WINDOW, reply.text)
-            for value in ("华东", "FY2026-W50", "FY2026-W51"):
+            for value in ("华东", "2026-W50", "2026-W51"):
                 self.assertIn(value, reply.text)
-            calendar.assert_called_once()
+            binder.assert_called_once()
             self.assertEqual(session_command(self.agent, self.gateway, "/deny").status, "cancelled")
             reads.assert_not_called()
 
@@ -916,7 +958,7 @@ class FiscalWeekTests(unittest.TestCase):
         with patch.object(self.data, "daily_by_channel", wraps=self.data.daily_by_channel) as reads:
             reply = self.agent.ask("华东上个财务周为什么下滑，外卖贡献多少？")
         self.assertEqual(reply.status, "partial", reply.text)
-        self.assertIn("基期 FY2026-W50", reply.text)
+        self.assertIn("基期 2026-W50", reply.text)
         self.assertIn("外卖对净销售额变化贡献 -12.00 个百分点", reply.text)
         self.assertEqual(reads.call_count, 2)
         review = json.loads(self.send.call_args.kwargs["messages"][0]["content"])
@@ -926,26 +968,44 @@ class FiscalWeekTests(unittest.TestCase):
         self.assertEqual(receipt["sales"]["comparison"], {"relation": "previous_period", "inferred": True})
         self.assertEqual(self.send.call_count, 5)
 
-    def test_explicit_baseline_is_normalized_and_invalid_baseline_does_not_read_sales(self):
-        tools = RequestTools("华东上个财务周和 FY2026-W50 比。", 2026, self.data, Mock(), today=self.TODAY)
+    def test_overlapping_baseline_invalidates_previous_window_without_reading_sales(self):
+        tools = RequestTools("华东上个财务周和 2026-W50 比。", 2026, self.data, Mock(), today=self.TODAY)
         with patch.object(self.data, "daily_by_channel") as reads:
-            specified = tools.invoke(WINDOW, {**self.ARGS, "comparison": "explicit", "baseline": "fy2026-w50"})
-            self.assertEqual(specified["baseline"][0], "FY2026-W50")
-            invalid = tools.invoke(WINDOW, {**self.ARGS, "comparison": "explicit", "baseline": "FY2026-W99"})
+            specified = tools.invoke(WINDOW, {**self.ARGS, "comparison": "explicit"})
+            self.assertEqual(specified["baseline"], list(self.BASELINE.values()))
+            overlap = {**self.BASELINE, "end": self.CURRENT["start"]}
+            invalid = tools.invoke(WINDOW, {**self.ARGS, "comparison": "explicit", "baseline": overlap})
             self.assertEqual(invalid["status"], "needs_input")
+            self.assertNotIn("window_id", invalid)
+            self.assertIn("比较基期必须完整早于本期", "".join(invalid["report"]["notes"]))
             with self.assertRaisesRegex(ValueError, "句柄"):
                 tools.invoke(SALES, {"window_id": specified["window_id"], **self.SALES_ARGS})
             reads.assert_not_called()
 
-    def test_single_period_does_not_add_baseline_and_year_comparison_is_not_silently_replaced(self):
+    def test_single_period_has_no_baseline_and_yoy_preserves_the_model_window(self):
         tools = RequestTools("华东上个财务周营业额多少？", 2026, self.data, Mock(), today=self.TODAY)
         with patch.object(self.data, "daily_by_channel") as reads:
-            period = tools.invoke(WINDOW, {"kind": "fiscal_week", "period": "previous_completed"})
+            period = tools.invoke(WINDOW, self.CURRENT_ONLY)
+            self.assertEqual(period["status"], "ok")
             self.assertIsNone(period["baseline"])
-            yoy = tools.invoke(WINDOW, {**self.ARGS, "comparison": "previous_year"})
-            self.assertEqual(yoy["status"], "needs_input")
-            self.assertIn("未登记同比", "".join(yoy["report"]["notes"]))
+            baseline = {"label": "2025 财务周 51", "start": "2025-12-15", "end": "2025-12-21"}
+            yoy = tools.invoke(WINDOW, {**self.CURRENT_ONLY, "comparison": "previous_year", "baseline": baseline})
+            self.assertEqual(yoy["status"], "ok")
+            self.assertEqual(yoy["current"], list(self.CURRENT.values()))
+            self.assertEqual(yoy["baseline"], list(baseline.values()))
+            self.assertEqual(yoy["comparison"], {"relation": "previous_year", "inferred": False})
             reads.assert_not_called()
+
+    def test_yoy_does_not_substitute_a_window_when_the_model_withholds_the_baseline(self):
+        tools = RequestTools("2026-W53 的财务周同比如何？", 2027, self.data, Mock(), today=date(2027, 1, 4))
+        current = {"label": "2026-W53", "start": "2026-12-28", "end": "2027-01-03"}
+        with patch.object(self.data, "daily_by_channel") as reads:
+            yoy = tools.invoke(WINDOW, {"kind": "fiscal_week", "current": current, "require_comparison": True})
+        self.assertEqual(yoy["status"], "needs_input")
+        self.assertNotIn("window_id", yoy)
+        self.assertIn("2026-W53（2026-12-28 至 2027-01-03）", "".join(yoy["report"]["facts"]))
+        self.assertIn("尚未提供可用的比较窗口", "".join(yoy["report"]["notes"]))
+        reads.assert_not_called()
 
     def test_repeated_sales_reuse_evidence_and_metrics_do_not_change_window_identity(self):
         tools = RequestTools(self.QUESTION, 2026, self.data, Mock(), today=self.TODAY)
@@ -963,29 +1023,38 @@ class FiscalWeekTests(unittest.TestCase):
             self.assertNotIn("净销售额", "".join(changed["report"]["facts"]))
             self.assertEqual(tools.invoke(WINDOW, self.ARGS)["window_id"], window["window_id"])
 
-    def test_relative_fiscal_week_outside_registered_calendar_does_not_fall_back(self):
+    def test_fiscal_labels_and_ranges_are_not_recomputed_from_request_date(self):
         tools = RequestTools(self.QUESTION, 2027, self.data, Mock(), today=date(2027, 1, 2))
+        current = {**self.CURRENT, "label": "财务周 2026-51"}
+        baseline = {**self.BASELINE, "label": "财务周 2026-50"}
         with patch.object(self.data, "daily_by_channel") as reads:
-            result = tools.invoke(WINDOW, self.ARGS)
-            self.assertEqual(result["status"], "insufficient_data")
-            self.assertIn("不使用自然周代替", result["report"]["notes"][0])
-            reads.assert_not_called()
+            result = tools.invoke(WINDOW, {**self.ARGS, "current": current, "baseline": baseline})
+        self.assertEqual(result["status"], "ok")
+        self.assertEqual(result["current"], list(current.values()))
+        self.assertEqual(result["baseline"], list(baseline.values()))
+        self.assertEqual(result["sources"], [self.SOURCE])
+        reads.assert_not_called()
+
+    def test_real_partitions_do_not_make_the_incomplete_baseline_comparable(self):
+        data = BusinessData()
+        self.addCleanup(data.db.close)
+        tools = RequestTools(self.QUESTION, 2026, data, Mock(), today=self.TODAY)
+        scope = tools.invoke(WINDOW, self.ARGS)
+        answer = tools.invoke(SALES, {"window_id": scope["window_id"], **self.SALES_ARGS})
+        self.assertEqual(answer["status"], "insufficient_data")
+        self.assertIsNone(answer["report"]["sales"])
+        self.assertIn("data/daily_sales/2026-12-07.csv", answer["report"]["notes"][0])
 
     def test_missing_regional_row_blocks_comparison(self):
-        with TemporaryDirectory() as directory:
-            root = Path(directory) / "data"
-            copytree(DEFAULT_DATA, root)
-            partition = root / "daily_sales" / "2026-12-23.csv"
-            lines = partition.read_text(encoding="utf-8").splitlines()
-            partition.write_text("\n".join(lines[:1] + lines[2:]) + "\n", encoding="utf-8")
-            data = BusinessData(root)
-            self.addCleanup(data.db.close)
-            tools = RequestTools(self.QUESTION, 2026, data, Mock(), today=self.TODAY)
-            scope = tools.invoke(WINDOW, self.ARGS)
-            answer = tools.invoke(SALES, {"window_id": scope["window_id"], **self.SALES_ARGS})
-            self.assertEqual(answer["status"], "insufficient_data")
-            self.assertIsNone(answer["report"]["sales"])
-            self.assertIn("不能按零处理", answer["report"]["notes"][0])
+        partition = self.data.root / "daily_sales" / "2026-12-20.csv"
+        lines = partition.read_text(encoding="utf-8").splitlines()
+        partition.write_text("\n".join(lines[:1] + lines[2:]) + "\n", encoding="utf-8")
+        tools = RequestTools(self.QUESTION, 2026, self.data, Mock(), today=self.TODAY)
+        scope = tools.invoke(WINDOW, self.ARGS)
+        answer = tools.invoke(SALES, {"window_id": scope["window_id"], **self.SALES_ARGS})
+        self.assertEqual(answer["status"], "insufficient_data")
+        self.assertIsNone(answer["report"]["sales"])
+        self.assertIn("不能按零处理", answer["report"]["notes"][0])
 
 
 class DailyDataTests(unittest.TestCase):
@@ -1348,7 +1417,9 @@ class SupportRAGTests(unittest.TestCase):
         self.assertNotIn("WB-1002", result.text)
         self.assertNotIn("WB-1004", result.text)
         self.assertNotIn(WAYBILL, {tool["name"] for tool in send.call_args_list[0].kwargs["tools"]})
-        self.assertIn("先匹配规则", send.call_args_list[2].kwargs["messages"][-1]["content"][0]["content"])
+        error = json.loads(send.call_args_list[2].kwargs["messages"][-1]["content"][0]["content"])
+        self.assertEqual(error["status"], "not_executed")
+        self.assertIn("get_business_rule 已开放，rule_id 为 waybill", error["reason"])
         self.assertEqual(send.call_count, 6)
 
     def test_support_and_monthly_sales_share_a_thread_but_not_evidence(self):
@@ -1423,9 +1494,13 @@ class SupportRAGTests(unittest.TestCase):
         self.assertEqual(send.call_count, 6)
 
     def test_sales_plan_and_audit_receive_the_same_rule_not_a_prompt_default(self):
+        root = Path(self.enterContext(TemporaryDirectory())) / "data"
+        copy_iso_week_sales(root)
+        data = BusinessData(root)
+        self.addCleanup(data.db.close)
         client = Mock()
         send = client.with_options.return_value.messages.create
-        gateway = Gateway("test-model", client, today=lambda: self.TODAY, support=self.kb)
+        gateway = Gateway("test-model", client, today=lambda: FiscalWeekTests.TODAY, support=self.kb)
         steps = [
             {"tools": [WINDOW], "action": "按销售规则核对比较窗口。"},
             {"tools": [SALES], "action": "汇总两个窗口的数据。"},
@@ -1435,8 +1510,7 @@ class SupportRAGTests(unittest.TestCase):
             tool_message((BUSINESS_RULE, {"rule_id": "waybill"})),  # Valid rule ID, wrong intent.
             tool_message((BUSINESS_RULE, {"rule_id": "sales"})),
             tool_message((PLAN, {"steps": steps})),
-            tool_message((WINDOW, {"kind": "fiscal_week", "period": "previous_completed", "comparison": "previous_period",
-                                   "comparison_inferred": True, "require_comparison": True})),
+            tool_message((WINDOW, {**FiscalWeekTests.ARGS, "comparison_inferred": True})),
             None, finish("e1"), tool_message(("review_report", {"approved": True, "scope_matches": True, "answer_complete": True, "issue": ""})),
         ])
 
@@ -1448,7 +1522,7 @@ class SupportRAGTests(unittest.TestCase):
             return response
 
         send.side_effect = respond
-        reply = Agent(gateway, self.data).ask("华东上个财务周销售额为什么下滑？")
+        reply = Agent(gateway, data).ask("华东上个财务周销售额为什么下滑？")
         self.assertEqual(reply.status, "partial", reply.text)
         wire = [call.kwargs for call in send.call_args_list]
         self.assertTrue(all("前一个可比周期" not in call["system"] for call in wire))
@@ -1458,11 +1532,14 @@ class SupportRAGTests(unittest.TestCase):
                          [{ROUTE}, {BUSINESS_RULE}, {BUSINESS_RULE}, {PLAN}])
         self.assertIn("意图一致", wire[2]["messages"][-1]["content"][0]["content"])
         observed = json.loads(wire[3]["messages"][-1]["content"][0]["content"])
-        self.assertIn("前一个可比周期", "".join(observed["rule"]["requirements"]))
+        requirements = "".join(observed["rule"]["requirements"])
+        for text in ("前一个可比周期", "财务周", "财务季", "本轮日期"):
+            self.assertIn(text, requirements)
+        self.assertEqual(observed["source"], FiscalWeekTests.SOURCE)
         audited = json.loads(wire[-1]["messages"][0]["content"])
         self.assertEqual(audited["business_rule"], observed)
         receipt = audited["evidence"]["e1"]
-        self.assertIn("FY2026-W50", receipt["sales"]["comparison_period"])
+        self.assertIn("2026-W50", receipt["sales"]["comparison_period"])
         self.assertIn("原问未明示基期", "\n".join(receipt["facts"]))
         self.assertEqual(receipt["sales"]["comparison"], {"relation": "previous_period", "inferred": True})
 
@@ -1721,10 +1798,8 @@ class SupportRAGTests(unittest.TestCase):
     def test_case_uses_policy_effective_today_for_an_older_incident(self):
         root = Path(self.enterContext(TemporaryDirectory())) / "support"
         copytree(SUPPORT_ROOT, root)
-        path = root / "waybills.json"
-        rows = json.loads(path.read_text(encoding="utf-8"))
-        next(row for row in rows if row["id"] == "WB-1003")["incident_on"] = "2026-05-19"
-        path.write_text(json.dumps(rows, ensure_ascii=False), encoding="utf-8")
+        with edit_waybill_fixture(root) as rows:
+            next(row for row in rows if row["id"] == "WB-1003")["incident_on"] = "2026-05-19"
         kb = SupportKnowledge(root=root, models=FixtureNeuralSearch())
         self.addCleanup(kb.db.close)
         tools = self.case_tools(kb)
@@ -1838,10 +1913,8 @@ class SupportRAGTests(unittest.TestCase):
         tools.invoke(PLAN, self.damage_case_plan())
         tools.invoke(WAYBILL, {"number": "WB-1003"})
         self.read_case_wiki(tools)
-        path = root / "waybills.json"
-        rows = json.loads(path.read_text())
-        next(item for item in rows if item["id"] == "WB-1003")["value_cents"] = 21900
-        path.write_text(json.dumps(rows, ensure_ascii=False))
+        with edit_waybill_fixture(root) as rows:
+            next(item for item in rows if item["id"] == "WB-1003")["value_cents"] = "21900"
         with self.assertRaisesRegex(ValueError, "货值记录已更新"):
             tools.invoke(CASE_CHECK, self.damage_check())
         waybill = tools.invoke(WAYBILL, {"number": "WB-1003"})
@@ -1886,10 +1959,8 @@ class SupportRAGTests(unittest.TestCase):
             if [tool["name"] for tool in request["tools"]] == ["review_report"]:
                 audit = json.loads(request["messages"][0]["content"])
                 self.assertEqual(audit["evidence"]["e1"]["case_facts"]["value_cents"], 12_800)
-                path = root / "waybills.json"
-                rows = json.loads(path.read_text())
-                next(item for item in rows if item["id"] == "WB-1003")["value_cents"] = 21900
-                path.write_text(json.dumps(rows, ensure_ascii=False))
+                with edit_waybill_fixture(root) as rows:
+                    next(item for item in rows if item["id"] == "WB-1003")["value_cents"] = "21900"
             return next(script)
 
         send.side_effect = respond
@@ -2179,13 +2250,33 @@ class SalesSourceTests(unittest.TestCase):
         for period, filters, groups in (("month", ("channel",), ()), ("fiscal_week", ("store",), ("channel",))):
             with self.subTest(period=period), self.assertRaisesRegex(SourceCapabilityError, "没有数据源同时支持"):
                 data.select_sales_source(period, metrics, filters=filters, groups=groups, compare=True)
-        tools = RequestTools("E1 店 FY2026-W51 对比前一财务周外卖贡献", 2026, data, Mock(), today=date(2026, 12, 26))
-        window = tools.invoke(WINDOW, {"kind": "fiscal_week", "period": "FY2026-W51", "comparison": "previous_period"})
+        tools = RequestTools("E1 店 2026-W51 对比前一财务周外卖贡献", 2026, data, Mock(), today=date(2026, 12, 26))
+        window = tools.invoke(WINDOW, FiscalWeekTests.ARGS)
         with patch.object(data, "daily_by_channel") as reads:
             result = tools.invoke(SALES, {"window_id": window["window_id"], "store": "E1", "breakdown": True})
         reads.assert_not_called()
         self.assertEqual(result["status"], "unsupported")
         self.assertIn("store", result["report"]["notes"][0])
+
+    def test_fiscal_quarter_uses_daily_source_and_requires_full_coverage(self):
+        data = BusinessData()
+        self.addCleanup(data.db.close)
+        tools = RequestTools("华东 FY2026-Q1 销售同比", 2026, data, Mock(), today=date(2026, 10, 1))
+        window = tools.invoke(WINDOW, {
+            "kind": "fiscal_quarter", "comparison": "previous_year",
+            "current": {"label": "2026-Q1", "start": "2026-07-01", "end": "2026-09-30"},
+            "baseline": {"label": "2025-Q1", "start": "2025-07-01", "end": "2025-09-30"},
+        })
+        self.assertEqual(window["status"], "ok")
+        self.assertEqual(window["current"], ["2026-Q1", "2026-07-01", "2026-09-30"])
+        self.assertEqual(window["baseline"], ["2025-Q1", "2025-07-01", "2025-09-30"])
+        with patch.object(data, "daily_by_channel", wraps=data.daily_by_channel) as reads:
+            result = tools.invoke(SALES, {"window_id": window["window_id"], "region": "华东", "breakdown": True})
+        reads.assert_called_once_with(date(2026, 7, 1), date(2026, 9, 30), tuple(data.products), region="华东")
+        self.assertEqual(result["status"], "insufficient_data")
+        self.assertEqual(result["report"]["source_selection"]["id"], "daily_sales")
+        self.assertIsNone(result["report"]["sales"])
+        self.assertIn("data/daily_sales/2026-07-01.csv", result["report"]["notes"][0])
 
     def test_ambiguous_source_fails_and_catalog_cannot_invent_store_support(self):
         data = self.with_catalog(lambda text: text + text.splitlines()[2].replace("daily_sales,", "daily_copy,", 1) + "\n")
@@ -2576,8 +2667,8 @@ class GatewayTests(unittest.TestCase):
         self.run_gateway("六月")
         self.run_gateway("六月")
         prompts = [request.kwargs["system"] for request in self.send.call_args_list]
-        self.assertIn("当前年月：2026-12", prompts[0])
-        self.assertIn("当前年月：2027-01", prompts[1])
+        self.assertIn("本轮日期：2026-12-31。", prompts[0])
+        self.assertIn("本轮日期：2027-01-01。", prompts[1])
 
     def test_connection_drop_is_retried_only_up_to_budget(self):
         self.send.side_effect = anthropic.APIConnectionError(request=None)
@@ -3043,7 +3134,7 @@ class MessagesProtocolTest(unittest.TestCase):
         self.assertIn("净销量", payload["catalog"]["definitions"])
         self.assertNotIn("个人测试别名", content)
         self.assertNotIn("sales", payload["catalog"])
-        self.assertIn("当前年月：2026-12", body["system"])
+        self.assertIn("本轮日期：2026-12-24。", body["system"])
         self.assertNotIn(WINDOW, body["system"])
         self.assertNotIn(SALES, body["system"])
         facts = "\n".join(audit_payload["evidence"]["e1"]["facts"])
@@ -3057,7 +3148,8 @@ RECOVERY_CHILD = r'''
 import json, os, signal, sys
 from datetime import date
 from pathlib import Path
-from tests.test_agent import FixtureGateway, Mock, WINDOW, PRODUCTS, SALES, FINISH, PLAN, finish, plan_call, text_message, tool_message
+from tests.test_agent import FiscalWeekTests, FixtureGateway, Mock, WINDOW, PRODUCTS, SALES, FINISH, PLAN, finish, plan_call, text_message, tool_message
+from agent_tools import RequestTools
 from data import BusinessData
 import gateway as gateway_module
 import react_agent
@@ -3070,9 +3162,10 @@ store = SessionStore(Path(path))
 root = Path(path).with_name('data')
 data = BusinessData(root if root.exists() else None)
 client = Mock()
-gateway = FixtureGateway("test-model", client, catalog=data.intent_catalog(), today=lambda: date(2026, 12, 26))
+today = date(2027, 1, 4) if phase == 'follow-fiscal' else date(2026, 12, 26)
+gateway = FixtureGateway("test-model", client, catalog=data.intent_catalog(), today=lambda: today)
 gateway.sessions = store
-gateway.session_id = "original-session" if phase.startswith(('crash', 'pause')) else "fresh-process"
+gateway.session_id = "original-session" if phase.startswith(('crash', 'pause', 'clarify')) else "fresh-process"
 if phase == 'pause-legacy':
     # Reproduce an older approval policy using the current tool names and checkpoint schema.
     react_agent.requests_sales = lambda calls: bool(calls.keys() - {PLAN, FINISH})
@@ -3098,6 +3191,7 @@ def event(name, original):
 
 data.campaign_window = event("READ WINDOW", data.campaign_window)
 data.delivery_products = event("READ PRODUCTS", data.delivery_products)
+RequestTools._bind_rule_window = event("BIND FISCAL WINDOW", RequestTools._bind_rule_window)
 read_sales = data.daily_by_channel
 
 def traced_sales(start, end, *args, **kwargs):
@@ -3130,6 +3224,29 @@ def respond(**request):
     messages = request['messages']
     feedback = messages[-1]['content']
     observations = [json.loads(block['content']) for block in feedback] if isinstance(feedback, list) else []
+    if phase.endswith('-fiscal'):
+        if not observations:
+            assert f'本轮日期：{today.isoformat()}。' in request['system']
+            return tool_message((PLAN, {'steps': [
+                {'tools': [WINDOW], 'action': '核对财务周与基期。'},
+                {'tools': [SALES], 'action': '汇总两个窗口的销售。'},
+            ]}))
+        observed = observations[0]
+        if observed['status'] == 'plan_displayed':
+            if phase == 'clarify-fiscal':
+                window = {**FiscalWeekTests.CURRENT_ONLY, 'require_comparison': True}
+            else:
+                # Supply only the baseline; the already-confirmed current window survives the date change.
+                window = {'kind': 'fiscal_week', 'comparison': 'previous_period', 'baseline': FiscalWeekTests.BASELINE}
+            return tool_message((WINDOW, window))
+        if observed['status'] == 'needs_input':
+            assert phase == 'clarify-fiscal', observed
+            return finish(observed['evidence_id'], narrative='本期为 2026-W51。请确认比较基期。')
+        if 'window_id' in observed:
+            return tool_message((SALES, {'window_id': observed['window_id'], 'region': '华东', 'breakdown': True}))
+        sales = observed['report']['sales']
+        points = sales['by_channel']['delivery']['contribution_pp']['净销售额']
+        return finish(observed['evidence_id'], narrative=f"华东外卖贡献 {points} 个百分点；无法确认经营原因。")
     if phase == 'next':
         history = [json.loads(message['content'])['question'] for message in messages
                    if message['role'] == 'user' and isinstance(message['content'], str)]
@@ -3173,13 +3290,19 @@ try:
 
         store.checkpoint.put = stop_after_input
         reply = agent.ask('秋奶活动期间外卖卖了多少？')
+    elif phase == 'clarify-fiscal':
+        reply = agent.ask('华东上个财务周销售额为什么下滑，外卖贡献多少？')
+    elif phase == 'follow-fiscal':
+        session_command(agent, gateway, '/resume')
+        gateway.requires_approval = True
+        reply = agent.ask('跟前一财务周比。')
     elif phase in ('crash', 'crash-mid-batch') or phase.startswith('pause'):
         gateway.requires_approval = phase.startswith('pause')
         reply = agent.ask('秋奶活动期间外卖卖了多少，同比如何？' if phase == 'pause-compare'
                           else '秋奶活动期间外卖卖了多少？')
-    elif phase in ('approve', 'deny'):
+    elif phase in ('approve', 'deny', 'approve-fiscal'):
         session_command(agent, gateway, '/resume')
-        reply = session_command(agent, gateway, '/' + phase)
+        reply = session_command(agent, gateway, '/' + phase.split('-')[0])
     elif phase == 'next':
         session_command(agent, gateway, '/resume')
         reply = agent.ask('6 月晨光卖了多少？')
@@ -3536,6 +3659,41 @@ class DurableSessionTests(unittest.TestCase):
             self.assertEqual(repeated.returncode, 0, repeated.stdout + repeated.stderr)
             self.assertIn("没有待审批操作", repeated.stdout)
             self.assertNotIn("READ ", repeated.stdout)
+
+    def test_fiscal_follow_up_and_approval_keep_confirmed_model_windows_across_processes(self):
+        directory = Path(self.enterContext(TemporaryDirectory()))
+        copy_iso_week_sales(directory / "data")
+        db = directory / "sessions.sqlite3"
+        clarification = self.child(db, "clarify-fiscal")
+        self.assertEqual(clarification.returncode, 0, clarification.stdout + clarification.stderr)
+        self.assertIn("STATUS needs_input", clarification.stdout)
+        self.assertIn("2026-W51", clarification.stdout)
+        self.assertEqual(clarification.stdout.count("BIND FISCAL WINDOW"), 1)
+        self.assertNotIn("READ SALES", clarification.stdout)
+
+        paused = self.child(db, "follow-fiscal")
+        self.assertEqual(paused.returncode, 0, paused.stdout + paused.stderr)
+        self.assertIn("STATUS awaiting_approval", paused.stdout)
+        for value in ("2026-W51", "2026-W50", "2026-12-14", "2026-12-20", "2026-12-07", "2026-12-13"):
+            self.assertIn(value, paused.stdout)
+        self.assertEqual(paused.stdout.count("BIND FISCAL WINDOW"), 1)
+        self.assertNotIn("READ SALES", paused.stdout)
+
+        approved = self.child(db, "approve-fiscal")
+        self.assertEqual(approved.returncode, 0, approved.stdout + approved.stderr)
+        self.assertIn("STATUS partial", approved.stdout)
+        self.assertIn("华东外卖贡献 -12.00 个百分点", approved.stdout)
+        self.assertIn(FiscalWeekTests.SOURCE, approved.stdout)
+        self.assertCountEqual([line for line in approved.stdout.splitlines() if line.startswith("READ SALES")], [
+            "READ SALES 2026-12-14 2026-12-20", "READ SALES 2026-12-07 2026-12-13",
+        ])
+        self.assertNotIn("BIND FISCAL WINDOW", approved.stdout)
+        self.assertNotIn("PLAN DISPLAYED", approved.stdout)
+        repeated = self.child(db, "approve-fiscal")
+        self.assertEqual(repeated.returncode, 0, repeated.stdout + repeated.stderr)
+        self.assertIn("没有待审批操作", repeated.stdout)
+        self.assertNotIn("BIND FISCAL WINDOW", repeated.stdout)
+        self.assertNotIn("READ ", repeated.stdout)
 
     def test_metadata_approval_saved_before_policy_change_honors_existing_decision(self):
         for decision in ("approve", "deny"):

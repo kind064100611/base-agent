@@ -1,0 +1,6 @@
+id,owner,status,scanned_at,declared_value,stage,delivered_on,recipient_confirmed,incident,incident_on,value_cents,value_proof,damage_proof,opening_video,delivery_proof,loss_proof,sender_approval
+WB-1001,customer-alice,运输中：中转站扫描,2026-12-26T10:20:00+08:00,true,in_transit,,,loss,2026-12-28,,,,,,,
+WB-1002,customer-bob,已签收：仅有投递扫描，未核实领取人,2026-12-26T14:10:00+08:00,false,delivered,2026-12-26,,damage,2026-12-26,,,,,,,
+WB-1003,customer-alice,异常待核查：包装破损,2026-12-27T09:00:00+08:00,true,in_transit,,,damage,2026-12-27,12800,WB-PROOF-V103,WB-PROOF-D103,,,,WB-APPROVAL-A103
+WB-1004,customer-bob,待发出：运单已创建,2026-12-28T08:00:00+08:00,false,pending_dispatch,,,,,,,,,,,WB-APPROVAL-A104
+WB-1005,customer-alice,物流显示已签收；客户反馈未收到货，签收凭证待核验,2026-12-29T09:30:00+08:00,,delivered,2026-12-29,false,,,,,,,,,

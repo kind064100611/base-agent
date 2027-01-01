@@ -1,7 +1,7 @@
 """Offline regressions for declared knowledge scope and case evidence."""
 from datetime import date
-import json
 from pathlib import Path
+from shutil import copyfile
 from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import Mock
@@ -10,7 +10,8 @@ from agent import Report
 from agent_tools import (BUSINESS_RULE, CASE_CHECK, FINISH, MONTHLY, MY_WAYBILLS, PLAN, ROUTE,
                          SUPPORT_SEARCH, WAYBILL, WIKI_INDEX, WIKI_LOOKUP, ReportDraft, RequestTools)
 from rag_tool.knowledge import ROOT, SupportKnowledge
-from tests.test_agent import FixtureNeuralSearch
+from tests.test_agent import FixtureNeuralSearch, edit_waybill_fixture
+from waybills import WAYBILLS_FILENAME
 from wiki_tool import PolicyWiki
 
 
@@ -146,9 +147,7 @@ class KnowledgeContractTests(unittest.TestCase):
 
     def test_case_selection_comes_from_draft_even_when_list_is_not_latest(self):
         root = Path(self.enterContext(TemporaryDirectory()))
-        path = root / "waybills.json"
-        rows = json.loads((ROOT / "waybills.json").read_text(encoding="utf-8"))
-        path.write_text(json.dumps(rows), encoding="utf-8")
+        copyfile(ROOT / WAYBILLS_FILENAME, root / WAYBILLS_FILENAME)
         tools = self.tools("我有破损包裹，可以申请补偿吗？", root=root)
         self.run_tool(tools, ROUTE, intent="support_case")
         self.plan(tools, MY_WAYBILLS, WIKI_INDEX, WIKI_LOOKUP, FINISH)
@@ -161,8 +160,8 @@ class KnowledgeContractTests(unittest.TestCase):
         tools.validate_draft(draft)
         tools.remember_case_selection(draft.reply, draft=draft)
         self.assertEqual(tools.state.pending_case, {"question": tools.question})
-        rows = [row for row in rows if row["id"] != "WB-1003"]
-        path.write_text(json.dumps(rows), encoding="utf-8")
+        with edit_waybill_fixture(root) as rows:
+            rows[:] = [row for row in rows if row["id"] != "WB-1003"]
         with self.assertRaisesRegex(ValueError, "列表已更新"):
             tools.validate_draft(draft)
 
