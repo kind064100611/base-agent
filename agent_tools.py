@@ -227,7 +227,7 @@ class CaseCondition(Args):
     check: RuleId = Field(description="给这个政策条件或例外指定唯一的短 ID。")
     policy_evidence_id: Annotated[str, StringConstraints(pattern=receipts.EVIDENCE_ID["pattern"])]
     quote: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)] = Field(
-        description="逐字引用对应政策回执 wiki_policy.text 中支持该项的原文，不用标题或自行改写。")
+        description="从 wiki_policy.sections 的一个小节中逐字引用支持该条件的原文。")
 
 
 class CheckAssessment(Args):
@@ -489,7 +489,7 @@ class RequestTools:
             StructuredTool.from_function(self.list_wiki_index, args_schema=WikiIndexArgs,
                                          description="列出指定适用日期有权访问的政策 Wiki 词条目录，只供导航，不是政策正文。"),
             StructuredTool.from_function(self.lookup_wiki, args_schema=WikiLookupArgs,
-                                         description="按本轮授权目录或已读词条中的关联 ID 直取一张完整政策 Wiki 页；不翻页、不模糊匹配。"),
+                                         description="按本轮授权目录或关联 ID 查 Wiki，返回对应的政策原文和出处。"),
             StructuredTool.from_function(self.verify_support_case, args_schema=CaseCheckArgs,
                                          description="用运单事实和适用政策的证据 ID 提交逐项核查；生成只读评估回执，不执行业务操作。"),
         )}
@@ -1213,7 +1213,7 @@ class RequestTools:
             report = self.state.evidence[existing]
             self.validate_evidence({existing: report})
             return {"status": report.status, "evidence_id": existing, "report": report_payload(report)}
-        sources = "、".join(f"{row['source_uri']}（{row['heading']}）" for row in page["sources"])
+        sources = "、".join(f"{row['source_uri']}（{row['heading']}，{row['version']}）" for row in page["sections"])
         return self._support_report(Report("complete", (page["title"],), (),
             f"政策适用日期：{day}；Wiki：{page['source_uri']}（{page['version']}）；原文：{sources}。",
             wiki_policy=page, wiki_from=from_evidence))
@@ -1300,8 +1300,8 @@ class RequestTools:
         policies = self._case_policy_evidence(policy_evidence_ids)
         for condition in conditions:
             policy = policies.get(condition.policy_evidence_id)
-            if policy is None or condition.quote not in policy.wiki_policy["text"]:
-                raise ValueError(f"核查条件 {condition.check} 缺少对应已引用政策正文的逐字原文。")
+            if policy is None or not any(condition.quote in section["text"] for section in policy.wiki_policy["sections"]):
+                raise ValueError(f"核查条件 {condition.check} 缺少对应原文回执中单个政策小节的逐字原文。")
         decisions = {entry.decision for entry in assessments}
         outcome = next((decision for decision in ("blocked", "missing") if decision in decisions),
                        "ready" if "met" in decisions else "not_applicable")

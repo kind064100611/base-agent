@@ -103,8 +103,10 @@ class WikiAgentTests(unittest.TestCase):
         self.assertNotIn(CASE_CHECK, offered[4])
         self.assertTrue(all({SUPPORT_SEARCH, SECTION_READ}.isdisjoint(names) for names in offered))
         page = json.loads(self.send.call_args_list[5].kwargs["messages"][-1]["content"][0]["content"])["report"]["wiki_policy"]
-        self.assertIn("并非必填", page["text"])
-        self.assertIn("不能直接按保价金额承诺全额赔偿", page["text"])
+        original = "\n".join(section["text"] for section in page["sections"])
+        self.assertIn("并非必填", original)
+        self.assertIn("不能直接按保价金额承诺全额赔偿", original)
+        self.assertNotIn("policy_original", json.loads(self.send.call_args_list[5].kwargs["messages"][-1]["content"][0]["content"])["report"])
         audit = json.loads(self.send.call_args.kwargs["messages"][0]["content"])["evidence"]
         self.assertEqual(audit["e3"]["wiki_policy"], page)
         self.assertEqual(audit["e4"]["case_check"]["policy_evidence_ids"], ["e3"])
@@ -112,7 +114,7 @@ class WikiAgentTests(unittest.TestCase):
         self.assertEqual([row["check"] for row in conditions], ["materials", "declared_value"])
         for condition in conditions:
             self.assertEqual(condition["policy_evidence_id"], "e3")
-            self.assertIn(condition["quote"], page["text"])
+            self.assertTrue(any(condition["quote"] in section["text"] for section in page["sections"]))
         trace = session_command(agent, gateway, "/trace")
         self.assertIn("lookup_wiki", trace.text)
         self.assertIn("parcel_damage.v2.md", trace.text)

@@ -173,7 +173,11 @@ class KnowledgeContractTests(unittest.TestCase):
         self.run_tool(tools, WIKI_INDEX)
         policy = self.run_tool(tools, WIKI_LOOKUP, wiki_id="parcel_damage")
         source = policy["evidence_id"]
-        quote = next(line.strip() for line in policy["report"]["wiki_policy"]["text"].splitlines() if "价值凭证" in line)
+        original = policy["report"]["wiki_policy"]
+        quote = "提交外包装及破损照片和价值凭证；开箱录像有则提供，并非必填。"
+        wiki_summary = tools.policy_wiki.list_index(TODAY, customer="customer-alice", tenant_id="logistics")
+        wiki_summary = next(row["summary"] for row in wiki_summary if row["wiki_id"] == "parcel_damage")
+        self.assertNotIn(wiki_summary, "\n".join(section["text"] for section in original["sections"]))
         assessed = [{"check": "value_proof", "decision": "missing", "reason": "没有价值凭证。"}]
         conditions = [{"check": "value_proof", "policy_evidence_id": source, "quote": quote}]
         args = {"waybill_evidence": number, "policy_evidence_ids": [source], "conditions": conditions,
@@ -181,9 +185,10 @@ class KnowledgeContractTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "一一对应"):
             self.run_tool(tools, CASE_CHECK, **{**args, "assessments": [{**assessed[0], "check": "unrelated"}]})
         with self.assertRaisesRegex(ValueError, "逐字原文"):
-            self.run_tool(tools, CASE_CHECK, **{**args, "conditions": [{**conditions[0], "quote": "无中生有"}]})
+            self.run_tool(tools, CASE_CHECK, **{**args, "conditions": [{**conditions[0], "quote": wiki_summary}]})
         checked = self.run_tool(tools, CASE_CHECK, **args)["report"]["case_check"]
         self.assertEqual((checked["conditions"], checked["outcome"]), (conditions, "missing"))
+        self.assertEqual(checked["policy_evidence_ids"], [source])
         not_applicable = [{**assessed[0], "decision": "not_applicable", "reason": "该分支不适用。"}]
         result = self.run_tool(tools, CASE_CHECK, **{**args, "assessments": not_applicable})
         self.assertEqual(result["report"]["case_check"]["outcome"], "not_applicable")

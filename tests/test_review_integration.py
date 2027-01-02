@@ -231,7 +231,7 @@ class ReviewIntegrationTests(unittest.TestCase):
         self.assertNotEqual(reply.status, "complete")
         audit = json.loads(self.send.call_args_list[7].kwargs["messages"][0]["content"])["evidence"]
         self.assertEqual(audit["e1"]["case_facts"]["stage"], "in_transit")
-        self.assertIn("运单一旦发出即拒绝改址", audit["e3"]["wiki_policy"]["text"])
+        self.assertIn("运单一旦发出即拒绝改址", "\n".join(section["text"] for section in audit["e3"]["wiki_policy"]["sections"]))
         feedback = self.send.call_args_list[8].kwargs["messages"][-1]["content"][0]["content"]
         self.assertIn("条件覆盖审核", feedback)
 

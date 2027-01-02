@@ -26,9 +26,11 @@ _date = {"type": "string", "format": "date"}
 _hash = {"type": "string", "pattern": "^[0-9a-f]{64}$"}
 _entry = dict(wiki_id=_id, title=_text, category=_text, summary=_text)
 WIKI_INDEX = _object(as_of=_date, entries={"type": "array", "items": _object(**_entry)})
-WIKI_POLICY = _object(
-    **_entry, version=_text, as_of=_date, effective_from=_date, effective_to=_date,
+POLICY_ORIGINAL = _object(
+    wiki_id=_id, title=_text, version=_text, as_of=_date, effective_from=_date, effective_to=_date,
     status={"enum": ["ACTIVE", "DEPRECATED"]}, tenant_id=_text, acl=_text, source_uri=_text, page_hash=_hash,
-    sources={"type": "array", "minItems": 1, "items": _object(source_uri=_text, heading=_text, checksum=_hash)},
-    text=_text, links={"type": "array", "items": _id, "uniqueItems": True},
+    introduction={"type": "string"},
+    sections={"type": "array", "minItems": 1, "items": _object(source_uri=_text, heading=_text, checksum=_hash,
+                                                              version=_text, text=_text)},
+    links={"type": "array", "items": _id, "uniqueItems": True},
 )

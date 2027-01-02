@@ -153,8 +153,12 @@ def render_trace(history: Iterable[StateSnapshot], question: str) -> Reply:
                     summary.update({field: report[field] for field in ("facts", "notes") if report.get(field)})
                 if check := report.get("case_check"):
                     summary["case_check"] = {key: check[key] for key in ("waybill_number", "waybill_evidence", "policy_evidence_ids")}
-                if page := report.get("wiki_policy"):
-                    summary["wiki_policy"] = {key: value for key, value in page.items() if key != "text"}
+                if original := report.get("wiki_policy"):
+                    summary["wiki_policy"] = {
+                        **{key: value for key, value in original.items() if key not in ("introduction", "sections")},
+                        "sections": [{key: value for key, value in section.items() if key != "text"}
+                                     for section in original["sections"]],
+                    }
                 if retrieval := report.get("retrieval"):
                     summary["retrieval"] = {**retrieval,
                         "matches": [{key: value for key, value in match.items() if key != "text"}

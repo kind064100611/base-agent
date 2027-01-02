@@ -170,12 +170,10 @@ class PolicyWiki:
                 self._hash_cache[path] = snapshot[path], actual, True
                 if actual != checksum:
                     raise _StaleRelease(_BAD_RELEASE)
-                if raw != item.text.encode():
-                    raise ValueError(_BAD_RELEASE)
-            pages.append(Page(item.meta, item.text, relative_path, checksum, item.links, item.source_ids))
+            pages.append(Page(item.meta, relative_path, checksum, item.links, item.originals))
         if self._snapshot() != snapshot:
             raise ValueError(_CHANGED)
-        self._release = Release(approved, tuple(pages), MappingProxyType(files))
+        self._release = Release(approved, tuple(pages), MappingProxyType(files), manifest.introduction)
         self._approved = snapshot
         if verified != snapshot.keys():
             self._remember_verified(snapshot)
@@ -263,21 +261,24 @@ class PolicyWiki:
         return [visible[wiki_id].index_entry() for wiki_id in sorted(visible)]
 
     def lookup(self, wiki_id: str, day: date, *, customer: str | None, tenant_id: str) -> dict | None:
-        visible = self._visible(day, customer, tenant_id)
-        page = visible.get(wiki_id)
-        if page is None:
-            return None
+        with self._lock:
+            visible = self._visible(day, customer, tenant_id)
+            page = visible.get(wiki_id)
+            if page is None:
+                return None
+            introduction = self._release.introduction
         meta = page.meta
         return {
-            **page.index_entry(),
-            **meta.model_dump(include={"version", "effective_from", "effective_to", "status", "tenant_id", "acl"}),
+            **meta.model_dump(include={"wiki_id", "title", "version", "effective_from", "effective_to",
+                                       "status", "tenant_id", "acl"}),
             "as_of": day.isoformat(),
             "source_uri": f"{WIKI_SOURCE}/{page.relative_path}",
             "page_hash": page.page_hash,
-            "sources": [{"source_uri": f"{POLICY_SOURCE}#{source_id}",
-                         "heading": " > ".join(meta.source_path(source)),
-                         "checksum": source.checksum} for source, source_id in zip(meta.sources, page.source_ids)],
-            "text": page.text,
+            "introduction": introduction,
+            "sections": [{"source_uri": f"{POLICY_SOURCE}#{original.source_id}",
+                          "heading": " > ".join(meta.source_path(source)),
+                          "checksum": source.checksum, "version": original.version, "text": original.text}
+                         for source, original in zip(meta.sources, page.originals, strict=True)],
             "links": [link for link in page.links if link in visible],
         }
 

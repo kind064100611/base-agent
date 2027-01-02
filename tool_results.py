@@ -4,7 +4,7 @@ import json
 from jsonschema import Draft202012Validator, FormatChecker
 from jsonschema.exceptions import best_match
 
-from wiki_tool.wire_schema import WIKI_INDEX, WIKI_POLICY
+from wiki_tool.wire_schema import POLICY_ORIGINAL, WIKI_INDEX
 
 
 class ToolResultError(RuntimeError):
@@ -91,7 +91,7 @@ RETRIEVAL = obj(collection={"const": "help"}, as_of=DATE, topic=nullable(NONEMPT
 REPORT = obj(status=STATUS, facts=array(TEXT), notes=array(TEXT), source=TEXT,
              sales=nullable(SALES), source_selection=nullable(SOURCE), retrieval=nullable(RETRIEVAL), cursor_from=EVIDENCE_ID,
              domain={"const": "support"}, waybill_number=WAYBILL_NUMBER, waybill_revision=HASH, case_facts=CASE_FACTS,
-             case_check=CASE_CHECK, wiki_policy=WIKI_POLICY, wiki_index=WIKI_INDEX, wiki_from=EVIDENCE_ID,
+             case_check=CASE_CHECK, wiki_policy=POLICY_ORIGINAL, wiki_index=WIKI_INDEX, wiki_from=EVIDENCE_ID,
              knowledge_gap=KNOWLEDGE_GAP, waybill_list_revision=HASH)
 # These fields are only present on applicable evidence types.
 for field in ("source_selection", "retrieval", "cursor_from", "domain", "waybill_number", "waybill_revision", "case_facts",

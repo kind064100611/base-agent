@@ -1,5 +1,6 @@
 """Validated metadata for reviewed Markdown wiki pages."""
 from datetime import date
+from hashlib import sha256
 import re
 from typing import Annotated, Literal
 
@@ -68,26 +69,35 @@ class PageMetadata(_Model):
         return iso_day(self.effective_to)
 
 
+class OriginalSection(_Model):
+    source_id: Annotated[StrictStr, StringConstraints(pattern=r"^[a-z0-9-]+$")]
+    version: NonEmpty
+    text: Annotated[StrictStr, StringConstraints(min_length=1)]
+
+
 class CatalogPage(_Model):
     meta: PageMetadata
-    text: Annotated[StrictStr, StringConstraints(min_length=1)]
     links: tuple[Annotated[StrictStr, StringConstraints(pattern=ID_PATTERN)], ...]
-    source_ids: tuple[Annotated[StrictStr, StringConstraints(pattern=r"^[a-z0-9-]+$")], ...]
+    originals: tuple[OriginalSection, ...]
 
 
 class ReleaseManifest(_Model):
-    schema_version: Literal[2]
+    schema_version: Literal[3]
     inputs: dict[str, Digest]
     pages: dict[str, Digest]
     catalog: dict[str, CatalogPage]
+    introduction: StrictStr
 
     @model_validator(mode="after")
     def _validate_catalog(self):
         if self.inputs.keys() != {"policy.md", "publication.csv"} or not self.pages or self.pages.keys() != self.catalog.keys():
             raise ValueError("Wiki 发布快照缺少政策来源或词条目录。")
         for path, page in self.catalog.items():
-            if path != f"pages/{page.meta.wiki_id}.{page.meta.version}.md" or len(page.source_ids) != len(page.meta.sources):
+            if path != f"pages/{page.meta.wiki_id}.{page.meta.version}.md" or len(page.originals) != len(page.meta.sources):
                 raise ValueError("Wiki 发布快照的词条目录无效。")
+            for source, original in zip(page.meta.sources, page.originals, strict=True):
+                if sha256(original.text.encode()).hexdigest() != source.checksum:
+                    raise ValueError("Wiki 发布快照的原文与引用指纹不符。")
         return self
 
 

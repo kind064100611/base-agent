@@ -12,7 +12,7 @@ from typing import Mapping
 
 from data_tool.layout import DEFAULT_DATA, DEFAULT_POLICY_ROOT
 
-from .schema import PageMetadata, iso_day, parse_page
+from .schema import OriginalSection, PageMetadata, iso_day, parse_page
 
 SOURCE_ROOT = DEFAULT_POLICY_ROOT
 ROOT = SOURCE_ROOT / "wiki"
@@ -43,11 +43,10 @@ def read(path: Path) -> bytes:
 @dataclass(frozen=True)
 class Page:
     meta: PageMetadata
-    text: str
     relative_path: str
     page_hash: str
     links: tuple[str, ...]
-    source_ids: tuple[str, ...]
+    originals: tuple[OriginalSection, ...]
 
     def index_entry(self) -> dict:
         return self.meta.model_dump(include={"wiki_id", "title", "category", "summary"})
@@ -58,6 +57,7 @@ class Release:
     manifest: bytes
     pages: tuple[Page, ...]
     files: Mapping[Path, str]
+    introduction: str
 
 
 def _publication(content: bytes) -> dict[str, dict[str, str]]:
@@ -126,7 +126,8 @@ def prepare_draft(source_root: Path, source_ids: list[str]) -> dict:
     ), "introduction": sections.get((), ""), "articles": articles}
 
 
-def _check_page(meta: PageMetadata, body: str, publication: dict, sections: dict) -> tuple[tuple[str, ...], set[tuple[str, ...]]]:
+def _check_page(meta: PageMetadata, body: str, publication: dict, sections: dict
+                ) -> tuple[tuple[OriginalSection, ...], set[tuple[str, ...]]]:
     row = publication.get(meta.source_article)
     if row is None or (
         row["id"], row["version"], row["effective_at"], row["expires_at"] or "9999-12-31", row["tenant_id"], row["acl"],
@@ -134,7 +135,7 @@ def _check_page(meta: PageMetadata, body: str, publication: dict, sections: dict
         raise ValueError("Wiki 词条的文章、版本、生效区间、租户或权限与发布表不符。")
     unchecked = "\n".join((meta.title, meta.summary, body))
     body_paragraphs = set(body.strip().split("\n\n"))
-    source_ids, covered = [], set()
+    originals, covered = [], set()
     for source in meta.sources:
         path = meta.source_path(source)
         label = " > ".join(path)
@@ -153,7 +154,7 @@ def _check_page(meta: PageMetadata, body: str, publication: dict, sections: dict
             if quote not in original or quote not in body:
                 raise ValueError(f"Wiki 未忠实保留校验原文：{quote}。")
             unchecked = unchecked.replace(quote, "")
-        source_ids.append(source_row["id"])
+        originals.append(OriginalSection(source_id=source_row["id"], version=source_row["version"], text=original))
         # Partial citations are allowed, but the complete section must be present in
         # at least one citing page's body, not merely in its YAML quotes.
         if body_paragraphs.issuperset(original.split("\n\n")):
@@ -164,7 +165,7 @@ def _check_page(meta: PageMetadata, body: str, publication: dict, sections: dict
         raise ValueError("Wiki 未保留政策文首的适用日期说明。")
     if QUANTITIES.search(unchecked):
         raise ValueError("Wiki 的金额、比例和时限须保留在校验原文中。")
-    return tuple(source_ids), covered
+    return tuple(originals), covered
 
 
 def _check_versions_and_links(pages: list[Page]) -> None:
@@ -210,12 +211,12 @@ def compile_release(root: Path, source_root: Path) -> Release:
             meta, body = parse_page(text)
             if path.name != f"{meta.wiki_id}.{meta.version}.md":
                 raise ValueError("文件名应为 <wiki_id>.<version>.md。")
-            source_ids, retained = _check_page(meta, body, publication, sections)
+            originals, retained = _check_page(meta, body, publication, sections)
         except ValueError as exc:
             raise ValueError(f"{path.name}: {exc}") from exc
         covered.update(retained)
-        pages.append(Page(meta, text, f"pages/{path.name}", digest(raw),
-                          tuple(dict.fromkeys(LINKS.findall(body))), source_ids))
+        pages.append(Page(meta, f"pages/{path.name}", digest(raw),
+                          tuple(dict.fromkeys(LINKS.findall(body))), originals))
     if not pages:
         raise ValueError("Wiki 发布版本至少须包含一个词条。")
     if missing := expected - covered:
@@ -224,9 +225,12 @@ def compile_release(root: Path, source_root: Path) -> Release:
     _check_versions_and_links(pages)
     input_hashes = {"policy.md": digest(inputs["policy.md"]), "publication.csv": digest(manifest_bytes(publication))}
     page_hashes = {page.relative_path: page.page_hash for page in pages}
-    catalog = {page.relative_path: {"meta": page.meta.model_dump(mode="json"), "text": page.text,
-                                    "links": page.links, "source_ids": page.source_ids} for page in pages}
-    manifest = manifest_bytes({"schema_version": 2, "inputs": input_hashes, "pages": page_hashes, "catalog": catalog})
+    catalog = {page.relative_path: {"meta": page.meta.model_dump(mode="json"), "links": page.links,
+                                    "originals": [section.model_dump(mode="json") for section in page.originals]}
+               for page in pages}
+    introduction = sections.get((), "")
+    manifest = manifest_bytes({"schema_version": 3, "inputs": input_hashes, "pages": page_hashes,
+                               "catalog": catalog, "introduction": introduction})
     files = {source_root / name: checksum for name, checksum in input_hashes.items()}
     files.update({root / path: checksum for path, checksum in page_hashes.items()})
-    return Release(manifest, tuple(pages), MappingProxyType(files))
+    return Release(manifest, tuple(pages), MappingProxyType(files), introduction)

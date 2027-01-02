@@ -1,6 +1,7 @@
 from copy import deepcopy
 from datetime import date
 from hashlib import sha256
+import json
 import os
 from pathlib import Path
 import shutil
@@ -12,7 +13,7 @@ from unittest.mock import patch
 
 from data_tool.layout import DEFAULT_HELP_ROOT
 from wiki_tool import PolicyWiki, ROOT, read
-from wiki_tool.compiler import SOURCE_ROOT, compile_release, prepare_draft
+from wiki_tool.compiler import SOURCE_ROOT, compile_release, manifest_bytes, prepare_draft
 from wiki_tool.schema import parse_page
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
@@ -22,6 +23,10 @@ WIKI_IDS = {
     "address_change", "claim_review", "delay_claim", "domestic_parcel_exception",
     "parcel_damage", "pickup_packaging_damage", "signed_dispute", "suspected_loss",
 }
+
+
+def original_text(receipt):
+    return "\n\n".join(section["text"] for section in receipt["sections"])
 
 
 class PolicyWikiTests(unittest.TestCase):
@@ -62,6 +67,28 @@ class PolicyWikiTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "发布 ID"):
             prepare_draft(self.source_root, ["not-published"])
 
+    def test_lookup_returns_published_original_without_reading_source_again(self):
+        article, = prepare_draft(self.source_root, ["signed"])["articles"]
+        expected, = article["sections"]
+        with patch("wiki_tool.read", side_effect=AssertionError("unexpected read during lookup")):
+            receipt = self.store.lookup("signed_dispute", DAY, **SCOPE)
+            self.store.validate_receipt(receipt, **SCOPE)
+        section, = receipt["sections"]
+        self.assertEqual((section["text"], section["checksum"]), (expected["text"], expected["checksum"]))
+        self.assertEqual(section["version"], article["publication"]["version"])
+        self.assertNotIn("summary", receipt)
+        self.assertNotIn("text", receipt)
+        with self.assertRaisesRegex(ValueError, "无权访问"):
+            self.store.validate_receipt(receipt, customer=None, tenant_id="another-tenant")
+
+    def test_open_rejects_published_original_that_does_not_match_its_section_hash(self):
+        path = self.root / "release.json"
+        manifest = json.loads(path.read_bytes())
+        manifest["catalog"]["pages/signed_dispute.v1.md"]["originals"][0]["text"] += "修改原文。"
+        path.write_bytes(manifest_bytes(manifest))
+        with self.assertRaisesRegex(ValueError, "发布快照"):
+            self.load()
+
     def test_every_published_policy_section_has_a_complete_cited_wiki_body(self):
         draft = prepare_draft(self.source_root, [])
         originals = {}
@@ -75,12 +102,12 @@ class PolicyWikiTests(unittest.TestCase):
         for day, wiki_id in [(DAY, wiki_id) for wiki_id in WIKI_IDS] + [(date(2026, 6, 30), "parcel_damage")]:
             receipt = self.store.lookup(wiki_id, day, **SCOPE)
             self.store.validate_receipt(receipt, **SCOPE)
-            _, body = parse_page(receipt["text"])
+            _, body = parse_page(self.page(f"{wiki_id}.{receipt['version']}").read_text(encoding="utf-8"))
             self.assertIn(draft["introduction"], body)
-            for source in receipt["sources"]:
+            for source in receipt["sections"]:
                 key = (source["source_uri"], source["heading"])
                 original = originals[key]
-                self.assertEqual(source["checksum"], original["checksum"])
+                self.assertEqual((source["checksum"], source["text"]), (original["checksum"], original["text"]))
                 if set(body.strip().split("\n\n")).issuperset(original["text"].split("\n\n")):
                     complete.add(key)
         self.assertEqual(complete, originals.keys())
@@ -124,10 +151,10 @@ class PolicyWikiTests(unittest.TestCase):
                 result = self.store.lookup("parcel_damage", day, **SCOPE)
                 self.assertEqual((result["version"], result["status"]), (version, status))
                 self.assertEqual(result["as_of"], day.isoformat())
-                self.assertEqual(result["page_hash"], sha256(result["text"].encode()).hexdigest())
+                self.assertEqual(result["page_hash"], sha256(self.page(f"parcel_damage.{version}").read_bytes()).hexdigest())
                 self.assertEqual(result["source_uri"], f"data/knowledge/policy/wiki/pages/parcel_damage.{version}.md")
-                self.assertEqual(set(result["sources"][0]), {"source_uri", "heading", "checksum"})
-                self.assertEqual(result["sources"][0]["source_uri"], f"data/knowledge/policy/policy.md#damage-{version}")
+                self.assertEqual(set(result["sections"][0]), {"source_uri", "heading", "checksum", "version", "text"})
+                self.assertEqual(result["sections"][0]["source_uri"], f"data/knowledge/policy/policy.md#damage-{version}")
                 links = ["pickup_packaging_damage"]
                 if version == "v2":
                     links.append("domestic_parcel_exception")
@@ -137,9 +164,9 @@ class PolicyWikiTests(unittest.TestCase):
         self.assertIsNone(self.store.lookup("../policy", DAY, **SCOPE))
 
     def test_pilot_pages_retain_distinct_complete_decisions(self):
-        current = self.store.lookup("parcel_damage", DAY, **SCOPE)["text"]
-        historical = self.store.lookup("parcel_damage", date(2026, 6, 30), **SCOPE)["text"]
-        pickup = self.store.lookup("pickup_packaging_damage", DAY, **SCOPE)["text"]
+        current = original_text(self.store.lookup("parcel_damage", DAY, **SCOPE))
+        historical = original_text(self.store.lookup("parcel_damage", date(2026, 6, 30), **SCOPE))
+        pickup = original_text(self.store.lookup("pickup_packaging_damage", DAY, **SCOPE))
         for phrase in ("开箱录像有则提供，并非必填", "不代表一定赔付", "不能直接按保价金额承诺全额赔偿", "没有真实赔偿金额或到账时限"):
             self.assertIn(phrase, current)
         self.assertIn("要求外包装照片与原始开箱录像", historical)
@@ -152,15 +179,15 @@ class PolicyWikiTests(unittest.TestCase):
 
     def test_current_damage_cites_domestic_general_limits_without_changing_historical_scope(self):
         receipt = self.store.lookup("parcel_damage", DAY, **SCOPE)
-        _, body = parse_page(receipt["text"])
+        body = original_text(receipt)
         for phrase in ("寄件人授权或可供核验的订单关系证明", "若主张修理费用", "对应到该物品的维修报价或票据",
                        "且没有证据表明寄递环节造成该部分损失", "不得仅凭其中一项自动拒绝申请"):
             self.assertIn(phrase, body)
-        self.assertEqual({source["source_uri"] for source in receipt["sources"]},
+        self.assertEqual({source["source_uri"] for source in receipt["sections"]},
                          {"data/knowledge/policy/policy.md#damage-v2", "data/knowledge/policy/policy.md#cursor-policy"})
         historical = self.store.lookup("parcel_damage", date(2026, 6, 30), **SCOPE)
-        self.assertEqual({source["source_uri"] for source in historical["sources"]}, {"data/knowledge/policy/policy.md#damage-v1"})
-        self.assertNotIn("维修报价", historical["text"])
+        self.assertEqual({source["source_uri"] for source in historical["sections"]}, {"data/knowledge/policy/policy.md#damage-v1"})
+        self.assertNotIn("维修报价", original_text(historical))
 
     def test_migrated_decisions_retain_scenario_conditions(self):
         scenarios = {
@@ -181,7 +208,7 @@ class PolicyWikiTests(unittest.TestCase):
         for wiki_id, conditions in scenarios.items():
             with self.subTest(wiki_id=wiki_id):
                 receipt = self.store.lookup(wiki_id, date(2026, 1, 1), **SCOPE)
-                _, body = parse_page(receipt["text"])
+                body = original_text(receipt)
                 for condition in conditions:
                     self.assertIn(condition, body)
 
@@ -217,7 +244,7 @@ class PolicyWikiTests(unittest.TestCase):
     def test_forged_receipts_are_rejected(self):
         receipt = self.store.lookup("parcel_damage", DAY, **SCOPE)
         for key, val in (("text", "不同的正文"), ("as_of", "2026-06-30"), ("status", "DEPRECATED"),
-                         ("page_hash", "a" * 64), ("sources", []), ("acl", "customer-alice"), ("links", []),
+                         ("page_hash", "a" * 64), ("sections", []), ("acl", "customer-alice"), ("links", []),
                          ("as_of", "20260701"), ("unexpected", "extra")):
             with self.subTest(key=key), self.assertRaises(ValueError):
                 candidate = deepcopy(receipt)
@@ -321,7 +348,9 @@ class PolicyWikiTests(unittest.TestCase):
             compile_candidate.assert_called_once_with(self.root, self.source_root)
         with self.assertRaisesRegex(ValueError, "回执已失效"):
             self.store.validate_receipt(receipt, **SCOPE)
-        self.assertIn("## 关联政策", self.store.lookup("parcel_damage", DAY, **SCOPE)["text"])
+        updated = self.store.lookup("parcel_damage", DAY, **SCOPE)
+        self.assertNotEqual(updated["page_hash"], receipt["page_hash"])
+        self.assertEqual(updated["sections"], receipt["sections"])
 
     def test_unavailable_handle_recovers_after_publication(self):
         manifest = self.root / "release.json"
