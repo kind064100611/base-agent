@@ -212,15 +212,15 @@ def main() -> None:
             customer = DEFAULT_CUSTOMER if args.customer is None else args.customer
             try:
                 support = SupportKnowledge.open_prebuilt(args.rag_config, allow_unavailable=True)
-                waybills = read_waybills(support.root)
-                wiki = PolicyWiki(source_root=support.root, allow_unavailable=True,
+                waybills = read_waybills(data.facts_root)
+                wiki = PolicyWiki(allow_unavailable=True,
                                   verification_cache=args.session_db.with_name("wiki-verified.json"))
             except (OSError, ValueError) as exc:
                 parser.exit(1, f"[error]\n无法加载客服资料：{exc}\n")
             if customer and not any(item.owner == customer for item in waybills.values()):
                 parser.error("客服数据中没有当前配置的客户身份。")
             model = Gateway(args.model, catalog=data.intent_catalog(), support=support, customer=customer or None,
-                            policy_wiki=wiki)
+                            policy_wiki=wiki, waybill_root=data.facts_root)
             refresh = KnowledgeRefresh(support, wiki, lambda text: print(text, file=sys.stderr, flush=True))
             refresh.start()
         if getattr(model, "sessions", False) is None:

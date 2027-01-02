@@ -1,0 +1,3 @@
+source,executor,grain,periods,measures,filters,groups,comparisons
+sales,monthly_sql,month,month,net_sales_qty|cents,sku|region|store,region,month
+daily_sales,daily_csv,day,day|campaign|fiscal_week|fiscal_quarter,net_sales_qty|cents,sku|region|channel,channel,campaign|fiscal_week|fiscal_quarter

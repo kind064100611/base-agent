@@ -10,10 +10,12 @@ from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
+from data_tool.layout import DEFAULT_HELP_ROOT
 from wiki_tool import PolicyWiki, ROOT, read
-from wiki_tool.compiler import compile_release, prepare_draft
+from wiki_tool.compiler import SOURCE_ROOT, compile_release, prepare_draft
 from wiki_tool.schema import parse_page
 
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
 DAY = date(2026, 7, 1)
 SCOPE = dict(customer=None, tenant_id="logistics")
 WIKI_IDS = {
@@ -26,11 +28,12 @@ class PolicyWikiTests(unittest.TestCase):
     def setUp(self):
         fixture = TemporaryDirectory()
         self.addCleanup(fixture.cleanup)
-        self.source_root = Path(fixture.name) / "support"
+        self.help_root = Path(fixture.name) / "help"
+        self.source_root = Path(fixture.name) / "policy"
         self.root = self.source_root / "wiki"
         shutil.copytree(ROOT, self.root)
         for name in ("policy.md", "publication.csv"):
-            shutil.copyfile(ROOT.parent / name, self.source_root / name)
+            shutil.copyfile(SOURCE_ROOT / name, self.source_root / name)
         self.store = self.load()
 
     def load(self, **options):
@@ -66,7 +69,7 @@ class PolicyWikiTests(unittest.TestCase):
             published = article["publication"]
             for section in article["sections"]:
                 heading = " > ".join((published["heading"], *section["heading"]))
-                originals[f"data/support/policy.md#{published['id']}", heading] = section
+                originals[f"data/knowledge/policy/policy.md#{published['id']}", heading] = section
         self.assertIn("按核查当天有效的条款处理", draft["introduction"])
         complete = set()
         for day, wiki_id in [(DAY, wiki_id) for wiki_id in WIKI_IDS] + [(date(2026, 6, 30), "parcel_damage")]:
@@ -122,9 +125,9 @@ class PolicyWikiTests(unittest.TestCase):
                 self.assertEqual((result["version"], result["status"]), (version, status))
                 self.assertEqual(result["as_of"], day.isoformat())
                 self.assertEqual(result["page_hash"], sha256(result["text"].encode()).hexdigest())
-                self.assertEqual(result["source_uri"], f"data/support/wiki/pages/parcel_damage.{version}.md")
+                self.assertEqual(result["source_uri"], f"data/knowledge/policy/wiki/pages/parcel_damage.{version}.md")
                 self.assertEqual(set(result["sources"][0]), {"source_uri", "heading", "checksum"})
-                self.assertEqual(result["sources"][0]["source_uri"], f"data/support/policy.md#damage-{version}")
+                self.assertEqual(result["sources"][0]["source_uri"], f"data/knowledge/policy/policy.md#damage-{version}")
                 links = ["pickup_packaging_damage"]
                 if version == "v2":
                     links.append("domestic_parcel_exception")
@@ -154,9 +157,9 @@ class PolicyWikiTests(unittest.TestCase):
                        "且没有证据表明寄递环节造成该部分损失", "不得仅凭其中一项自动拒绝申请"):
             self.assertIn(phrase, body)
         self.assertEqual({source["source_uri"] for source in receipt["sources"]},
-                         {"data/support/policy.md#damage-v2", "data/support/policy.md#cursor-policy"})
+                         {"data/knowledge/policy/policy.md#damage-v2", "data/knowledge/policy/policy.md#cursor-policy"})
         historical = self.store.lookup("parcel_damage", date(2026, 6, 30), **SCOPE)
-        self.assertEqual({source["source_uri"] for source in historical["sources"]}, {"data/support/policy.md#damage-v1"})
+        self.assertEqual({source["source_uri"] for source in historical["sources"]}, {"data/knowledge/policy/policy.md#damage-v1"})
         self.assertNotIn("维修报价", historical["text"])
 
     def test_migrated_decisions_retain_scenario_conditions(self):
@@ -274,23 +277,22 @@ class PolicyWikiTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 reopened.validate_receipt(receipt, **SCOPE)
 
-    def test_help_publication_edits_do_not_change_wiki_release(self):
+    def test_help_edits_do_not_change_wiki_release(self):
+        shutil.copytree(DEFAULT_HELP_ROOT, self.help_root)
         manifest = self.root / "release.json"
         cache = self.source_root / "state" / "wiki-verified.json"
         approved = manifest.read_bytes()
         receipt = self.store.lookup("signed_dispute", DAY, **SCOPE)
         self.load(verification_cache=cache)
-        publication = self.source_root / "publication.csv"
+        (self.help_root / "help.md").write_text("updated help wording", encoding="utf-8")
+        publication = self.help_root / "publication.csv"
         self.replace(publication, "help-tracking,tracking,v1", "help-tracking,tracking,v2")
         with patch("wiki_tool.compiler.compile_release", side_effect=AssertionError("compiled on help edit")):
             self.store.validate_receipt(receipt, **SCOPE)
             self.assertTrue(self.store.refresh_if_changed())
             with patch("wiki_tool.read", wraps=read) as reads:
                 self.assertEqual(self.load(verification_cache=cache).lookup("signed_dispute", DAY, **SCOPE), receipt)
-                self.assertEqual([call.args[0] for call in reads.call_args_list], [manifest, publication])
-            self.replace(publication, "help-tracking,tracking,v2,2026-01-01,,logistics,public",
-                         "help-tracking,tracking,v2,2026-01-01,,logistics")
-            self.assertTrue(self.store.refresh_if_changed())
+                reads.assert_called_once_with(manifest)
         self.assertEqual(self.build(), approved)
 
     def test_build_emits_candidate_and_only_reviewed_replacement_reopens_store(self):
@@ -307,8 +309,7 @@ class PolicyWikiTests(unittest.TestCase):
             self.assertFalse(self.store.ready)
             compile_candidate.assert_called_once_with(self.root, self.source_root)
             candidate = subprocess.check_output([sys.executable, "-B", "-m", "wiki_tool", "build",
-                                                 "--root", str(self.root), "--source-root", str(self.source_root)],
-                                                cwd=ROOT.parents[2])
+                                                 "--source-root", str(self.source_root)], cwd=PROJECT_ROOT)
             self.assertNotEqual(candidate, approved)
             self.assertEqual(manifest.read_bytes(), approved)
             reviewed = manifest.with_suffix(".candidate")
@@ -355,7 +356,7 @@ class PolicyWikiTests(unittest.TestCase):
             self.build()
         with self.assertRaises(ValueError):
             self.store.validate_receipt(receipt, **SCOPE)
-        shutil.copyfile(ROOT.parent / "policy.md", self.source_root / "policy.md")
+        shutil.copyfile(SOURCE_ROOT / "policy.md", self.source_root / "policy.md")
         (self.source_root / "publication.csv").unlink()
         with self.assertRaisesRegex(ValueError, "publication.csv"):
             self.store.lookup("parcel_damage", DAY, **SCOPE)

@@ -9,6 +9,7 @@ from unittest.mock import Mock
 from agent import Report
 from agent_tools import (BUSINESS_RULE, CASE_CHECK, FINISH, GET_ASSET, MONTHLY, MY_WAYBILLS, PLAN, ROUTE,
                          SUPPORT_SEARCH, WAYBILL, WIKI_INDEX, WIKI_LOOKUP, ReportDraft, RequestTools)
+from data_tool.layout import DEFAULT_FACTS_ROOT
 from data_tool.sales import DEFAULT_DATA
 from data_tool.waybills import WAYBILLS_FILENAME
 from rag_tool.knowledge import ROOT, SupportKnowledge
@@ -21,9 +22,9 @@ POLICY_DAY = "2026-05-19"
 
 
 class KnowledgeContractTests(unittest.TestCase):
-    def tools(self, question="查政策和帮助", *, wiki=True, root=ROOT, monthly=None):
+    def tools(self, question="查政策和帮助", *, wiki=True, root=DEFAULT_FACTS_ROOT, monthly=None):
         return RequestTools(question, TODAY.year, Mock(root=DEFAULT_DATA), monthly or Mock(), today=TODAY,
-                            support=Mock(ready=False, tenant_id="logistics", root=root),
+                            support=Mock(ready=False, tenant_id="logistics", root=ROOT), waybill_root=root,
                             policy_wiki=PolicyWiki() if wiki else None, customer="customer-alice")
 
     @staticmethod
@@ -39,11 +40,11 @@ class KnowledgeContractTests(unittest.TestCase):
         help_only = [{"kind": "help", "as_of": str(TODAY)}]
         policy_only = [{"kind": "policy", "as_of": POLICY_DAY}]
         routed = self.run_tool(tools, ROUTE, intent="support_info", knowledge_targets=help_only)
-        self.assertEqual([entry["asset_id"] for entry in routed["asset_catalog"]], ["support:help"])
+        self.assertEqual([entry["asset_id"] for entry in routed["asset_catalog"]], ["ontology:support", "support:help"])
         self.assertNotIn(GET_ASSET, tools.available(tools.state))
         self.run_tool(tools, BUSINESS_RULE, rule_id="support_info")
         prior = set(tools.state.evidence)
-        for blocked in ("support:policy", "support:waybills", "metric:net_units", "help:help-claim"):
+        for blocked in ("support:policy", "support:waybills", "metric:net_sales_qty", "help:help-claim"):
             with self.subTest(blocked=blocked), self.assertRaisesRegex(ValueError, "未找到该元数据"):
                 self.run_tool(tools, GET_ASSET, asset_id=blocked)
         help_asset = self.run_tool(tools, GET_ASSET, asset_id="support:help")
@@ -51,7 +52,7 @@ class KnowledgeContractTests(unittest.TestCase):
         self.assertNotIn("evidence_id", help_asset)
         self.assertEqual(set(tools.state.evidence), prior)
         revised = self.run_tool(tools, ROUTE, intent="support_info", knowledge_targets=policy_only, revise_knowledge=True)
-        self.assertEqual([entry["asset_id"] for entry in revised["asset_catalog"]], ["support:policy"])
+        self.assertEqual([entry["asset_id"] for entry in revised["asset_catalog"]], ["ontology:support", "support:policy"])
         with self.assertRaisesRegex(ValueError, "未找到该元数据"):
             self.run_tool(tools, GET_ASSET, asset_id="support:help")
         policy = self.run_tool(tools, GET_ASSET, asset_id="support:policy")
@@ -61,8 +62,8 @@ class KnowledgeContractTests(unittest.TestCase):
         self.assertNotIn(WIKI_LOOKUP, tools.available(tools.state))
 
     def test_waybill_and_case_metadata_do_not_open_private_reads(self):
-        for route, expected in (("waybill", {"support:waybills"}),
-                                ("support_case", {"support:waybills", "support:policy", "support:case_evidence"})):
+        for route, expected in (("waybill", {"ontology:support", "support:waybills"}),
+                                ("support_case", {"ontology:support", "support:waybills", "support:policy", "support:case_evidence"})):
             with self.subTest(route=route):
                 tools = self.tools("核对这票运单")
                 result = self.run_tool(tools, ROUTE, intent=route)
@@ -72,7 +73,7 @@ class KnowledgeContractTests(unittest.TestCase):
                         self.run_tool(tools, GET_ASSET, asset_id="support:waybills")
                     self.run_tool(tools, BUSINESS_RULE, rule_id="waybill")
                 asset = self.run_tool(tools, GET_ASSET, asset_id="support:waybills")["asset"]
-                self.assertEqual(asset["details"]["data_source"], "data/support/waybills.csv")
+                self.assertEqual(asset["details"]["data_source"], "data/facts/waybills.csv")
                 self.assertFalse({MY_WAYBILLS, WAYBILL, CASE_CHECK, WIKI_LOOKUP} & tools.available(tools.state))
                 self.assertEqual(tools.state.evidence, {})
 
@@ -190,7 +191,7 @@ class KnowledgeContractTests(unittest.TestCase):
 
     def test_case_selection_comes_from_draft_even_when_list_is_not_latest(self):
         root = Path(self.enterContext(TemporaryDirectory()))
-        copyfile(ROOT / WAYBILLS_FILENAME, root / WAYBILLS_FILENAME)
+        copyfile(DEFAULT_FACTS_ROOT / WAYBILLS_FILENAME, root / WAYBILLS_FILENAME)
         tools = self.tools("我有破损包裹，可以申请补偿吗？", root=root)
         self.run_tool(tools, ROUTE, intent="support_case")
         self.plan(tools, MY_WAYBILLS, WIKI_INDEX, WIKI_LOOKUP, FINISH)

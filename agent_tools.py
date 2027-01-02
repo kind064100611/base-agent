@@ -18,10 +18,11 @@ from agent import (INHERIT_FIELDS, CampaignIssue, Intent, IntentError, PlanPrevi
                    window_sales_report)
 from campaign import PRODUCTS
 from data_tool.assets import asset_summary, load_support_assets, metadata_citation
+from data_tool.ontology import DomainModel, load_domain_models
 from data_tool.query_scope import NEEDS_BASELINE
 from data_tool.sales import BusinessData, SourceCapabilityError
 from data_tool.waybills import WAYBILL_SOURCE, Waybill, read_waybills, waybill_list_revision, waybill_revision
-from rag_tool.knowledge import (Collection, MAX_SEARCH_QUERIES, MAX_SEARCH_QUERY_LENGTH, MAX_SECTION_READ,
+from rag_tool.knowledge import (Collection, HELP_SOURCE, MAX_SEARCH_QUERIES, MAX_SEARCH_QUERY_LENGTH, MAX_SECTION_READ,
                                 SupportKnowledge)
 import tool_results as receipts
 from wiki_tool.navigation import MAX_PAGES, lookup_page, validate_directory
@@ -219,7 +220,7 @@ class BusinessRuleArgs(Args):
 
 class AssetArgs(Args):
     asset_id: Annotated[str, Field(min_length=1)] = Field(
-        description="按 catalog.asset_catalog 或路由回执 asset_catalog 的完整 ID 查询，如 metric:net_units、support:help；个人词典用 alias:<用户说的别名>。")
+        description="按 catalog.asset_catalog 或路由回执 asset_catalog 的完整 ID 查询，如 metric:net_sales_qty、support:help；个人词典用 alias:<用户说的别名>。")
 
 
 class CaseCondition(Args):
@@ -282,6 +283,7 @@ class ReportDraft:
     previous_query: dict | None = None
     knowledge_targets: tuple[dict[str, str], ...] = ()
     continued_on: str | None = None
+    ontology: dict | None = None
 
 
 class ScopeConflict(Args):
@@ -327,7 +329,6 @@ class PlanArgs(Args):
 
 EVIDENCE_VALIDATOR = receipts.validator(receipts.EVIDENCE)
 DRAFT_VALIDATOR = receipts.validator(receipts.DRAFT)
-RULE_CATALOG_VALIDATOR = receipts.validator(receipts.RULE_CATALOG)
 LOOKUP_RULE_VALIDATOR = receipts.validator(receipts.LOOKUP_RULE_DOCUMENT)
 RESULT_VALIDATORS = {
     PLAN: receipts.validator(receipts.obj(status={"const": "plan_displayed"}, requires_confirmation={"const": False},
@@ -361,16 +362,15 @@ RESULT_VALIDATORS = {
 }
 
 
-def _read_rule_file(path: Path) -> dict[str, dict]:
+def _read_rule_file(path: Path) -> dict:
     try:
-        rows = json.loads(path.read_text(encoding="utf-8"))
-        receipts.validated_json(RULE_CATALOG_VALIDATOR, rows)
+        rule = json.loads(path.read_text(encoding="utf-8"))
+        receipts.validated_json(LOOKUP_RULE_VALIDATOR, rule)
+        if rule["id"] != path.stem:
+            raise ValueError("文件名必须匹配规则 ID。")
     except (OSError, ValueError, receipts.ToolResultError) as exc:
-        raise IntentError(f"无法读取业务规则目录：{path.name}。") from exc
-    indexed = {row["id"]: row for row in rows}
-    if len(indexed) != len(rows) or indexed.keys() & (UNMATCHED_INTENTS | {SUPPORT_CASE}):
-        raise IntentError(f"业务规则目录包含重复或保留的 ID：{path.name}。")
-    return indexed
+        raise IntentError(f"无法读取业务规则：{path.name}。") from exc
+    return rule
 
 
 def report_payload(report: Report) -> dict:
@@ -440,17 +440,19 @@ class RequestTools:
                  show_model_plan: PlanPreview = lambda steps, updated: None, *, today: date | None = None,
                  aliases: dict[str, str] | None = None, support: SupportKnowledge | None = None,
                  customer: str | None = None, case_policy_day: date | None = None,
-                 policy_wiki: "PolicyWiki | None" = None):
+                 policy_wiki: "PolicyWiki | None" = None, waybill_root: Path | None = None):
         self.question, self.year, self.data = question, year, data
         self.support, self.customer = support, customer
         self.policy_wiki = policy_wiki
-        self.rule_path = data.root / "business_rules.json"
-        self.rule_scopes = {key: rule["goal"] for key, rule in _read_rule_file(self.rule_path).items()}
-        asset_path = data.root / "support_assets.csv"
+        self.waybill_root = waybill_root if waybill_root is not None else data.root / "facts"
+        self.rule_paths = {path.stem: path for path in sorted((data.root / "rules").glob("*.json"))}
+        self.rule_scopes = {key: _read_rule_file(path)["goal"] for key, path in self.rule_paths.items()}
+        asset_path = data.root / "semantics" / "support_assets.csv"
         try:
             self.support_assets = load_support_assets(asset_path) if support is not None and asset_path.is_file() else ()
+            self.domain_models = load_domain_models(data.root / "semantics" / "ontology")
         except (OSError, ValueError, csv.Error) as exc:
-            raise IntentError(f"无法读取客服元数据目录：{asset_path.name}。") from exc
+            raise IntentError("无法读取业务本体或客服元数据目录，请校验 semantics/ 下的资产。") from exc
         self.today, self.aliases = today or date.today(), aliases or {}
         self.case_policy_day = case_policy_day or self.today
         self.monthly, self.show_model_plan = monthly, show_model_plan
@@ -459,7 +461,8 @@ class RequestTools:
             StructuredTool.from_function(self.submit_plan, args_schema=PlanArgs,
                                          description="展示并记录模型拟定的工作计划，不执行工具、不等待用户确认。若回执显示缺少计划，可用已列出的可规划工具拟定计划；若拟做的动作改变，可更新计划。"),
             StructuredTool.from_function(self.get_asset, args_schema=AssetArgs,
-                                         description="精确读取适用的业务元数据或个人别名。不读取实绩、私有运单或政策和帮助正文，也不替代 get_business_rule。"
+                                         description="精确读取适用的业务本体、元数据或个人别名。本体提供概念、关系和结论所需的证据，不规定工具顺序。"
+                                                     "不读取实绩、私有运单或政策和帮助正文，也不替代 get_business_rule。"
                                                      f"每批最多查 {MAX_ASSET_LOOKUPS_PER_BATCH} 项，可与独立的窗口或适售目录查询同批。"),
             StructuredTool.from_function(self.query_sales_data, args_schema=MonthlyArgs,
                                          description="返回自然月销售汇总或已登记术语的定义。"),
@@ -920,7 +923,7 @@ class RequestTools:
         return {"status": "intent_selected", "intent": intent, "waybill_number": state.requested_waybill,
                 "knowledge_targets": list(self._knowledge_targets_wire(state)), "unavailable_evidence": gaps,
                 "continued_from": state.continued_from, "pending_prerequisite": self.pending_prerequisite(state),
-                "asset_catalog": [asset_summary(asset) for asset in self._support_asset_scope(state).values()],
+                "asset_catalog": self.ontology_catalog(intent) + [asset_summary(asset) for asset in self._support_asset_scope(state).values()],
                 "plan_capabilities": capabilities}
 
     def rule_catalog(self) -> list[dict]:
@@ -930,11 +933,11 @@ class RequestTools:
         return catalog
 
     def read_rule_receipt(self, rule_id: str) -> dict:
-        rule = _read_rule_file(self.rule_path).get(rule_id)
-        if rule is None:
+        path = self.rule_paths.get(rule_id)
+        if path is None:
             raise ValueError("当前目录找不到此规则，请发起新请求。")
-        receipts.validated_json(LOOKUP_RULE_VALIDATOR, rule)
-        source = f"data/{self.rule_path.name}#{rule_id}（{rule['version']}）"
+        rule = _read_rule_file(path)
+        source = f"data/rules/{path.name}#{rule_id}（{rule['version']}）"
         return {"status": "rule_loaded", "source": source, "rule": rule}
 
     def _loaded_rule(self) -> dict:
@@ -960,10 +963,23 @@ class RequestTools:
         return {entry.asset["asset_id"]: entry.asset for entry in self.support_assets
                 if ledger.request_intent in entry.routes and (not entry.knowledge_kind or entry.knowledge_kind in kinds)}
 
+    def _domain_model(self, route: str | None) -> DomainModel | None:
+        return next((model for model in self.domain_models if route in model.routes), None)
+
+    def ontology_catalog(self, route: str) -> list[dict]:
+        model = self._domain_model(route)
+        return [asset_summary(model.asset())] if model else []
+
     def get_asset(self, asset_id: str) -> dict:
         if GET_ASSET not in self.available(self.state):
             raise ValueError("本轮未开放业务元数据；请先匹配意图并按要求读取业务规则。")
-        if self.support is None or self.state.request_intent == "sales":
+        route = "sales" if self.support is None else self.state.request_intent
+        if asset_id.startswith("ontology:"):
+            domain = self._domain_model(route)
+            if domain is None or asset_id != f"ontology:{domain.id}":
+                raise ValueError("未找到本轮可访问的本体资产。")
+            asset = domain.asset()
+        elif route == "sales":
             asset = self.data.get_asset(asset_id, aliases=self.aliases)
         else:
             asset = self._support_asset_scope(self.state).get(asset_id)
@@ -982,7 +998,7 @@ class RequestTools:
             raise ValueError("当前无法重新核验运单资料。")
         if report.waybill_number is not None and report.status == "needs_input" and self.customer is None:
             return
-        records = read_waybills(self.support.root)
+        records = read_waybills(self.waybill_root)
         if report.waybill_list_revision is not None:
             if self.customer is None or report.waybill_list_revision != waybill_list_revision(records.values(), self.customer):
                 raise ValueError("本人名下运单列表已更新，请重新列单。")
@@ -1097,7 +1113,7 @@ class RequestTools:
         if self.customer is None:
             result = self._support_report(Report("needs_input", (), ("未绑定客户，请先从宿主配置客户身份。",), ""))
         else:
-            items = [item for item in read_waybills(self.support.root).values() if item.owner == self.customer]
+            items = [item for item in read_waybills(self.waybill_root).values() if item.owner == self.customer]
             if items:
                 result = self._waybill_facts(sorted(items, key=lambda item: item.scanned_at, reverse=True))
             else:
@@ -1122,7 +1138,7 @@ class RequestTools:
             result = self._support_report(Report("needs_input", (), ("未绑定客户，请先从宿主配置客户身份。",), "",
                                                waybill_number=number.upper()))
         else:
-            item = read_waybills(self.support.root).get(number.upper())
+            item = read_waybills(self.waybill_root).get(number.upper())
             if item is None or item.owner != self.customer:
                 result = self._support_report(Report("insufficient_data", (), ("没有找到当前客户可查看的该运单。",),
                                                    f"来源：{WAYBILL_SOURCE}。", waybill_number=number.upper()))
@@ -1215,7 +1231,7 @@ class RequestTools:
         self.state.support_searches += 1
         if not retrieval["section_pages"]:
             return self._support_report(Report("insufficient_data", (), ("没有找到达到阈值且日期有效的知识资料。",),
-                                               f"适用日期：{day}；来源：data/support/{collection}.md。", retrieval=retrieval))
+                                               f"适用日期：{day}；来源：{HELP_SOURCE}。", retrieval=retrieval))
         return self._section_report(retrieval)
 
     def _section_report(self, retrieval: dict, *, cursor_from: str | None = None) -> dict:
@@ -1343,7 +1359,7 @@ class RequestTools:
         if state.scope_id is None or skus != tuple(state.skus):
             self._discard_daily()
             state.skus, state.scope_id = skus, f"scope_{uuid4().hex}"
-        return {"status": "ok", "scope_id": state.scope_id, "skus": state.skus, "source": "data/delivery_products.csv"}
+        return {"status": "ok", "scope_id": state.scope_id, "skus": state.skus, "source": "data/facts/delivery_products.csv"}
 
     def _save_window(self, contract: dict, args: WindowArgs) -> dict:
         state = self.state
@@ -1366,7 +1382,7 @@ class RequestTools:
             self._discard_daily()
             self.state.window = None
             issue = self._record(Report("needs_input", (), ("请确认活动比较基期，例如去年同期。未读取销售实绩。",),
-                                        "来源：data/campaign_windows.csv。"))
+                                        "来源：data/facts/campaign_windows.csv。"))
             return issue
         try:
             first, last = campaign_window(self.data, event, year)
@@ -1388,7 +1404,7 @@ class RequestTools:
         except ValueError as exc:
             note = f"无法完成所请求的对比：{campaign_failure(self.data, exc).notes[0]}"
         return self._save_window({"kind": args.kind, "current": [event, str(first), str(last)], "baseline": base,
-                                  "baseline_note": note, "sources": ["data/business_terms.csv", "data/campaign_windows.csv"]}, args)
+                                  "baseline_note": note, "sources": ["data/semantics/business_terms.csv", "data/facts/campaign_windows.csv"]}, args)
 
     def _bind_rule_window(self, args: WindowArgs) -> dict:
         state = self.state
@@ -1580,5 +1596,7 @@ class RequestTools:
         else:
             body += "\n\n核验数据与来源：\n" + "\n\n".join(report.render() for report in reports.values())
         rule = None if case else self._loaded_rule() if self.support is not None else self.read_rule_receipt("sales")
+        model = self._domain_model("sales" if self.support is None else self.state.request_intent)
         return ReportDraft(Reply(status, body), reports, rule, self.state.continued_from,
-                           knowledge_targets=self._knowledge_targets_wire(self.state), continued_on=self.state.continued_on)
+                           knowledge_targets=self._knowledge_targets_wire(self.state), continued_on=self.state.continued_on,
+                           ontology=model.asset() if model else None)

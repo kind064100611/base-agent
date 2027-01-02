@@ -277,8 +277,8 @@ class CampaignSales:
                 change = "；".join(delta(metric.value(self.sales), metric.value(base), metric) for metric in self.metrics)
                 facts.append(f"两期活动窗口比较：{change}。")
         return Report("partial" if notes else "complete", tuple(facts), notes,
-                      f"来源：data/business_terms.csv、data/campaign_windows.csv、"
-                      f"data/products.csv、data/delivery_products.csv、{'、'.join(files)}。",
+                      f"来源：data/semantics/business_terms.csv、data/facts/campaign_windows.csv、"
+                      f"data/facts/products.csv、data/facts/delivery_products.csv、{'、'.join(files)}。",
                       SalesEvidence("day", self.sales.period, self.skus, "delivery", metric_values(self.sales, self.metrics),
                                     base.period if base else None, metric_values(base, self.metrics) if base else ()),
                       source_selection=selection)
@@ -345,7 +345,7 @@ def _channel_contributions(current: dict[str, Sales], baseline: dict[str, Sales]
     labels = {"store": "门店渠道", "delivery": "外卖"}
     for channel, sale in current.items():
         prior = baseline[channel]
-        diff = Sales("ok", sale.period, sale.units - prior.units, sale.cents - prior.cents)
+        diff = Sales("ok", sale.period, sale.net_sales_qty - prior.net_sales_qty, sale.cents - prior.cents)
         points, changes = {}, []
         for metric in metrics:
             change, denominator = metric.value(diff), metric.value(total_base)
@@ -378,7 +378,7 @@ def window_sales_report(data: BusinessData, window: dict, skus: Sequence[str], m
         if channel != "all":
             return channels[channel]
         return Sales("ok", next(iter(channels.values())).period,
-                     sum(row.units for row in channels.values()), sum(row.cents for row in channels.values()))
+                     sum(row.net_sales_qty for row in channels.values()), sum(row.cents for row in channels.values()))
 
     current, baseline_window = window["current"], window.get("baseline")
     kind = window["kind"]
@@ -389,7 +389,7 @@ def window_sales_report(data: BusinessData, window: dict, skus: Sequence[str], m
     title = f"{scope}｜{period_prefix}{period}"
     sources = [*window.get("sources", [])]
     if eligible_only:
-        sources.append("data/delivery_products.csv")
+        sources.append("data/facts/delivery_products.csv")
 
     def insufficient(exc: Exception) -> Report:
         issue = campaign_failure(data, exc)
@@ -507,8 +507,8 @@ def build_report(data: BusinessData, intent: Intent, aliases: dict[str, str]) ->
     contract = f"查询条件：{'、'.join(m.name for m in metrics)}｜比较基准：{basis}"
 
     def source_for(*periods: str) -> str:
-        files = "、".join(f"data/sales/{period}.csv" for period in dict.fromkeys(periods) if period in data.periods)
-        store_source = "；门店目录：data/stores.csv" if store is not None else ""
+        files = "、".join(f"data/facts/sales/{period}.csv" for period in dict.fromkeys(periods) if period in data.periods)
+        store_source = "；门店目录：data/facts/stores.csv" if store is not None else ""
         return f"来源：月销售（{files or '未找到对应月份文件'}）{store_source}。"
 
     filters = tuple(key for key, supplied in (("sku", target), ("region", region), ("store", store)) if supplied)
@@ -552,9 +552,9 @@ def build_report(data: BusinessData, intent: Intent, aliases: dict[str, str]) ->
     facts.extend(extra)
     notes = ()
     if breakdown:
-        prior = {area: {"units": units, "cents": cents} for area, units, cents in base.by_region}
-        for area, units, cents in current.by_region:
-            values = {"units": units, "cents": cents}
+        prior = {area: {"net_sales_qty": net_sales_qty, "cents": cents} for area, net_sales_qty, cents in base.by_region}
+        for area, net_sales_qty, cents in current.by_region:
+            values = {"net_sales_qty": net_sales_qty, "cents": cents}
             differences = "，".join(f"{m.name}差额 {m.format(values[m.measure] - prior[area][m.measure], signed=True)} {m.unit}" for m in metrics)
             facts.append(f"{area}：{differences}。")
         notes = (data.frameworks["why"][2],)

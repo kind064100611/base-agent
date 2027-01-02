@@ -17,7 +17,7 @@ from gateway import Gateway
 from main import main, parse_sales, session_command
 from rag_tool.knowledge import ROOT as SUPPORT_ROOT, SupportKnowledge
 from session import SessionStore
-from tests.test_agent import FixtureNeuralSearch, edit_waybill_fixture, finish, text_message, tool_message
+from tests.test_agent import FixtureNeuralSearch, copy_waybill_fixture, edit_waybill_fixture, finish, text_message, tool_message
 from wiki_tool import PolicyWiki
 
 
@@ -148,7 +148,8 @@ class ReviewIntegrationTests(unittest.TestCase):
         self.send.side_effect = [
             route, text_message("先在页面找附件按钮。"), route,
             tool_message((BUSINESS_RULE, {"rule_id": "support_info"})), text_message("在这里直接上传。"),
-            tool_message((GET_ASSET, {"asset_id": "support:help"})), plan(SUPPORT_SEARCH),
+            tool_message((GET_ASSET, {"asset_id": "ontology:support"}), (GET_ASSET, {"asset_id": "support:help"})),
+            plan(SUPPORT_SEARCH),
             tool_message((SUPPORT_SEARCH, {"collection": "help", "queries": ["售后材料上传"]})),
             finish("e1", narrative="在帮助入口选售后材料、运单和问题类型，到经身份验证的页面上传照片或凭证。"), verdict(),
         ]
@@ -161,6 +162,7 @@ class ReviewIntegrationTests(unittest.TestCase):
         self.assertNotIn("上传后保留受理编号", reply.text)
         audit = json.loads(self.send.call_args.kwargs["messages"][0]["content"])
         page, = audit["evidence"]["e1"]["retrieval"]["section_pages"]
+        self.assertEqual(audit["ontology"]["asset_id"], "ontology:support")
         self.assertTrue(any("上传后保留受理编号" in chunk["text"] for chunk in page["chunks"]))
         search.assert_called_once()
         routed = json.loads(self.send.call_args_list[1].kwargs["messages"][-1]["content"][0]["content"])
@@ -172,9 +174,9 @@ class ReviewIntegrationTests(unittest.TestCase):
         self.assertEqual(duplicate["status"], "not_executed")
         self.assertIn(BUSINESS_RULE, duplicate["reason"])
         self.assertIn(PLAN, self.send.call_args_list[5].kwargs["messages"][-1]["content"])
-        metadata = json.loads(self.send.call_args_list[6].kwargs["messages"][-1]["content"][0]["content"])
-        self.assertEqual(metadata["asset"]["asset_id"], "support:help")
-        self.assertNotIn("evidence_id", metadata)
+        metadata = [json.loads(block["content"]) for block in self.send.call_args_list[6].kwargs["messages"][-1]["content"]]
+        self.assertCountEqual([item["asset"]["asset_id"] for item in metadata], ["ontology:support", "support:help"])
+        self.assertTrue(all("evidence_id" not in item for item in metadata))
         self.assertNotIn("support_assets.csv", reply.text)
 
     def test_drifted_help_receipt_is_not_replayed_before_next_model_turn(self):
@@ -235,10 +237,10 @@ class ReviewIntegrationTests(unittest.TestCase):
 
     def test_revoked_waybill_cannot_be_replayed_from_saved_session(self):
         directory = Path(self.enterContext(TemporaryDirectory()))
-        root = copytree(SUPPORT_ROOT, directory / "support")
+        root = copy_waybill_fixture(directory / "facts")
         store = SessionStore(directory / "session.sqlite3")
         self.addCleanup(store.close)
-        gateway = self.gateway(support=self.support(root), customer="customer-alice")
+        gateway = self.gateway(support=self.support(), customer="customer-alice", waybill_root=root)
         gateway.sessions, gateway.session_id = store, "owner-change"
         self.send.side_effect = [
             tool_message((ROUTE, {"intent": "waybill", "waybill_number": "WB-1003"})),

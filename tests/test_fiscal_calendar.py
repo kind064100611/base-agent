@@ -48,7 +48,7 @@ class FiscalWindowToolTests(unittest.TestCase):
         self.assertEqual(result["status"], "partial")
         report = result["report"]
         self.assertIn("无法确认经营原因", "".join(report["notes"]))
-        self.assertIn("data/daily_sales/2026-12-27.csv", report["source"])
+        self.assertIn("data/facts/daily_sales/2026-12-27.csv", report["source"])
         evidence = report["sales"]
         self.assertEqual({m["name"]: m["integer"] for m in evidence["current"]}, {"净销量": 898, "净销售额": 898000})
         self.assertEqual({m["name"]: m["integer"] for m in evidence["baseline"]}, {"净销量": 944, "净销售额": 944000})

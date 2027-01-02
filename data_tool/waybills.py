@@ -13,7 +13,7 @@ from .csv_io import csv_rows
 
 
 WAYBILLS_FILENAME = "waybills.csv"
-WAYBILL_SOURCE = f"data/support/{WAYBILLS_FILENAME}"
+WAYBILL_SOURCE = f"data/facts/{WAYBILLS_FILENAME}"
 ProofRef = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
 
 

@@ -38,7 +38,7 @@ SALES = obj(grain={"enum": ["day", "month", "fiscal_week", "fiscal_quarter"]}, p
             comparison_period=nullable(TEXT), baseline=array(METRIC), store=nullable(TEXT), region=nullable(TEXT),
             by_channel=nullable(obj(store=CHANNEL_EVIDENCE, delivery=CHANNEL_EVIDENCE)), comparison=nullable(COMPARISON))
 HASH = {"type": "string", "pattern": "^[0-9a-f]{64}$"}
-ASSET_KIND = {"enum": ["metric", "source", "table", "analysis", "alias", "support"]}
+ASSET_KIND = {"enum": ["metric", "source", "table", "analysis", "alias", "support", "ontology"]}
 ASSET_SUMMARY = obj(asset_id=NONEMPTY, kind=ASSET_KIND, name=NONEMPTY, aliases=array(NONEMPTY))
 ASSET_REF = obj(asset_id=NONEMPTY, source=NONEMPTY, revision=HASH)
 ASSET = obj(**ASSET_REF["properties"], kind=ASSET_KIND, name=NONEMPTY, aliases=array(NONEMPTY),
@@ -55,7 +55,6 @@ KNOWLEDGE_GAP = {**obj(kind=KNOWLEDGE_KIND, as_of=DATE, reason={"enum": ["backen
                  "if": {"properties": {"reason": {"const": "search_limit"}}},
                  "then": {"properties": {"kind": {"const": "help"}}}}
 WAYBILL_NUMBER = {"type": "string", "pattern": "^WB-[0-9]{4}$"}
-RULE_CATALOG = array({"type": "object", "properties": {"id": RULE_ID, "goal": NONEMPTY}, "required": ["id", "goal"]}, 1)
 LOOKUP_RULE_DOCUMENT = obj(id={"enum": ["sales", "waybill", "support_info"]}, version=NONEMPTY, goal=NONEMPTY,
                            requirements=array(NONEMPTY, 1))
 BUSINESS_RULE = obj(status={"const": "rule_loaded"}, source=NONEMPTY, rule=LOOKUP_RULE_DOCUMENT)

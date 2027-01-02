@@ -1,6 +1,7 @@
 import csv
 from datetime import date
 from pathlib import Path
+import sqlite3
 from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
@@ -13,9 +14,11 @@ class RAGReleaseTests(unittest.TestCase):
     today = date(2026, 12, 30)
 
     def setUp(self):
-        self.root = Path(self.enterContext(TemporaryDirectory()))
-        self.index = self.root / ".business-state" / "help.sqlite3"
-        self.config = self.root / "rag.json"
+        base = Path(self.enterContext(TemporaryDirectory()))
+        self.root = base / "help"
+        self.root.mkdir()
+        self.index = base / ".business-state" / "help.sqlite3"
+        self.config = base / "rag.json"
         self.config.write_text("{}", encoding="utf-8")
         self.models = BatchSearchModels({"needle": {"needle": 0.9}})
         self.kwargs = {"root": self.root, "index_path": self.index, "models": self.models}
@@ -69,6 +72,7 @@ class RAGReleaseTests(unittest.TestCase):
             embed.assert_called_once_with(["needle"], query=True)
         self.assertEqual(receipt["matches"][0]["lexical_rank"], 1)
         self.assertEqual(receipt["matches"][0]["vector_rank"], 1)
+        self.assertEqual(receipt["matches"][0]["source_uri"], "data/knowledge/help/help.md#manual")
 
     def test_model_revision_mismatch_requires_explicit_rebuild(self):
         self.build()
@@ -80,15 +84,34 @@ class RAGReleaseTests(unittest.TestCase):
             kb = self.open(allow_unavailable=True)
             self.assertFalse(kb.ready)
 
+    def test_legacy_index_requires_explicit_rebuild_for_new_citations(self):
+        self.build()
+        db = sqlite3.connect(self.index)
+        try:
+            with db:
+                db.execute("UPDATE manifest SET data = json_set(data, '$.version', 1)")
+                db.execute("UPDATE documents SET data = json_set(data, '$.source', 'data/support/help.md#manual')")
+        finally:
+            db.close()
+        with (patch.object(knowledge, "build_index", side_effect=AssertionError("unexpected rebuild")),
+              self.assertRaisesRegex(knowledge.RAGSetupError, "python -m rag_tool build")):
+            self.open()
+        self.build()
+        self.assertEqual(self.search(self.open())["matches"][0]["source_uri"], "data/knowledge/help/help.md#manual")
+
     def test_policy_only_changes_do_not_rebuild_or_invalidate_help(self):
         self.build()
         kb = self.open()
         receipt = self.search(kb)
         old_inode = self.index.stat().st_ino
-        (self.root / "policy.md").write_text("new policy wording", encoding="utf-8")
-        with (self.root / "publication.csv").open("a", encoding="utf-8", newline="") as file:
-            csv.writer(file).writerow(["policy", "New version", "unrelated-policy", "claims", "v2",
-                                       "2026-12-30", "", "logistics", "public"])
+        policy_root = self.root.with_name("policy")
+        policy_root.mkdir()
+        (policy_root / "policy.md").write_text("new policy wording", encoding="utf-8")
+        with (policy_root / "publication.csv").open("w", encoding="utf-8", newline="") as file:
+            writer = csv.writer(file)
+            writer.writerow(knowledge.PUBLICATION_COLUMNS)
+            writer.writerow(["policy", "New version", "unrelated-policy", "claims", "v2",
+                             "2026-12-30", "", "logistics", "public"])
         with patch.object(knowledge, "build_index", side_effect=AssertionError("unexpected rebuild")):
             kb.validate_retrieval(receipt, None)
             self.assertTrue(kb.ready)

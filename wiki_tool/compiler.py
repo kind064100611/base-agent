@@ -10,10 +10,14 @@ import re
 from types import MappingProxyType
 from typing import Mapping
 
+from data_tool.layout import DEFAULT_DATA, DEFAULT_POLICY_ROOT
+
 from .schema import PageMetadata, iso_day, parse_page
 
-SOURCE_ROOT = Path(__file__).resolve().parents[1] / "data" / "support"
+SOURCE_ROOT = DEFAULT_POLICY_ROOT
 ROOT = SOURCE_ROOT / "wiki"
+POLICY_SOURCE = (SOURCE_ROOT / "policy.md").relative_to(DEFAULT_DATA.parent).as_posix()
+WIKI_SOURCE = ROOT.relative_to(DEFAULT_DATA.parent).as_posix()
 MANIFEST = "release.json"
 COLUMNS = ["collection", "heading", "id", "topic", "version", "effective_at", "expires_at", "tenant_id", "acl"]
 LINKS = re.compile(r"\[\[([^\[\]\n]+)\]\]")

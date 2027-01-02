@@ -1,0 +1,26 @@
+{
+  "id": "sales",
+  "name": "销售问数本体",
+  "routes": ["sales"],
+  "concepts": [
+    {"id": "product", "name": "商品", "definition": "以登记的 SKU 标识；品类和别名不是额外的销售记录。"},
+    {"id": "category", "name": "品类", "definition": "由品类目录维护 SKU 成员。"},
+    {"id": "store", "name": "门店", "definition": "以门店目录登记的唯一门店号标识。门店和门店成交渠道不是同一个维度。"},
+    {"id": "region", "name": "地区", "definition": "业务地区；所属门店以主数据为准。"},
+    {"id": "channel", "name": "成交渠道", "definition": "记录实际成交方式，不表示商品是否具备外卖资格。"},
+    {"id": "period", "name": "查询窗口", "definition": "起止日期及粒度；活动日历是窗口来源，财务周期以业务规则为准。"},
+    {"id": "metric", "name": "指标", "definition": "度量、单位和计算口径由指标目录定义。"},
+    {"id": "sale_receipt", "name": "销售实绩回执", "definition": "登记来源在指定范围内计算的结果，附实际读取的文件和数据覆盖情况。"}
+  ],
+  "relations": [
+    {"subject": "category", "predicate": "contains", "object": "product"},
+    {"subject": "store", "predicate": "belongs_to", "object": "region"},
+    {"subject": "sale_receipt", "predicate": "measures", "object": "metric"},
+    {"subject": "sale_receipt", "predicate": "covers", "object": "period"},
+    {"subject": "sale_receipt", "predicate": "filtered_by", "object": "channel"}
+  ],
+  "evidence": [
+    {"conclusion": "报告本期销售实绩", "requires": ["period", "metric", "sale_receipt"], "boundary": "证据要覆盖原问的对象、粒度、地区与渠道；不能将缺行当成零。"},
+    {"conclusion": "报告变化及渠道贡献", "requires": ["period", "metric", "sale_receipt", "channel"], "boundary": "核对本期与基期的可比范围；渠道贡献不是经营因果。"}
+  ]
+}

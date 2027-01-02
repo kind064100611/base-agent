@@ -7,7 +7,8 @@ from threading import RLock
 from types import MappingProxyType
 
 from . import compiler
-from .compiler import MANIFEST, ROOT, SOURCE_ROOT, Page, Release, digest, manifest_bytes, publication_digest, read
+from .compiler import (MANIFEST, POLICY_SOURCE, ROOT, SOURCE_ROOT, WIKI_SOURCE, Page, Release, digest, manifest_bytes,
+                       publication_digest, read)
 from .schema import ReleaseManifest, iso_day
 
 __all__ = ["PolicyWiki", "ROOT"]
@@ -271,9 +272,9 @@ class PolicyWiki:
             **page.index_entry(),
             **meta.model_dump(include={"version", "effective_from", "effective_to", "status", "tenant_id", "acl"}),
             "as_of": day.isoformat(),
-            "source_uri": f"data/support/wiki/{page.relative_path}",
+            "source_uri": f"{WIKI_SOURCE}/{page.relative_path}",
             "page_hash": page.page_hash,
-            "sources": [{"source_uri": f"data/support/policy.md#{source_id}",
+            "sources": [{"source_uri": f"{POLICY_SOURCE}#{source_id}",
                          "heading": " > ".join(meta.source_path(source)),
                          "checksum": source.checksum} for source, source_id in zip(meta.sources, page.source_ids)],
             "text": page.text,

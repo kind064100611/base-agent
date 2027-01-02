@@ -1,4 +1,4 @@
-{"question":"净销量是什么意思？","intent":{"kind":"definition","term":"净销量"},"status":"complete","contains":["减退货件数","data/metrics.csv#net_units@"]}
+{"question":"净销量是什么意思？","intent":{"kind":"definition","term":"净销量"},"status":"complete","contains":["减退货件数","data/semantics/metrics.csv#net_sales_qty@"]}
 {"question":"给我解释净销售额","intent":{"kind":"definition","term":"净销售额"},"status":"complete","contains":["扣除退款","人民币"]}
 {"question":"同比怎么算？","intent":{"kind":"definition","term":"同比"},"status":"complete","contains":["去年同一期间","基期为零"]}
 {"question":"环比是怎么定义的？","intent":{"kind":"definition","term":"环比"},"status":"complete","contains":["上一个期间"]}

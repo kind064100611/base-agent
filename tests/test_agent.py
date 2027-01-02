@@ -7,7 +7,7 @@ from io import StringIO
 import json
 import os
 from pathlib import Path
-from shutil import copytree
+from shutil import copyfile, copytree
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
@@ -22,6 +22,7 @@ from agent import Agent, Intent, ModelBudgetExceeded, ModelError, Reply, build_r
 from agent_tools import (CASE_CHECK, FINISH, GET_ASSET, MONTHLY, MY_WAYBILLS, PLAN, PRODUCTS, ROUTE, SALES, SUPPORT_SEARCH,
                          WAYBILL, WINDOW, WIKI_INDEX, WIKI_LOOKUP, BUSINESS_RULE, ReportReview, RequestTools, ToolState)
 from campaign import CampaignPlan
+from data_tool.layout import DEFAULT_FACTS_ROOT, DEFAULT_POLICY_ROOT
 from data_tool.sales import DAILY_COLUMNS, DEFAULT_DATA, BusinessData, SourceCapabilityError
 from gateway import MAX_ROUNDS, Gateway
 from main import command, main, session_command
@@ -71,6 +72,12 @@ def latest_receipt(messages):
     return json.loads(messages[-1]["content"][0]["content"])
 
 
+def copy_waybill_fixture(root):
+    root.mkdir()
+    copyfile(DEFAULT_FACTS_ROOT / WAYBILLS_FILENAME, root / WAYBILLS_FILENAME)
+    return root
+
+
 @contextmanager
 def edit_waybill_fixture(root):
     path = root / WAYBILLS_FILENAME
@@ -101,21 +108,21 @@ def plan_call():
 
 
 def add_campaign_baseline(data):
-    with (data.root / "campaign_windows.csv").open("a", encoding="utf-8") as handle:
+    with (data.root / "facts" / "campaign_windows.csv").open("a", encoding="utf-8") as handle:
         handle.write("立秋第一杯奶茶,2025,2025-08-07,2025-08-07\n")
     rows = [",".join(DAILY_COLUMNS)]
     for sku, product in data.products.items():
         if product.launch_month <= "2025-08":
             for region in data.regions:
-                units, cents = ({"MT01": (99, 9900), "MT02": (10, 28000)}.get(sku, (0, 0))
+                net_sales_qty, cents = ({"MT01": (99, 9900), "MT02": (10, 28000)}.get(sku, (0, 0))
                                 if region == "华东" else (0, 0))
-                rows.extend([f"{sku},{product.name},{region},false,0,0", f"{sku},{product.name},{region},true,{units},{cents}"])
-    (data.root / "daily_sales" / "2025-08-07.csv").write_text("\n".join(rows) + "\n", encoding="utf-8")
+                rows.extend([f"{sku},{product.name},{region},false,0,0", f"{sku},{product.name},{region},true,{net_sales_qty},{cents}"])
+    (data.root / "facts" / "daily_sales" / "2025-08-07.csv").write_text("\n".join(rows) + "\n", encoding="utf-8")
 
 
 def copy_iso_week_sales(root):
     copytree(DEFAULT_DATA, root)
-    sales = root / "daily_sales"
+    sales = root / "facts" / "daily_sales"
     # Keep the synthetic two-week totals but align the copies to Monday–Sunday.
     for offset in range(14):
         day = date(2026, 12, 10) + timedelta(days=offset)
@@ -212,7 +219,7 @@ class BusinessCLITest(unittest.TestCase):
 
         text = output.getvalue()
         self.assertIn("[complete]\n全部商品｜立秋第一杯奶茶｜2026-08-07 至 2026-08-09｜全渠道", text)
-        self.assertIn("data/daily_sales/2026-08-09.csv", text)
+        self.assertIn("data/facts/daily_sales/2026-08-09.csv", text)
         self.assertIn("[complete]\n净销量：", text)
         self.assertEqual(model.interpret.call_count, 2)
 
@@ -315,8 +322,8 @@ class CampaignDeliveryTests(unittest.TestCase):
             observed = latest_receipt(messages)
             report = observed["report"]
             self.assertIn("适售商品｜外卖｜立秋第一杯奶茶（2026-08-07 至 2026-08-09）", report["facts"])
-            units, cents = (metric["integer"] for metric in report["sales"]["current"])
-            return finish(observed["evidence_id"], narrative=f"适售商品外卖净销量 {units} 件，净销售额 {cents / 100:,.2f} 元。")
+            net_sales_qty, cents = (metric["integer"] for metric in report["sales"]["current"])
+            return finish(observed["evidence_id"], narrative=f"适售商品外卖净销量 {net_sales_qty} 件，净销售额 {cents / 100:,.2f} 元。")
 
         send.side_effect = respond
         with (TemporaryDirectory() as session_dir,
@@ -339,7 +346,7 @@ class CampaignDeliveryTests(unittest.TestCase):
         self.assertNotIn("执行计划（自动执行）", output.getvalue())
         self.assertIn(f"[complete]\n{narrative}", output.getvalue())
         self.assertEqual(output.getvalue().count(narrative), 1, "候选正文不能在审核前的工具请求中显示")
-        self.assertIn("data/daily_sales/2026-08-09.csv", output.getvalue())
+        self.assertIn("data/facts/daily_sales/2026-08-09.csv", output.getvalue())
 
     def test_delivery_question_does_not_narrow_the_next_product_question(self):
         data = BusinessData()
@@ -365,8 +372,8 @@ class CampaignDeliveryTests(unittest.TestCase):
                     products = next(result["scope_id"] for result in observations if "scope_id" in result)
                     return tool_message((SALES, {"window_id": window, "scope_id": products, "channel": "delivery"}))
                 observed = latest_receipt(messages)
-                units = observed["report"]["sales"]["current"][0]["integer"]
-                return finish(observed["evidence_id"], narrative=f"活动期间外卖净销量 {units} 件。")
+                net_sales_qty = observed["report"]["sales"]["current"][0]["integer"]
+                return finish(observed["evidence_id"], narrative=f"活动期间外卖净销量 {net_sales_qty} 件。")
             self.assertEqual(payload["question"], second)
             self.assertIsNone(payload["previous"])
             if len(messages) == 1:
@@ -483,7 +490,7 @@ class CampaignDeliveryTests(unittest.TestCase):
     def test_campaign_delivery_includes_actual_sales_outside_eligibility_catalogue(self):
         root = Path(self.enterContext(TemporaryDirectory())) / "data"
         copytree(DEFAULT_DATA, root)
-        path = root / "daily_sales" / "2026-08-07.csv"
+        path = root / "facts" / "daily_sales" / "2026-08-07.csv"
         before = path.read_text(encoding="utf-8")
         recorded = "CF01,经典美式,华东,true,0,0"
         self.assertIn(recorded, before)
@@ -553,11 +560,11 @@ class CampaignDeliveryTests(unittest.TestCase):
             agent = Agent(None, data)
             campaign = "/campaign 秋奶 2026"
             self.assertIn("净销量 42 件", command(agent, campaign).text)
-            window = root / "campaign_windows.csv"
+            window = root / "facts" / "campaign_windows.csv"
             window.write_text("event,year,start_date,end_date\n立秋第一杯奶茶,2026,2026-08-07,2026-08-08\n",
                               encoding="utf-8")
             self.assertIn("净销量 35 件；净销售额 892.00 元", command(agent, campaign).text)
-            (root / "delivery_products.csv").write_text("sku\nMT02\n", encoding="utf-8")
+            (root / "facts" / "delivery_products.csv").write_text("sku\nMT02\n", encoding="utf-8")
             self.assertIn("净销量 13 件；净销售额 364.00 元", command(agent, campaign).text)
             absent = command(agent, "/campaign 秋奶 2027")
             self.assertEqual(absent.status, "insufficient_data")
@@ -570,7 +577,7 @@ class CampaignDeliveryTests(unittest.TestCase):
             data = BusinessData(root)
             self.addCleanup(data.db.close)
             agent = Agent(None, data)
-            daily = root / "daily_sales" / "2026-08-09.csv"
+            daily = root / "facts" / "daily_sales" / "2026-08-09.csv"
             daily.write_text(",".join(DAILY_COLUMNS) + "\n", encoding="utf-8")
             incomplete = command(agent, "/campaign 秋奶 2026")
             self.assertEqual(incomplete.status, "insufficient_data")
@@ -579,7 +586,7 @@ class CampaignDeliveryTests(unittest.TestCase):
             daily.unlink()
             blocked = command(agent, "/campaign 秋奶 2026")
             self.assertEqual(blocked.status, "insufficient_data")
-            self.assertIn("缺少 data/daily_sales/2026-08-09.csv", blocked.text)
+            self.assertIn("缺少 data/facts/daily_sales/2026-08-09.csv", blocked.text)
             self.assertNotIn("净销量", blocked.text)
 
     def test_invalid_tool_batches_and_unparsed_year_do_not_run(self):
@@ -631,7 +638,7 @@ class CampaignDeliveryTests(unittest.TestCase):
         with TemporaryDirectory() as directory:
             root = Path(directory) / "data"
             copytree(DEFAULT_DATA, root)
-            (root / "campaign_windows.csv").write_text("wrong_header\n", encoding="utf-8")
+            (root / "facts" / "campaign_windows.csv").write_text("wrong_header\n", encoding="utf-8")
             data = BusinessData(root)
             self.addCleanup(data.db.close)
             client = Mock()
@@ -642,7 +649,7 @@ class CampaignDeliveryTests(unittest.TestCase):
             self.assertEqual(agent.ask("秋奶外卖卖了多少？").status, "error")
             outcome = send.call_args.kwargs["messages"][-1]["content"][0]
             self.assertTrue(outcome["is_error"])
-            self.assertIn("data/campaign_windows.csv", outcome["content"])
+            self.assertIn("data/facts/campaign_windows.csv", outcome["content"])
             self.assertNotIn(directory, outcome["content"])
 
     def test_requested_product_and_comparison_use_one_sales_tool_call(self):
@@ -685,7 +692,7 @@ class CampaignDeliveryTests(unittest.TestCase):
     def test_previous_registered_campaign_is_not_the_same_as_previous_year(self):
         root = Path(self.enterContext(TemporaryDirectory())) / "data"
         copytree(DEFAULT_DATA, root)
-        with (root / "campaign_windows.csv").open("a", encoding="utf-8") as handle:
+        with (root / "facts" / "campaign_windows.csv").open("a", encoding="utf-8") as handle:
             handle.write("立秋第一杯奶茶,2022,2022-08-07,2022-08-07\n"
                          "立秋第一杯奶茶,2024,2024-08-07,2024-08-08\n")
         data = BusinessData(root)
@@ -703,7 +710,7 @@ class CampaignDeliveryTests(unittest.TestCase):
         with TemporaryDirectory() as directory:
             root = Path(directory) / "data"
             copytree(DEFAULT_DATA, root)
-            asset = root / "business_terms.csv"
+            asset = root / "semantics" / "business_terms.csv"
             original = asset.read_text(encoding="utf-8").replace("秋奶|", "秋奶|AUTUMN|", 1)
             asset.write_text(original, encoding="utf-8")
             data = BusinessData(root)
@@ -722,7 +729,7 @@ class FiscalWeekTests(unittest.TestCase):
     CURRENT_ONLY = {"kind": "fiscal_week", "current": CURRENT}
     ARGS = {**CURRENT_ONLY, "comparison": "previous_period", "baseline": BASELINE}
     SALES_ARGS = {"region": "华东", "channel": "all", "breakdown": True}
-    SOURCE = "data/business_rules.json#sales（v5）"
+    SOURCE = "data/rules/sales.json#sales（v5）"
 
     def setUp(self):
         root = Path(self.enterContext(TemporaryDirectory())) / "data"
@@ -818,8 +825,8 @@ class FiscalWeekTests(unittest.TestCase):
         self.assertEqual({call.kwargs["region"] for call in reads.call_args_list}, {"华东"})
         self.assertIn("外卖对净销售额变化贡献 -12.00 个百分点；无法确认经营原因", report.text)
         self.assertIn(self.SOURCE, report.text)
-        self.assertIn("data/daily_sales/2026-12-07.csv", report.text)
-        self.assertIn("data/daily_sales/2026-12-20.csv", report.text)
+        self.assertIn("data/facts/daily_sales/2026-12-07.csv", report.text)
+        self.assertIn("data/facts/daily_sales/2026-12-20.csv", report.text)
         audit = json.loads(self.send.call_args.kwargs["messages"][0]["content"])
         receipt = audit["evidence"]["e1"]
         facts = "\n".join(receipt["facts"])
@@ -1043,10 +1050,10 @@ class FiscalWeekTests(unittest.TestCase):
         answer = tools.invoke(SALES, {"window_id": scope["window_id"], **self.SALES_ARGS})
         self.assertEqual(answer["status"], "insufficient_data")
         self.assertIsNone(answer["report"]["sales"])
-        self.assertIn("data/daily_sales/2026-12-07.csv", answer["report"]["notes"][0])
+        self.assertIn("data/facts/daily_sales/2026-12-07.csv", answer["report"]["notes"][0])
 
     def test_missing_regional_row_blocks_comparison(self):
-        partition = self.data.root / "daily_sales" / "2026-12-20.csv"
+        partition = self.data.root / "facts" / "daily_sales" / "2026-12-20.csv"
         lines = partition.read_text(encoding="utf-8").splitlines()
         partition.write_text("\n".join(lines[:1] + lines[2:]) + "\n", encoding="utf-8")
         tools = RequestTools(self.QUESTION, 2026, self.data, Mock(), today=self.TODAY)
@@ -1080,9 +1087,9 @@ class DailyDataTests(unittest.TestCase):
         day = date(2026, 6, 7)
         skus = tuple(self.data.products)
         channels, _ = self.data.daily_by_channel(day, day, skus)
-        self.assertEqual((channels["delivery"].units, channels["delivery"].cents), (29, 54_100))
+        self.assertEqual((channels["delivery"].net_sales_qty, channels["delivery"].cents), (29, 54_100))
         all_sales, _ = self.data.daily_sales(day, day, skus)
-        self.assertEqual((all_sales.units, all_sales.cents), (76, 138_620))
+        self.assertEqual((all_sales.net_sales_qty, all_sales.cents), (76, 138_620))
         tools = RequestTools("2026年 6月7日，外卖卖了多少？", 2026, self.data, Mock())
         result = tools.invoke(SALES, {"day": "2026-06-07", "channel": "delivery"})
         self.assertEqual(result["status"], "complete")
@@ -1091,7 +1098,7 @@ class DailyDataTests(unittest.TestCase):
     def test_daily_scope_uses_structured_arguments_not_mentions_in_the_question(self):
         day = "2026-06-07"
         all_skus = tuple(self.data.products)
-        for question, scope, skus, units in (
+        for question, scope, skus, net_sales_qty in (
             (f"{day} 查华南销量，华东不查。", {"region": "华南"}, all_skus, 32),
             (f"{day} 看全部商品的销量，美式只是举例。", {}, all_skus, 76),
             (f"只查 {day}，不查 2026-08-07 的美式销量。", {"product": "CF01"}, ("CF01",), 8),
@@ -1105,8 +1112,8 @@ class DailyDataTests(unittest.TestCase):
                 self.assertEqual((sales["grain"], sales["period"], sales["region"], sales["channel"]),
                                  ("day", day, scope.get("region"), "all"))
                 self.assertEqual(tuple(sales["skus"]), skus)
-                self.assertEqual(sales["current"][0]["integer"], units)
-                self.assertIn(f"data/daily_sales/{day}.csv", report["source"])
+                self.assertEqual(sales["current"][0]["integer"], net_sales_qty)
+                self.assertIn(f"data/facts/daily_sales/{day}.csv", report["source"])
                 self.assertNotIn("2026-08-07", report["source"])
 
     def test_daily_reader_rejects_invalid_delivery_flag_or_mislabeled_sku(self):
@@ -1115,7 +1122,7 @@ class DailyDataTests(unittest.TestCase):
             copytree(DEFAULT_DATA, root)
             data = BusinessData(root)
             self.addCleanup(data.db.close)
-            path = root / "daily_sales" / "2026-06-07.csv"
+            path = root / "facts" / "daily_sales" / "2026-06-07.csv"
             original = path.read_text(encoding="utf-8")
             row = "A01,晨光拿铁,华东,false"
             self.assertIn(row, original)
@@ -1134,8 +1141,8 @@ class DailyDataTests(unittest.TestCase):
         self.assertIn("全渠道", all_channels.text)
         self.assertIn("净销量 28 件；净销售额 784.00 元", all_channels.text)
         self.assertIn("净销量 13 件；净销售额 364.00 元", delivery.text)
-        self.assertIn("data/daily_sales/2026-08-07.csv", all_channels.text)
-        self.assertIn("data/daily_sales/2026-08-07.csv", delivery.text)
+        self.assertIn("data/facts/daily_sales/2026-08-07.csv", all_channels.text)
+        self.assertIn("data/facts/daily_sales/2026-08-07.csv", delivery.text)
 
 
 class ToolResultTests(unittest.TestCase):
@@ -1159,11 +1166,11 @@ class ToolResultTests(unittest.TestCase):
     def test_tool_receipt_schemas_reject_missing_fields_bad_dates_and_wrong_shapes(self):
         tools = RequestTools("秋奶外卖卖了多少？", 2026, self.data, Mock())
         for tool, params, output in (
-            (PRODUCTS, {}, {"status": "ok", "skus": ["MT01"], "source": "data/delivery_products.csv"}),
+            (PRODUCTS, {}, {"status": "ok", "skus": ["MT01"], "source": "data/facts/delivery_products.csv"}),
             (WINDOW, {"kind": "campaign", "event": "秋奶", "year": 2026}, {
                 "status": "ok", "window_id": "window_" + "0" * 32, "kind": "campaign",
                 "current": ["秋奶", "2026-08-40", "2026-08-09"], "baseline": None,
-                "baseline_note": None, "sources": ["data/campaign_windows.csv"], "comparison": None,
+                "baseline_note": None, "sources": ["data/facts/campaign_windows.csv"], "comparison": None,
             }),
             (PLAN, {"steps": [{"tools": [WINDOW], "action": "查日期。"}]}, {
                 "status": "plan_displayed", "requires_confirmation": False, "steps": ["查日期。"],
@@ -1378,7 +1385,7 @@ class SupportRAGTests(unittest.TestCase):
         self.assertFalse(any(hit["document_id"] == "private-help" for hit in denied["candidates"]))
         match = allowed["matches"][0]
         self.assertEqual((match["document_id"], match["acl"]), ("private-help", "customer-alice"))
-        self.assertEqual(match["source_uri"], "data/support/help.md#private-help")
+        self.assertEqual(match["source_uri"], "data/knowledge/help/help.md#private-help")
         self.assertEqual(len(match["document_hash"]), 64)
         self.assertEqual(len(match["checksum"]), 64)
         self.assertEqual({chunk.doc.mime_type for chunk in self.kb.chunks.values()}, {"text/markdown"})
@@ -1490,8 +1497,8 @@ class SupportRAGTests(unittest.TestCase):
         self.assertIn("净销量 8 件。", audit["evidence"]["e1"]["facts"])
         self.assertEqual(reply.status, "complete")
         self.assertTrue(reply.text.startswith("2026-06-07，经典美式全渠道净销量为 8 件。\n\n核验来源：\n" + observation["source"]))
-        self.assertIn("data/daily_sales/2026-06-07.csv", observation["source"])
-        self.assertIn("data/metrics.csv#net_units@", reply.text)
+        self.assertIn("data/facts/daily_sales/2026-06-07.csv", observation["source"])
+        self.assertIn("data/semantics/metrics.csv#net_sales_qty@", reply.text)
         self.assertEqual(audit["report"], {"status": reply.status, "text": reply.text})
         self.assertEqual(send.call_count, 6)
 
@@ -1585,7 +1592,7 @@ class SupportRAGTests(unittest.TestCase):
         reply = Agent(gateway, self.data).ask("包裹破损，我能拿到补偿吗？")
         self.assertEqual(reply.status, "needs_input", reply.text)
         self.assertIn("请回复要核查的一票", reply.text)
-        self.assertNotIn("data/support/policy.md", reply.text)
+        self.assertNotIn("data/knowledge/policy/policy.md", reply.text)
         self.assertIn("WB-1001", reply.text)
         self.assertIn("WB-1003", reply.text)
         self.assertNotIn("WB-1002", reply.text)
@@ -1708,9 +1715,9 @@ class SupportRAGTests(unittest.TestCase):
         self.assertEqual(audit["evidence"]["e3"]["wiki_policy"]["as_of"], next_day.isoformat())
         self.assertEqual(audit["evidence"]["e4"]["case_check"]["waybill_number"], "WB-1003")
 
-    def case_tools(self, kb):
+    def case_tools(self, kb, *, waybill_root=None):
         tools = RequestTools("核查 WB-1003", 2026, self.data, Mock(), today=self.TODAY,
-                             support=kb, policy_wiki=self.wiki, customer="customer-alice")
+                             support=kb, policy_wiki=self.wiki, customer="customer-alice", waybill_root=waybill_root)
         tools.invoke(ROUTE, {"intent": "support_case", "waybill_number": "WB-1003"})
         return tools
 
@@ -1798,13 +1805,10 @@ class SupportRAGTests(unittest.TestCase):
         self.assertEqual((policy["as_of"], policy["version"]), ("2026-05-19", "v1"))
 
     def test_case_uses_policy_effective_today_for_an_older_incident(self):
-        root = Path(self.enterContext(TemporaryDirectory())) / "support"
-        copytree(SUPPORT_ROOT, root)
+        root = copy_waybill_fixture(Path(self.enterContext(TemporaryDirectory())) / "facts")
         with edit_waybill_fixture(root) as rows:
             next(row for row in rows if row["id"] == "WB-1003")["incident_on"] = "2026-05-19"
-        kb = SupportKnowledge(root=root, models=FixtureNeuralSearch())
-        self.addCleanup(kb.db.close)
-        tools = self.case_tools(kb)
+        tools = self.case_tools(self.kb, waybill_root=root)
         tools.invoke(PLAN, self.damage_case_plan())
         waybill = tools.invoke(WAYBILL, {"number": "WB-1003"})
         self.assertEqual(waybill["report"]["case_facts"]["incident_on"], "2026-05-19")
@@ -1855,7 +1859,7 @@ class SupportRAGTests(unittest.TestCase):
         self.assertIn(WIKI_INDEX, offered)
         self.assertNotIn(CASE_CHECK, offered)
         self.assertIn("政策适用日期：2026-07-01", reply.text)
-        self.assertIn("data/support/policy.md#damage-v2", reply.text)
+        self.assertIn("data/knowledge/policy/policy.md#damage-v2", reply.text)
         self.assertNotIn("damage-v1", reply.text)
 
     def test_case_plan_pinned_to_policy_receipts_requires_replanning_the_next_day(self):
@@ -1907,11 +1911,8 @@ class SupportRAGTests(unittest.TestCase):
         self.assertEqual(tools.invoke(CASE_CHECK, check)["report"]["case_check"]["waybill_evidence"], "e1")
 
     def test_case_refreshes_changed_waybill_value_instead_of_mixing_snapshots(self):
-        root = Path(self.enterContext(TemporaryDirectory())) / "support"
-        copytree(SUPPORT_ROOT, root)
-        kb = SupportKnowledge(root=root, models=FixtureNeuralSearch())
-        self.addCleanup(kb.db.close)
-        tools = self.case_tools(kb)
+        root = copy_waybill_fixture(Path(self.enterContext(TemporaryDirectory())) / "facts")
+        tools = self.case_tools(self.kb, waybill_root=root)
         tools.invoke(PLAN, self.damage_case_plan())
         tools.invoke(WAYBILL, {"number": "WB-1003"})
         self.read_case_wiki(tools)
@@ -1935,13 +1936,11 @@ class SupportRAGTests(unittest.TestCase):
 
     def test_changed_waybill_during_review_does_not_publish_old_value(self):
         directory = Path(self.enterContext(TemporaryDirectory()))
-        root = directory / "support"
-        copytree(SUPPORT_ROOT, root)
-        kb = SupportKnowledge(root=root, models=FixtureNeuralSearch())
-        self.addCleanup(kb.db.close)
+        root = copy_waybill_fixture(directory / "facts")
         client = Mock()
         send = client.with_options.return_value.messages.create
-        gateway = Gateway("test-model", client, today=lambda: self.TODAY, support=kb, policy_wiki=self.wiki, customer="customer-alice")
+        gateway = Gateway("test-model", client, today=lambda: self.TODAY, support=self.kb, policy_wiki=self.wiki,
+                          customer="customer-alice", waybill_root=root)
         store = SessionStore(directory / "changed-value.sqlite3")
         self.addCleanup(store.close)
         gateway.sessions, gateway.session_id = store, "changed-value"
@@ -2108,7 +2107,7 @@ class SupportRAGTests(unittest.TestCase):
 
     def test_resume_and_report_revalidate_current_policy_authorization(self):
         directory = Path(self.enterContext(TemporaryDirectory()))
-        root = copytree(SUPPORT_ROOT, directory / "support")
+        root = copytree(DEFAULT_POLICY_ROOT, directory / "policy")
         wiki_root = root / "wiki"
         publication = root / "publication.csv"
         published = publication.read_text(encoding="utf-8")
@@ -2210,7 +2209,7 @@ class SalesSourceTests(unittest.TestCase):
     def with_catalog(self, change):
         root = Path(self.enterContext(TemporaryDirectory())) / "data"
         copytree(DEFAULT_DATA, root)
-        catalog = root / "sales_sources.csv"
+        catalog = root / "semantics" / "sales_sources.csv"
         catalog.write_text(change(catalog.read_text(encoding="utf-8")), encoding="utf-8")
         data = BusinessData(root)
         self.addCleanup(data.db.close)
@@ -2278,7 +2277,7 @@ class SalesSourceTests(unittest.TestCase):
         self.assertEqual(result["status"], "insufficient_data")
         self.assertEqual(result["report"]["source_selection"]["id"], "daily_sales")
         self.assertIsNone(result["report"]["sales"])
-        self.assertIn("data/daily_sales/2026-07-01.csv", result["report"]["notes"][0])
+        self.assertIn("data/facts/daily_sales/2026-07-01.csv", result["report"]["notes"][0])
 
     def test_ambiguous_source_fails_and_catalog_cannot_invent_store_support(self):
         data = self.with_catalog(lambda text: text + text.splitlines()[2].replace("daily_sales,", "daily_copy,", 1) + "\n")
@@ -2338,26 +2337,29 @@ class MonthlyDataTests(unittest.TestCase):
     def test_new_month_loads_and_keeps_zero_unlisted_and_missing_distinct(self):
         with TemporaryDirectory() as directory:
             root = Path(directory)
-            (root / "sales_sources.csv").write_bytes((DEFAULT_DATA / "sales_sources.csv").read_bytes())
-            (root / "stores.csv").write_text("store_id,region\nE1,华东\nS1,华北\n", encoding="utf-8-sig")
-            (root / "regions.csv").write_text("region\n华东\n华北\n", encoding="utf-8")
-            (root / "definitions.csv").write_text("term,definition\n新品,商品目录中的上市商品。\n", encoding="utf-8")
-            (root / "products.csv").write_text(
+            (root / "semantics").mkdir()
+            for name in ("sales_sources.csv", "metrics.csv", "analysis_frameworks.csv"):
+                copyfile(DEFAULT_DATA / "semantics" / name, root / "semantics" / name)
+            (root / "facts").mkdir()
+            (root / "facts" / "stores.csv").write_text("store_id,region\nE1,华东\nS1,华北\n", encoding="utf-8-sig")
+            (root / "facts" / "regions.csv").write_text("region\n华东\n华北\n", encoding="utf-8")
+            (root / "semantics" / "definitions.csv").write_text("term,definition\n新品,商品目录中的上市商品。\n", encoding="utf-8")
+            (root / "facts" / "products.csv").write_text(
                 "sku,name,aliases,launch_month\nA01,晨光拿铁,晨光,2025-06\nB01,薄荷冷萃,,2026-06\n"
                 "TEST01,夏日美式,夏日|夏美,2026-07\n", encoding="utf-8-sig")
-            (root / "sales").mkdir()
-            month_file = root / "sales" / "2026-07.csv"
-            month_file.write_text("sku,store_id,listed,units,cents\nA01,E1,1,0,0\nB01,E1,0,0,0\nTEST01,S1,1,9,18000\n", encoding="utf-8")
+            (root / "facts" / "sales").mkdir()
+            month_file = root / "facts" / "sales" / "2026-07.csv"
+            month_file.write_text("sku,store_id,listed,net_sales_qty,cents\nA01,E1,1,0,0\nB01,E1,0,0,0\nTEST01,S1,1,9,18000\n", encoding="utf-8")
             data = BusinessData(root)
             self.addCleanup(data.db.close)
             zero = data.sales("A01", "2026-07", "华东")
-            self.assertEqual((zero.status, zero.units), ("ok", 0))
+            self.assertEqual((zero.status, zero.net_sales_qty), ("ok", 0))
             self.assertEqual(data.sales("B01", "2026-07", "华东").status, "not_listed")
             self.assertEqual(data.sales("A01", "2026-07", None).missing, ("S1",))
             model = stub_model()
             model.interpret.return_value = Intent("actuals", product="A01", period="2026-07", region="华东")
             reply = Agent(model, data).ask("A01 2026-07 华东卖了多少？")
-            self.assertIn("data/sales/2026-07.csv", reply.text)
+            self.assertIn("data/facts/sales/2026-07.csv", reply.text)
             self.assertEqual(data.sales("TEST01", "2026-06", "华东").status, "not_launched")
             model.interpret.return_value = Intent("actuals", product="夏美", period="2026-07", region="华北")
             reply = Agent(model, data).ask("夏美 2026-07 华北卖了多少？")
@@ -2366,8 +2368,8 @@ class MonthlyDataTests(unittest.TestCase):
             model.interpret.return_value = Intent("definition", term="新品")
             reply = Agent(model, data).ask("新品是什么意思？")
             self.assertIn("新品：商品目录中的上市商品。", reply.text)
-            self.assertIn("data/definitions.csv", reply.text)
-            month_file.write_text("sku,store_id,listed,units,cents\nA01,E1,1,0,0\nA01,E1,1,1,1000\n", encoding="utf-8")
+            self.assertIn("data/semantics/definitions.csv", reply.text)
+            month_file.write_text("sku,store_id,listed,net_sales_qty,cents\nA01,E1,1,0,0\nA01,E1,1,1,1000\n", encoding="utf-8")
             with self.assertRaisesRegex(ValueError, r"2026-07\.csv:3: .*重复"):
                 BusinessData(root)
 
@@ -2387,14 +2389,14 @@ class CatalogAndOfflineTests(unittest.TestCase):
         for period in ("2021-07", "2026-06"):
             scan = command(self.agent, f"/sales 奶茶 {period}")
             self.assertEqual(scan.status, "complete", scan.text)
-            self.assertIn(f"data/sales/{period}.csv", scan.text)
+            self.assertIn(f"data/facts/sales/{period}.csv", scan.text)
 
     def test_offline_metric_lookup_uses_catalog_and_rejects_extra_conditions(self):
         report = command(self.agent, "/sales A01 2026-06 地区=华东 指标=销售额 对比=环比")
         self.assertIn("净销售额 120.00 元", report.text)
         self.assertIn("比较基准：2026-05", report.text)
         self.assertNotIn("净销量", report.text)
-        self.assertIn("data/metrics.csv", command(self.agent, "/define 销售额").text)
+        self.assertIn("data/semantics/metrics.csv", command(self.agent, "/define 销售额").text)
         self.assertIn("不是 SKU", command(self.agent, "/define 秋奶").text)
         for extra in ("外卖", "地区=华东 地区=华南", "原因=促销"):
             with self.subTest(extra=extra), self.assertRaisesRegex(ValueError, "未执行查询"):
@@ -2425,7 +2427,7 @@ class CatalogAndOfflineTests(unittest.TestCase):
         self.assertEqual(early, self.data.sales("MT01", "2021-07", None))
         baking = self.data.categories["烘焙"]
         total = self.data.sales_for(baking, "2026-06", None)
-        self.assertEqual(total.units, sum(self.data.sales(sku, "2026-06", None).units for sku in baking))
+        self.assertEqual(total.net_sales_qty, sum(self.data.sales(sku, "2026-06", None).net_sales_qty for sku in baking))
         self.assertNotIn(("BK03", "S1"), total.footprint)
         self.data.db.execute("DELETE FROM sales WHERE sku='BK03' AND store_id='S1' AND period IN ('2026-05', '2026-06')")
         for period in ("2026-05", "2026-06"):
@@ -2737,8 +2739,8 @@ class GatewayTests(unittest.TestCase):
                 self.assertIn("减退货件数", feedback["report"]["facts"][0])
                 return actuals
             self.assertEqual(feedback["evidence_id"], "e2")
-            units = feedback["report"]["sales"]["current"][0]["integer"]
-            narrative = f"A01 六月净销量 {units} 件。净销量是已成交件数减退货件数。"
+            net_sales_qty = feedback["report"]["sales"]["current"][0]["integer"]
+            narrative = f"A01 六月净销量 {net_sales_qty} 件。净销量是已成交件数减退货件数。"
             return finish("e2", "e1", narrative=narrative)
 
         self.send.side_effect = respond
@@ -2763,14 +2765,14 @@ class GatewayTests(unittest.TestCase):
         ]
         reply = Agent(gateway, data).ask("6 月晨光的净销量和净销售额是多少？")
         audit = json.loads(self.send.call_args.kwargs["messages"][0]["content"])
-        units, revenue = audit["evidence"]["e1"], audit["evidence"]["e2"]
-        self.assertEqual(units["sales"]["current"][0]["integer"], 16)
+        net_sales_qty, revenue = audit["evidence"]["e1"], audit["evidence"]["e2"]
+        self.assertEqual(net_sales_qty["sales"]["current"][0]["integer"], 16)
         self.assertEqual(revenue["sales"]["current"][0]["integer"], 16000)
-        self.assertEqual(units["source"], revenue["source"])
+        self.assertEqual(net_sales_qty["source"], revenue["source"])
         self.assertEqual(reply.status, "complete")
-        self.assertTrue(reply.text.startswith(f"{narrative}\n\n核验来源：\n{units['source']}\n元数据："))
-        for citation in ("data/sales/2026-06.csv", "data/sales_sources.csv#sales@", "data/metrics.csv#net_units@",
-                         "data/metrics.csv#net_sales@"):
+        self.assertTrue(reply.text.startswith(f"{narrative}\n\n核验来源：\n{net_sales_qty['source']}\n元数据："))
+        for citation in ("data/facts/sales/2026-06.csv", "data/semantics/sales_sources.csv#sales@", "data/semantics/metrics.csv#net_sales_qty@",
+                         "data/semantics/metrics.csv#net_sales@"):
             self.assertEqual(reply.text.count(citation), 1, reply.text)
 
     def test_reviewer_rejects_unverified_legacy_direct_answer(self):
@@ -3134,7 +3136,7 @@ class MessagesProtocolTest(unittest.TestCase):
         self.assertIsNone(payload["previous"])
         self.assertEqual(payload["catalog"]["subjects"]["晨光"], ["A01"])
         self.assertIn("2026-06", payload["catalog"]["monthly_files"])
-        self.assertTrue(any(asset["asset_id"] == "metric:net_units" for asset in payload["catalog"]["asset_catalog"]))
+        self.assertTrue(any(asset["asset_id"] == "metric:net_sales_qty" for asset in payload["catalog"]["asset_catalog"]))
         self.assertNotIn("个人测试别名", content)
         self.assertNotIn("sales", payload["catalog"])
         self.assertIn("本轮日期：2026-12-24。", body["system"])
@@ -3143,7 +3145,7 @@ class MessagesProtocolTest(unittest.TestCase):
         facts = "\n".join(audit_payload["evidence"]["e1"]["facts"])
         self.assertIn("比较基准：不比较", facts)
         self.assertNotIn("净销售额", facts)
-        self.assertIn("data/sales/2026-06.csv", reply.text)
+        self.assertIn("data/facts/sales/2026-06.csv", reply.text)
         self.assertEqual(reply.status, "complete")
 
 

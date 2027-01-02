@@ -10,6 +10,7 @@ from unittest.mock import Mock, patch
 from agent import Agent
 from agent_tools import (BUSINESS_RULE, CASE_CHECK, FINISH, GET_ASSET, PLAN, ROUTE, SECTION_READ, SUPPORT_SEARCH, WAYBILL,
                          WIKI_INDEX, WIKI_LOOKUP, RequestTools)
+from data_tool.layout import DEFAULT_POLICY_ROOT
 from data_tool.sales import BusinessData
 from gateway import Gateway
 from main import session_command
@@ -236,7 +237,7 @@ class WikiAgentTests(unittest.TestCase):
             finish("e1"), AUDIT,
         ]
         reply = Agent(self.gateway(), self.data).ask("哪里看地址填错后的操作指引？")
-        self.assertIn("data/support/help.md#help-address", reply.text)
+        self.assertIn("data/knowledge/help/help.md#help-address", reply.text)
         self.assertEqual(reply.status, "complete", reply.text)
 
     def test_link_dependencies_repeated_pages_and_navigation_cap(self):
@@ -264,7 +265,7 @@ class WikiAgentTests(unittest.TestCase):
 
     def test_source_change_during_audit_blocks_even_approved_report(self):
         temp = Path(self.enterContext(TemporaryDirectory()))
-        source = copytree(self.kb.root, temp / "support")
+        source = copytree(DEFAULT_POLICY_ROOT, temp / "policy")
         self.wiki = PolicyWiki(source / "wiki", source_root=source)
         original = source / "policy.md"
 

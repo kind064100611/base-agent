@@ -11,6 +11,7 @@ from unittest.mock import Mock
 
 from agent import Agent
 from agent_tools import BUSINESS_RULE, FINISH, PLAN, ROUTE, SUPPORT_SEARCH, RequestTools
+from data_tool.layout import DEFAULT_POLICY_ROOT
 from data_tool.sales import BusinessData
 from gateway import Gateway
 from rag_tool.knowledge import ROOT, SupportKnowledge
@@ -214,11 +215,13 @@ class SupportCursorTests(unittest.TestCase):
         tools = self.request_tools()
         first = self.invoke(tools, SUPPORT_SEARCH, self.search_args())
         page = self.assert_page(first, 0, 2)
-        path = self.root / "publication.csv"
+        policy = self.root / "policy"
+        policy.mkdir()
+        path = policy / "publication.csv"
+        copyfile(DEFAULT_POLICY_ROOT / "publication.csv", path)
         original = path.read_text(encoding="utf-8")
-        help_only = "".join(line for line in original.splitlines(keepends=True) if not line.startswith("policy,"))
-        self.assertNotEqual(help_only, original)
-        path.write_text(help_only, encoding="utf-8")
+        self.assertIn("policy,", original)
+        path.write_text(original.replace("policy,", "archived,", 1), encoding="utf-8")
         following = self.invoke(tools, READ, self.read_args(first, page, 3))
         self.assert_page(following, 3, 3)
 

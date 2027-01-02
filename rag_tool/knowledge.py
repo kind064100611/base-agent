@@ -16,11 +16,14 @@ import apsw
 import sqlite_vec
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
+from data_tool.layout import DEFAULT_DATA, DEFAULT_HELP_ROOT
+
 from .chunks import Offsets, Section, parse_sections, section_paths, semantic_chunks
 from .models import MODELS, NeuralSearch, RAGSetupError
 
-PROJECT_ROOT = Path(__file__).resolve().parents[1]
-ROOT = PROJECT_ROOT / "data" / "support"
+PROJECT_ROOT = DEFAULT_DATA.parent
+ROOT = DEFAULT_HELP_ROOT
+HELP_SOURCE = (ROOT / "help.md").relative_to(PROJECT_ROOT).as_posix()
 DEFAULT_CONFIG_PATH = Path(__file__).with_name("config.json")
 DEFAULT_INDEX_PATH = PROJECT_ROOT / ".business-state" / "help-rag.sqlite3"
 DEFAULT_TENANT = "logistics"
@@ -173,7 +176,7 @@ def load_corpus(collection: Collection, content: bytes, published: dict[str, dic
         identity = {"heading": title, "publication": fields, "sections": [section.model_dump(mode="json") for section in body]}
         digest = sha256(json.dumps(identity, ensure_ascii=False, sort_keys=True).encode()).hexdigest()
         docs.append(Document(title=title, collection=collection, sections=tuple(body), mime_type=mime,
-                             source=f"data/support/{collection}.md#{fields['id']}", document_hash=digest, **fields))
+                             source=f"{HELP_SOURCE}#{fields['id']}", document_hash=digest, **fields))
     return docs
 
 
@@ -222,7 +225,8 @@ def _publication_hash(published: dict[str, dict]) -> str:
 
 
 class _Manifest(Config):
-    version: Literal[1]
+    # Version 1 snapshots embed the old help source URI in each document.
+    version: Literal[2]
     tenant_id: str
     models: dict[str, tuple[str, str]]
     config: RAGConfig
@@ -256,7 +260,7 @@ def _compile(db: apsw.Connection, root: Path, config_path: Path | None, models: 
     config = load_config(config_path)
     published = read_publication(paths["publication"].read_bytes())
     content = paths["help"].read_bytes()
-    manifest = _Manifest(version=1, tenant_id=tenant_id, models=MODELS, config=config, help_hash=sha256(content).hexdigest(),
+    manifest = _Manifest(version=2, tenant_id=tenant_id, models=MODELS, config=config, help_hash=sha256(content).hexdigest(),
                          publication_hash=_publication_hash(published), stamps=stamps)
     docs = [doc for doc in load_corpus("help", content, published) if doc.tenant_id == tenant_id]
     if not docs:

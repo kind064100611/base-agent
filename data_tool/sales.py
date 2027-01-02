@@ -9,11 +9,10 @@ import sqlite3
 
 from .assets import asset_ref, asset_summary, describe_asset
 from .csv_io import catalog_rows, csv_rows
+from .layout import DEFAULT_DATA
 from .query_scope import is_month
-
-DEFAULT_DATA = Path(__file__).resolve().parents[1] / "data"
 DAILY_CHANNELS = ("store", "delivery")
-DAILY_COLUMNS = ["sku", "product_name", "region", "delivery", "units", "cents"]
+DAILY_COLUMNS = ["sku", "product_name", "region", "delivery", "net_sales_qty", "cents"]
 
 # Registered readers are static. The catalog can narrow, but cannot invent, their capabilities.
 SOURCE_READERS = {
@@ -21,8 +20,8 @@ SOURCE_READERS = {
     "daily_csv": {"channels": "daily_by_channel", "daily": "daily_sales", "delivery": "delivery_sales"},
 }
 SOURCE_SUPPORT = {
-    "monthly_sql": ("month", "month", "units|cents", "sku|region|store", "region", "month"),
-    "daily_csv": ("day", "day|campaign|fiscal_week|fiscal_quarter", "units|cents", "sku|region|channel", "channel",
+    "monthly_sql": ("month", "month", "net_sales_qty|cents", "sku|region|store", "region", "month"),
+    "daily_csv": ("day", "day|campaign|fiscal_week|fiscal_quarter", "net_sales_qty|cents", "sku|region|channel", "channel",
                   "campaign|fiscal_week|fiscal_quarter"),
 }
 SOURCE_FIELDS = ("periods", "measures", "filters", "groups", "comparisons")
@@ -77,7 +76,7 @@ class Metric:
 class Sales:
     status: str
     period: str
-    units: int = 0
+    net_sales_qty: int = 0
     cents: int = 0
     by_region: tuple[tuple[str, int, int], ...] = ()
     footprint: tuple[tuple[str, str], ...] = ()
@@ -90,37 +89,38 @@ def split_labels(text: str) -> tuple[str, ...]:
 
 class BusinessData:
     def __init__(self, data_dir: Path | None = None):
-        root = self.root = data_dir if data_dir is not None else DEFAULT_DATA
+        self.root = data_dir if data_dir is not None else DEFAULT_DATA
+        self.facts_root, self.semantics_root = self.root / "facts", self.root / "semantics"
         # The synchronous CLI waits for its one serialized ToolNode batch before using this connection again.
         self.db = sqlite3.connect(":memory:", check_same_thread=False)
         self.periods: set[str] = set()
         try:
             self.products: dict[str, Product] = {}
             for where, (sku, name, aliases, launch) in catalog_rows(
-                    root / "products.csv", ["sku", "name", "aliases", "launch_month"], ("aliases",)):
+                    self.facts_root / "products.csv", ["sku", "name", "aliases", "launch_month"], ("aliases",)):
                 if not is_month(launch):
                     raise ValueError(f"{where}: 上市月份应为 YYYY-MM")
                 self.products[sku] = Product(name, tuple(a.strip() for a in aliases.split("|") if a.strip()), launch)
-            self.regions = tuple(region for _, (region,) in catalog_rows(root / "regions.csv", ["region"]))
-            self.definitions = {term: (definition, "data/definitions.csv") for _, (term, definition) in
-                                catalog_rows(root / "definitions.csv", ["term", "definition"])}
-            self._load_knowledge(root)
-            self.sales_sources = self._load_sales_sources(root / "sales_sources.csv")
+            self.regions = tuple(region for _, (region,) in catalog_rows(self.facts_root / "regions.csv", ["region"]))
+            self.definitions = {term: (definition, "data/semantics/definitions.csv") for _, (term, definition) in
+                                catalog_rows(self.semantics_root / "definitions.csv", ["term", "definition"])}
+            self._load_knowledge(self.semantics_root)
+            self.sales_sources = self._load_sales_sources(self.semantics_root / "sales_sources.csv")
             self._assets = self._metadata_assets()
             self.db.executescript("""
                 CREATE TABLE store(id TEXT PRIMARY KEY, region TEXT NOT NULL);
                 CREATE TABLE sales(sku TEXT, period TEXT, store_id TEXT, listed INTEGER NOT NULL,
-                                   units INTEGER NOT NULL, cents INTEGER NOT NULL,
+                                   net_sales_qty INTEGER NOT NULL, cents INTEGER NOT NULL,
                                    PRIMARY KEY(sku, period, store_id));
             """)
             stores = {}
-            for where, (store, region) in catalog_rows(root / "stores.csv", ["store_id", "region"]):
+            for where, (store, region) in catalog_rows(self.facts_root / "stores.csv", ["store_id", "region"]):
                 if region not in self.regions:
                     raise ValueError(f"{where}: 地区未登记在 regions.csv")
                 stores[store] = region
             self.stores = stores
             self.db.executemany("INSERT INTO store VALUES (?, ?)", stores.items())
-            for file in sorted((root / "sales").glob("*.csv")):
+            for file in sorted((self.facts_root / "sales").glob("*.csv")):
                 self._load_month(file, stores)
             self.db.commit()
         except (OSError, ValueError, csv.Error, sqlite3.Error):
@@ -131,9 +131,9 @@ class BusinessData:
         self.metrics: dict[str, Metric] = {}
         self.metric_names: dict[str, Metric] = {}
         for where, (metric_id, name, aliases, measure, unit, definition) in catalog_rows(
-                root / "metrics.csv" if (root / "metrics.csv").exists() else DEFAULT_DATA / "metrics.csv",
+                root / "metrics.csv",
                 ["metric_id", "name", "aliases", "measure", "unit", "definition"], ("aliases",)):
-            if (measure, unit) not in {("units", "件"), ("cents", "元")}:
+            if (measure, unit) not in {("net_sales_qty", "件"), ("cents", "元")}:
                 raise ValueError(f"{where}: 指标必须引用支持的可加度量及单位")
             metric = Metric(metric_id, name, measure, unit, definition, split_labels(aliases))
             for label in (metric_id, name, *metric.aliases):
@@ -141,7 +141,7 @@ class BusinessData:
                     raise ValueError(f"{where}: 指标名称或别名重复")
                 self.metric_names[label] = metric
                 text = definition if label == name else f"当前采用{name}口径：{definition}"
-                self.definitions[label] = (text, "data/metrics.csv")
+                self.definitions[label] = (text, "data/semantics/metrics.csv")
             self.metrics[name] = metric
 
         self.categories: dict[str, tuple[str, ...]] = {}
@@ -173,7 +173,7 @@ class BusinessData:
                 for label in (term, *split_labels(aliases)):
                     if label in self.definitions:
                         raise ValueError(f"{where}: 术语名称或别名重复")
-                    self.definitions[label] = (definition, "data/business_terms.csv")
+                    self.definitions[label] = (definition, "data/semantics/business_terms.csv")
                     if kind == "event":
                         key = label.casefold()
                         if key in self.event_names and self.event_names[key] != term:
@@ -184,8 +184,7 @@ class BusinessData:
                        catalog_rows(root / "table_guide.csv", ["asset", "grain", "keys", "coverage", "limits"])} if (root / "table_guide.csv").exists() else {}
         frameworks = root / "analysis_frameworks.csv"
         self.frameworks = {kind: (name, steps, limits) for _, (kind, name, steps, limits) in
-                           catalog_rows(frameworks if frameworks.exists() else DEFAULT_DATA / frameworks.name,
-                                        ["kind", "name", "steps", "limits"])}
+                           catalog_rows(frameworks, ["kind", "name", "steps", "limits"])}
         if self.frameworks.keys() != {"definition", "actuals", "why"}:
             raise ValueError(f"{frameworks}: 缺少或含有未知的分析框架")
 
@@ -204,15 +203,15 @@ class BusinessData:
         return tuple(sources)
 
     def _metadata_assets(self) -> dict[str, dict]:
-        assets = [describe_asset("metric", m.id, m.name, f"data/metrics.csv#{m.id}",
+        assets = [describe_asset("metric", m.id, m.name, f"data/semantics/metrics.csv#{m.id}",
                                  {"measure": m.measure, "unit": m.unit, "definition": m.definition}, m.aliases)
                   for m in self.metrics.values()]
-        assets.extend(describe_asset("source", source.id, source.id, f"data/sales_sources.csv#{source.id}", source.describe())
+        assets.extend(describe_asset("source", source.id, source.id, f"data/semantics/sales_sources.csv#{source.id}", source.describe())
                       for source in self.sales_sources)
-        assets.extend(describe_asset("table", name, name, f"data/table_guide.csv#{name}",
+        assets.extend(describe_asset("table", name, name, f"data/semantics/table_guide.csv#{name}",
                                      {"grain": grain, "keys": keys, "coverage": coverage, "limits": limits})
                       for name, (grain, keys, coverage, limits) in self.tables.items())
-        assets.extend(describe_asset("analysis", kind, name, f"data/analysis_frameworks.csv#{kind}", {"limits": limits})
+        assets.extend(describe_asset("analysis", kind, name, f"data/semantics/analysis_frameworks.csv#{kind}", {"limits": limits})
                       for kind, (name, _, limits) in self.frameworks.items())
         return {asset["asset_id"]: asset for asset in assets}
 
@@ -275,7 +274,7 @@ class BusinessData:
         """Public sales metadata for interpretation; no sales rows or personal aliases."""
         return {
             "monthly_files": sorted(self.periods),
-            "daily_files": sorted(file.stem for file in (self.root / "daily_sales").glob("*.csv")),
+            "daily_files": sorted(file.stem for file in (self.facts_root / "daily_sales").glob("*.csv")),
             "daily_channels": DAILY_CHANNELS,
             "asset_catalog": self.asset_catalog(),
             "subjects": {label: sorted(targets) for label, targets in self.subjects.items()},
@@ -288,7 +287,7 @@ class BusinessData:
         }
 
     def campaign_window(self, event: str, year: int) -> tuple[date, date] | None:
-        path = self.root / "campaign_windows.csv"
+        path = self.facts_root / "campaign_windows.csv"
         matches = [(where, start, end) for where, (name, season, start, end) in
                    csv_rows(path, ["event", "year", "start_date", "end_date"])
                    if (name, season) == (event, f"{year:04d}")]
@@ -309,7 +308,7 @@ class BusinessData:
         """Return the last registered occurrence before the selected campaign year."""
         previous = None
         for where, (name, season, _, _) in csv_rows(
-            self.root / "campaign_windows.csv", ["event", "year", "start_date", "end_date"]
+            self.facts_root / "campaign_windows.csv", ["event", "year", "start_date", "end_date"]
         ):
             if name != event:
                 continue
@@ -321,7 +320,7 @@ class BusinessData:
         return previous
 
     def delivery_products(self) -> tuple[str, ...]:
-        path = self.root / "delivery_products.csv"
+        path = self.facts_root / "delivery_products.csv"
         skus = []
         for where, (sku,) in catalog_rows(path, ["sku"]):
             if sku not in self.products:
@@ -338,7 +337,7 @@ class BusinessData:
         totals = dict.fromkeys(DAILY_CHANNELS, (0, 0))
         for offset in range((end - start).days + 1):
             day = start + timedelta(days=offset)
-            path = self.root / "daily_sales" / f"{day}.csv"
+            path = self.facts_root / "daily_sales" / f"{day}.csv"
             expected = {(sku, area, channel) for sku, item in self.products.items()
                         if item.launch_month <= day.isoformat()[:7]
                         for area in self.regions for channel in DAILY_CHANNELS}
@@ -358,11 +357,11 @@ class BusinessData:
                 except ValueError as exc:
                     raise ValueError(f"{where}: 销量和金额（分）必须是整数") from exc
                 if sku in scope and (region is None or region == area):
-                    units, cents = totals[channel]
-                    totals[channel] = units + day_units, cents + day_cents
+                    net_sales_qty, cents = totals[channel]
+                    totals[channel] = net_sales_qty + day_units, cents + day_cents
             if missing := expected - seen:
                 raise ValueError(f"{path}: 日销售缺记录（{'/'.join(min(missing))}），不能按零处理")
-            paths.append(f"data/daily_sales/{day}.csv")
+            paths.append(f"data/facts/daily_sales/{day}.csv")
         return {key: Sales("ok", f"{start} 至 {end}", *totals[key]) for key in DAILY_CHANNELS}, tuple(paths)
 
     def daily_sales(self, start: date, end: date, skus: tuple[str, ...], *,
@@ -372,7 +371,7 @@ class BusinessData:
         channels, paths = self.daily_by_channel(start, end, skus, region=region)
         if channel is not None:
             return channels[channel], paths
-        return Sales("ok", f"{start} 至 {end}", sum(sale.units for sale in channels.values()),
+        return Sales("ok", f"{start} 至 {end}", sum(sale.net_sales_qty for sale in channels.values()),
                      sum(sale.cents for sale in channels.values())), paths
 
     def delivery_sales(self, start: date, end: date, skus: tuple[str, ...]) -> tuple[Sales, tuple[str, ...]]:
@@ -383,19 +382,19 @@ class BusinessData:
         if not is_month(period):
             raise ValueError(f"{file}: 月度销售文件名应为 YYYY-MM.csv")
         for where, (sku, store, listed, raw_units, raw_cents) in csv_rows(
-                file, ["sku", "store_id", "listed", "units", "cents"]):
+                file, ["sku", "store_id", "listed", "net_sales_qty", "cents"]):
             if (sku not in self.products or store not in stores or listed not in ("0", "1")
                     or period < self.products[sku].launch_month):
                 raise ValueError(f"{where}: SKU、门店、铺货状态或上市月份无效")
             try:
-                units, cents = int(raw_units), int(raw_cents)
+                net_sales_qty, cents = int(raw_units), int(raw_cents)
             except ValueError as exc:
                 raise ValueError(f"{where}: 销量和金额（分）必须是整数") from exc
-            if listed == "0" and (units or cents):
+            if listed == "0" and (net_sales_qty or cents):
                 raise ValueError(f"{where}: 未铺货不能有销量或销售额")
             try:
                 self.db.execute("INSERT INTO sales VALUES (?, ?, ?, ?, ?, ?)",
-                                (sku, period, store, int(listed), units, cents))
+                                (sku, period, store, int(listed), net_sales_qty, cents))
             except sqlite3.IntegrityError as exc:
                 raise ValueError(f"{where}: 同一个月的 SKU 和门店组合重复") from exc
         self.periods.add(period)
@@ -417,25 +416,25 @@ class BusinessData:
         active = []
         for sku in launched:
             rows = self.db.execute("""
-                SELECT s.id, s.region, a.listed, a.units, a.cents
+                SELECT s.id, s.region, a.listed, a.net_sales_qty, a.cents
                   FROM store s LEFT JOIN sales a
                     ON a.store_id=s.id AND a.sku=? AND a.period=?
                  WHERE (? IS NULL OR s.region=?) AND (? IS NULL OR s.id=?)
                  ORDER BY s.id
             """, (sku, period, region, region, store, store))
-            for store_id, area, listed, units, cents in rows:
+            for store_id, area, listed, net_sales_qty, cents in rows:
                 if listed is None:
                     missing.append(store_id if len(skus) == 1 else f"{sku}/{store_id}")
                 elif listed:
-                    active.append((sku, store_id, area, units, cents))
+                    active.append((sku, store_id, area, net_sales_qty, cents))
         if missing:
             return Sales("missing", period, missing=tuple(missing))
         if not active:
             return Sales("not_listed", period)
         totals: dict[str, tuple[int, int]] = {}
-        for _, _, area, units, cents in active:
+        for _, _, area, net_sales_qty, cents in active:
             old_units, old_cents = totals.get(area, (0, 0))
-            totals[area] = (old_units + units, old_cents + cents)
+            totals[area] = (old_units + net_sales_qty, old_cents + cents)
         return Sales("ok", period, sum(r[3] for r in active), sum(r[4] for r in active),
                      tuple((area, *totals[area]) for area in sorted(totals)),
                      tuple(sorted((sku, store) for sku, store, *_ in active)))

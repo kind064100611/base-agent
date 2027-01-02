@@ -37,7 +37,7 @@ def load_support_assets(path: Path) -> tuple[SupportAsset, ...]:
         routes = frozenset(route_labels.split("|"))
         if routes - {"waybill", "support_info", "support_case"} or kind not in ("", "help", "policy"):
             raise ValueError(f"{where}: 未登记的客服资产路由或资料类型。")
-        asset = describe_asset("support", key, name, f"data/{path.name}#{key}",
+        asset = describe_asset("support", key, name, f"data/semantics/{path.name}#{key}",
                                {"data_source": data_source, "read_with": tools.split("|"), "description": description})
         assets.append(SupportAsset(asset, routes, kind))
     return tuple(assets)

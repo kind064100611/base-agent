@@ -160,7 +160,7 @@ class PublicationTests(unittest.TestCase):
         gateway = self.gateway(support=True)
         agent = Agent(gateway, self.data)
         waybill = "WB-1003"
-        records = read_waybills(gateway.support.root)
+        records = read_waybills(gateway.waybill_root)
         old_status = records[waybill].status
         script = iter([
             tool_message((ROUTE, {"intent": "waybill", "waybill_number": waybill})),

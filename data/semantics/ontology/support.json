@@ -1,0 +1,27 @@
+{
+  "id": "support",
+  "name": "寄递客服本体",
+  "routes": ["waybill", "support_info", "support_case"],
+  "concepts": [
+    {"id": "waybill", "name": "运单", "definition": "按运单号标识，其私人记录只能由有权查看的客户查询。"},
+    {"id": "delivery_scan", "name": "投递扫描", "definition": "物流系统登记的扫描事件和状态，不等于收件人已确认。"},
+    {"id": "recipient_confirmation", "name": "收件确认", "definition": "区分已确认、明确未确认与无记录；未知不等于明确否定。"},
+    {"id": "delivery_proof", "name": "投递凭证", "definition": "与本票交付有关的核查凭证，例如可供人工核实交付对象的记录。"},
+    {"id": "help_passage", "name": "帮助正文", "definition": "办理步骤的来源，不证明个案资格或赔付金额。"},
+    {"id": "policy_page", "name": "适用政策正文", "definition": "特定日期和权限下已发布的词条正文，包含适用条件和例外。"},
+    {"id": "case_check", "name": "个案核查", "definition": "结合本票已有事实与适用条款说明发现及缺口，不是办理结果。"}
+  ],
+  "relations": [
+    {"subject": "waybill", "predicate": "has_scan", "object": "delivery_scan"},
+    {"subject": "waybill", "predicate": "has_confirmation", "object": "recipient_confirmation"},
+    {"subject": "waybill", "predicate": "has_proof", "object": "delivery_proof"},
+    {"subject": "case_check", "predicate": "checks", "object": "waybill"},
+    {"subject": "case_check", "predicate": "cites", "object": "policy_page"}
+  ],
+  "evidence": [
+    {"conclusion": "报告运单物流状态", "requires": ["waybill", "delivery_scan"], "boundary": "不得用扫描替代收件确认。"},
+    {"conclusion": "说明办理流程", "requires": ["help_passage"], "boundary": "不得把流程说明当作本票已办理或已获赔的证明。"},
+    {"conclusion": "解释政策条件及例外", "requires": ["policy_page"], "boundary": "只按适用日期与访问范围引用正文，不用目录摘要代替。"},
+    {"conclusion": "给出个案核查结论", "requires": ["waybill", "policy_page", "case_check"], "boundary": "证据必须对应同一票；缺收件确认或投递凭证时说明缺口，不直接认定违规、遗失或应赔。"}
+  ]
+}

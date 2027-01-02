@@ -1,0 +1,8 @@
+collection,heading,id,topic,version,effective_at,expires_at,tenant_id,acl
+help,运单轨迹查询,help-tracking,tracking,v1,2026-01-01,,logistics,public
+help,收件地址变更,help-address,address,v1,2026-01-01,,logistics,public
+help,售后材料提交,help-claim,claim,v1,2026-01-01,,logistics,public
+help,自提帮助,pickup-help,pickup,v1,2026-01-01,,logistics,public
+help,物流事件说明,scan-help,scan,v1,2026-01-01,,logistics,public
+help,专属寄件档案帮助,private-help,private-fixture,v1,2026-01-01,,logistics,customer-alice
+help,自提签收与寄递服务指南,cursor-help,parcel,v1,2026-01-01,,logistics,public

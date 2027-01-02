@@ -55,13 +55,13 @@ SDK 用本机代理的客户端 key（可设 `BASE_AGENT_PROXY_KEY`）。在线�
 
 在线查「秋奶活动期间，外卖卖了多少？」时，用 `resolve_sales_window` 查活动日期，再以窗口句柄和 `channel=delivery` 查 `query_daily_sales`；没有商品限定时汇总实际外卖成交的全部商品。只有用户明确要求按适售目录筛选时，才使用 `get_delivery_products` 及其 `scope_id`。跨年比较可以在时间工具里解析本期和基期；两期已知时按同一范围读取，开启审批时会展示两期和查询范围。基期场次或日销售缺失时，只报告可核验的本期与缺口。离线 `/campaign` 仍使用原有的适售范围查询。
 
-活动日期来自 [`data/campaign_windows.csv`](data/campaign_windows.csv)，外卖适售范围来自 [`data/delivery_products.csv`](data/delivery_products.csv)。实际销量统一来自 [`data/daily_sales/`](data/daily_sales/)，每个日期文件包含 `sku,product_name,region,delivery,units,cents`。`product_name` 是可直接查看的标准商品名，统计仍用唯一 SKU；`delivery=true` 表示实际外卖成交，`false` 表示门店成交（不是某家门店）。它不代表商品是否具备外卖资格。外卖工具只汇总实际外卖，不能把适售商品的门店成交也算进来。活动名只限定日期；未限定渠道时汇总两个渠道。跨年活动外卖比较仍要求两期场次和完整日文件。
+活动日期来自 [`data/facts/campaign_windows.csv`](data/facts/campaign_windows.csv)，外卖适售范围来自 [`data/facts/delivery_products.csv`](data/facts/delivery_products.csv)。实际销量统一来自 [`data/facts/daily_sales/`](data/facts/daily_sales/)，每个日期文件包含 `sku,product_name,region,delivery,net_sales_qty,cents`。`product_name` 是可直接查看的标准商品名，统计仍用唯一 SKU；`delivery=true` 表示实际外卖成交，`false` 表示门店成交（不是某家门店）。它不代表商品是否具备外卖资格。外卖工具只汇总实际外卖，不能把适售商品的门店成交也算进来。活动名只限定日期；未限定渠道时汇总两个渠道。跨年活动外卖比较仍要求两期场次和完整日文件。
 
 日分区样例覆盖 **2026-06-07、2026-08-07 至 08-09、2026-12-10 至 12-27**。每个已上市 SKU 在每个演示地区的两个渠道都要有记录，零须显式填写；缺日或缺记录均不报零。6 月 7 日将原有商品总量分配到门店与外卖，保留每个 SKU 的全渠道销量和金额；这一天外卖为 **29 件、541.00 元**。12 月 24–27 日新增的是用于补齐财务周覆盖的测试样例，未改动已有日期的数据。日表和月表是独立测试数据，不承诺逐日加总能对上整月。例：6 月经典美式 **249 件**，6 月 7 日全渠道 **8 件**、其中外卖 **3 件**；秋奶期间芋泥奶茶全渠道 **28 件**，其中外卖 **13 件**。
 
 ## 财务周和财务季
 
-销售规则保存在 [`data/business_rules.json`](data/business_rules.json) 的 `sales` 条目，不登记逐期日期。财务周按 **ISO 8601**：周一至周日，新年首周至少有四天在该年。`2026-W53` 是 2026-12-28 至 2027-01-03，`2027-W01` 是 2027-01-04 至 01-10。财务季以 7 月起算，编号使用首季开始的公历年：`2026-Q1` 为 2026 年 7–9 月，`2026-Q2` 为 10–12 月，`2026-Q3` 和 `2026-Q4` 为 2027 年 1–3 月、4–6 月。财务季边界不随财务周移动。
+销售规则保存在 [`data/rules/sales.json`](data/rules/sales.json)，不登记逐期日期。财务周按 **ISO 8601**：周一至周日，新年首周至少有四天在该年。`2026-W53` 是 2026-12-28 至 2027-01-03，`2027-W01` 是 2027-01-04 至 01-10。财务季以 7 月起算，编号使用首季开始的公历年：`2026-Q1` 为 2026 年 7–9 月，`2026-Q2` 为 10–12 月，`2026-Q3` 和 `2026-Q4` 为 2027 年 1–3 月、4–6 月。财务季边界不随财务周移动。
 
 模型读取销售规则后，结合提问日期判断周期，用 `resolve_sales_window` 提交本期标签和含首尾的日期；要比较时也提交基期日期。工具校验日期格式、顺序和完整周期限制，绑定窗口句柄，但不换算财务周或财务季。秋奶等活动用同一工具从活动日历取已登记的日期。两种窗口都交给 `query_daily_sales` 校验日分区、汇总实绩；独立审核会根据规则和原问核对取数范围。
 
@@ -69,18 +69,18 @@ SDK 用本机代理的客户端 key（可设 `BASE_AGENT_PROXY_KEY`）。在线�
 
 ## 业务语义层与数据资产
 
-[`data_tool/`](data_tool/) 放置销售与运单读取、CSV 表校验和结构化查询值处理。资产仍在 [`data/`](data/)；读表、单位与证据校验不解释用户原话。
+[`data_tool/`](data_tool/) 放置销售与运单读取、CSV 表校验和结构化查询值处理。资产仍在 [`data/`](data/)，按 [维护指南](data/README.md) 分为事实、语义与本体、业务规则、帮助和政策；读表、单位与证据校验不解释用户原话。
 
 | 资产 | 文件与作用 |
 | --- | --- |
-| 业务需求与口径 | [`data/business_rules.json`](data/business_rules.json) 按已注册能力保存带版本的规则。模型按需读取匹配的条目；规则文件与当前销售目录使用同一个数据根。 |
-| 业务知识 | [`data/business_terms.csv`](data/business_terms.csv) 管正式术语、别名和适用边界；[`data/definitions.csv`](data/definitions.csv) 补充同比、环比等术语。秋奶是立秋消费节点，不是 SKU；只有月数据时不报告活动表现。 |
-| 指标库 | [`data/metrics.csv`](data/metrics.csv) 定义指标 ID、名称、别名、可加度量、显示单位和业务解释。模型按 ID 读取口径，取数仍接受指标 ID、正式名称或别名。新增非可加指标仍需实现相应读取与计算。 |
-| 表指南与能力目录 | [`data/table_guide.csv`](data/table_guide.csv) 说明粒度、主键和数据限制；[`data/sales_sources.csv`](data/sales_sources.csv) 声明可执行的数据源、时段、度量、筛选／拆解维度和比较能力。目录仅绑定已登记的固定读取器，不生成 SQL。商品、品类和门店等目录提供查询对象与关联。 |
-| 分析边界 | [`data/analysis_frameworks.csv`](data/analysis_frameworks.csv) 记录术语、实绩、变化分析的注意事项。模型看到结论边界，不把表内步骤当作执行计划。 |
+| 业务需求与口径 | [`data/rules/`](data/rules/) 按销售、查单和资料查询分别保存带版本的规则。模型按需读取匹配的条目；规则文件与当前销售目录使用同一个数据根。 |
+| 业务知识 | [`data/semantics/business_terms.csv`](data/semantics/business_terms.csv) 管正式术语、别名和适用边界；[`data/semantics/definitions.csv`](data/semantics/definitions.csv) 补充同比、环比等术语。秋奶是立秋消费节点，不是 SKU；只有月数据时不报告活动表现。 |
+| 指标库 | [`data/semantics/metrics.csv`](data/semantics/metrics.csv) 定义指标 ID、名称、别名、可加度量、显示单位和业务解释。模型按 ID 读取口径，取数仍接受指标 ID、正式名称或别名。新增非可加指标仍需实现相应读取与计算。 |
+| 表指南与能力目录 | [`data/semantics/table_guide.csv`](data/semantics/table_guide.csv) 说明粒度、主键和数据限制；[`data/semantics/sales_sources.csv`](data/semantics/sales_sources.csv) 声明可执行的数据源、时段、度量、筛选／拆解维度和比较能力。目录仅绑定已登记的固定读取器，不生成 SQL。商品、品类和门店等目录提供查询对象与关联。 |
+| 分析边界 | [`data/semantics/analysis_frameworks.csv`](data/semantics/analysis_frameworks.csv) 记录术语、实绩、变化分析的注意事项。模型看到结论边界，不把表内步骤当作执行计划。 |
 | 个人词典 | `/alias 别名 SKU或品类`、`/aliases`、`/unalias 别名` 管理当前进程的个人别名资产；不落盘，不覆盖公共口径、时间、地区或对象。模型通过同一个 `get_asset` 按 `alias:<别名>` 精确取用单条映射，整份词典不进入共享目录。 |
 
-**各业务共用 `get_asset` 按需读取元数据。** 模型从销售目录 `catalog.asset_catalog` 或客服路由回执的 `asset_catalog` 选择准确 ID。例如 `metric:net_units` 是指标口径；[`data/support_assets.csv`](data/support_assets.csv) 登记 `support:help`、`support:policy`、`support:waybills` 和 `support:case_evidence` 等公开字段说明及查询入口。工具按本轮业务路线和已声明的帮助／政策范围开放资产，不替代 `get_business_rule`。
+**各业务共用 `get_asset` 按需读取元数据。** 模型从销售目录 `catalog.asset_catalog` 或客服路由回执的 `asset_catalog` 选择准确 ID。例如 `metric:net_sales_qty` 是指标口径；[`data/semantics/support_assets.csv`](data/semantics/support_assets.csv) 登记 `support:help`、`support:policy`、`support:waybills` 和 `support:case_evidence` 等公开字段说明及查询入口。工具按本轮业务路线和已声明的帮助／政策范围开放资产，不替代 `get_business_rule`。各路线还可按需读取 `ontology:sales` 或 `ontology:support`，获得概念、关系和结论所需的证据，不使用本体定义固定工具顺序。
 
 `get_asset` 返回来源和内容指纹，不产生证据 ID，也不读取实绩、私有运单或帮助／政策正文。查单、检索帮助和读取政策仍用专用工具，保留原有审批、权限、适用日期和证据要求。每轮最多提交四个独立的元数据调用，可与独立的活动窗口或适售目录查询同批；每条回执按调用 ID 回填，业务事实和正文另行取证。
 
@@ -90,7 +90,7 @@ SDK 用本机代理的客户端 key（可设 `BASE_AGENT_PROXY_KEY`）。在线�
 
 **当前发布方式是 Git 审核过的本地配置。** 修改 `data/` 中的规则或目录，审核差异并跑 `python -m unittest tests.test_semantic_catalog tests.test_agent.SalesSourceTests` 后部署；销售元数据重新加载后生效。业务规则保留声明版本，指标、数据源等使用规范化内容指纹；不重复维护一套目录，也不提供通用历史版本查询、自动审批或发布服务。
 
-[`data/sales/`](data/sales/) 每个 `YYYY-MM.csv` 使用 `sku,store_id,listed,units,cents`，主键为 SKU × 门店 × 自然月。新增数据是确定性构造的演示值，带有简单季节变化；原有四个月的原始记录、缺行和零销量样例保留。**有月份文件不代表所有查询都具备完整覆盖。** `listed=0` 表示未铺货，数量与金额均为 `0`；`listed=1,units=0,cents=0` 表示已铺货但零销量；已上市 SKU 在预期门店没有一行才是缺记录。金额用人民币分保存。
+[`data/facts/sales/`](data/facts/sales/) 每个 `YYYY-MM.csv` 使用 `sku,store_id,listed,net_sales_qty,cents`，主键为 SKU × 门店 × 自然月。新增数据是确定性构造的演示值，带有简单季节变化；原有四个月的原始记录、缺行和零销量样例保留。**有月份文件不代表所有查询都具备完整覆盖。** `listed=0` 表示未铺货，数量与金额均为 `0`；`listed=1,net_sales_qty=0,cents=0` 表示已铺货但零销量；已上市 SKU 在预期门店没有一行才是缺记录。金额用人民币分保存。
 
 补数据时先登记 SKU、品类和门店，再改月份文件。SKU 唯一，商品名可重名；公开别名或品类成员用 `|` 分隔。文件用 UTF-8 保存，重启后自动加载到内存 SQLite。品类按成员 SKU 汇总，未上市和明确未铺货的不计入，缺记录时不输出部分和冒充总数；两期在售 SKU × 门店范围不一致时不报增长率。新增文件只改变数据覆盖范围，不影响对自然语言年份和月份的理解。
 
@@ -109,7 +109,7 @@ SDK 用本机代理的客户端 key（可设 `BASE_AGENT_PROXY_KEY`）。在线�
 
 ### 政策 Wiki：先按计划核实事实，再查适用政策
 
-[`policy.md`](data/support/policy.md) 与 [`publication.csv`](data/support/publication.csv) 仍是原文与发布元数据；完整 Markdown 词条及发布清单在 [`data/support/wiki/`](data/support/wiki/)。当前 **8 篇源政策、17 个正文小节**全部保留在 **9 个版本页**中，含普通及自提破损、签收争议、疑似遗失、理赔复核、延误、改址和国内寄递异常。发布校验会拦截未登记文章、遗漏小节和越权引用；未找到实际适用的条款时仍须说明缺口，不改走政策 RAG。
+[`policy.md`](data/knowledge/policy/policy.md) 与 [`publication.csv`](data/knowledge/policy/publication.csv) 仍是原文与发布元数据；完整 Markdown 词条及发布清单在 [`data/knowledge/policy/wiki/`](data/knowledge/policy/wiki/)。当前 **8 篇源政策、17 个正文小节**全部保留在 **9 个版本页**中，含普通及自提破损、签收争议、疑似遗失、理赔复核、延误、改址和国内寄递异常。发布校验会拦截未登记文章、遗漏小节和越权引用；未找到实际适用的条款时仍须说明缺口，不改走政策 RAG。
 
 - 用 `list_wiki_index` 查看按权限和日期过滤的目录，再用 `lookup_wiki` 读完整词条；目录不是政策证据。每题最多读 **3 张**词条页，个案跨日恢复只计新适用日期的正文页，不重置模型总预算。重复读取复用证据；走关联链接须引用来源词条回执。历史问答按指定日期逐项查；个案只能引用核查当天的政策，绑定旧政策回执的计划跨日须更新。
 - `support_case` 先展示模型编写的计划，查单、列单或读取当天政策的顺序由模型决定。提交 `verify_support_case` 时必须同时有本票事实和适用政策回执；`finish_report` 仍需独立审核。无唯一单号不能调用单票查询，可列本人名下运单供选择。模型通过 `continue_case` 明确承接待选事项，程序核对本轮唯一单号和归属，不自动覆盖意图。销售、查单和一般资料问答的口径仍用 `get_business_rule`；资料问答分别声明帮助和政策的取证范围。
@@ -131,7 +131,7 @@ SDK 用本机代理的客户端 key（可设 `BASE_AGENT_PROXY_KEY`）。在线�
 
 同节仍缺信息时，模型用 `read_section_chunks(evidence_id, parent_id, start_index, end_index)` 续读最多 3 个相邻的未读块，索引从 0 开始且包含末尾。程序从证据账本扣除重叠的已读块；全读过则提示剩余索引，不消耗续读额度。程序将分页与实际原文切片核对，校验版本和权限，拒绝跳页或换节；缺另一节时重新检索。每个请求最多检索两次、续读两次，与模型预算和审核预留共存。
 
-切片、知识块索引和本地模型代码在 [`rag_tool/`](rag_tool/) 中。索引提前落盘，搜索只向量化本轮查询并重排候选，不重建语料索引。运单事实单独存放在 [`data/support/waybills.csv`](data/support/waybills.csv)，不进文档索引。布尔字段用 `true`、`false`，未知或无记录留空；货值以分为单位。RAG 只用 `data/support/help.md`，不读取或切分 `policy.md`。
+切片、知识块索引和本地模型代码在 [`rag_tool/`](rag_tool/) 中。索引提前落盘，搜索只向量化本轮查询并重排候选，不重建语料索引。运单事实单独存放在 [`data/facts/waybills.csv`](data/facts/waybills.csv)，不进文档索引。布尔字段用 `true`、`false`，未知或无记录留空；货值以分为单位。RAG 只用 `data/knowledge/help/help.md`，不读取或切分 `policy.md`。
 
 [`rag_tool/config.json`](rag_tool/config.json) 配置 `help` 的 `chunk_size`、`overlap`，单位均为 Token。`chunk_size` 默认 480（含检索标题），上限 500。`overlap` 默认 0；设为正数时，只有同一超长语义单元的续片可共享上块末尾的至多 `overlap` 个 Token，不跨语义单元或小节，仍受块预算限制。用 `python -m rag_tool build --config 文件` 构建自定义配置的索引，启动时用 `main.py --rag-config 文件` 指定同一配置；旧字段 `size` 不兼容。游标按 `chunk_index` 续读，并保留块与文档指纹、`parent_id`、标题路径、文档版本、来源、有效期和 ACL。同名小节用不同结构 ID；重排不改变片段阅读顺序，输入过长时单独分窗打分。
 
